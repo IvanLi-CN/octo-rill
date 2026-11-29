@@ -6658,15 +6658,6 @@ export function JobManagement({
 																失败原因：{task.error_message}
 															</p>
 														) : null}
-														{(() => {
-															const renderer =
-																PLAN_TASK_RUN_RENDERERS[task.task_type];
-															if (!renderer) return null;
-															const summary = parsePlanTaskResult(
-																task.result_json,
-															);
-															return summary ? renderer(summary) : null;
-														})()}
 													</div>
 													<div className="flex flex-wrap gap-2">
 														<Button
@@ -6905,6 +6896,15 @@ export function JobManagement({
 																	失败原因：{task.error_message}
 																</p>
 															) : null}
+															{(() => {
+																const renderer =
+																	PLAN_TASK_RUN_RENDERERS[task.task_type];
+																if (!renderer) return null;
+																const summary = parsePlanTaskResult(
+																	task.result_json,
+																);
+																return summary ? renderer(summary) : null;
+															})()}
 														</div>
 														<div className="flex flex-wrap gap-2">
 															<Button

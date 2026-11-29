@@ -2847,6 +2847,9 @@ test("admin can manage jobs center", async ({ page }) => {
 	await page
 		.getByRole("button", { name: "润色受众变体回填 polish.backfill" })
 		.click();
+	// The counters come from result_json and only render inside the plan-task
+	// card, not the realtime one.
+	await expect(scheduledPanel.getByText("扫描").first()).toBeVisible();
 	await expect(
 		scheduledPanel.getByText(/polish\.backfill/).first(),
 	).toBeVisible();
