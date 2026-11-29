@@ -8,6 +8,7 @@ stays disabled for the whole run.
 """
 import argparse
 import base64
+import json
 import os
 import pathlib
 import subprocess
@@ -18,23 +19,17 @@ from pg_seed_common import psql
 ACTIVE_USERS = "is_disabled = 0 AND paused_at IS NULL"
 
 
-SOURCE = pathlib.Path(__file__).resolve().parent.parent / 'src' / 'admin_job_groups.rs'
-
-
-def runtime_task_type_count():
+def runtime_task_type_count(binary):
     """Task types the rollup lane must write one row for.
 
     `ADMIN_JOB_TASK_GROUPS` is the single source of truth for the dashboard
-    task taxonomy, so the expected row count follows it instead of a hardcoded
-    list that silently goes stale when a new task type is registered.
+    task taxonomy. Read it back through the binary's catalogue projection so
+    the expectation cannot drift with source formatting or a new constructor.
     """
-    text = SOURCE.read_text()
-    groups = text.split('pub(crate) const ADMIN_JOB_TASK_GROUPS', 1)[1]
-    # Both constructors declare one task type: `spec` for the common case and
-    # `spec_with_params` for a type that also accepts manual-trigger input.
-    # Counting only `spec(` silently undercounts the moment a type moves to the
-    # parameterised constructor.
-    return groups.count('spec(') + groups.count('spec_with_params(')
+    output = subprocess.check_output(
+        [str(binary), '--print-task-catalogue'], text=True
+    )
+    return len(json.loads(output)['items'])
 
 
 def main():
@@ -399,7 +394,7 @@ def main():
                 "SELECT COUNT(*) FROM public.admin_dashboard_daily_rollups "
                 "WHERE rollup_date = '2026-06-04' AND time_zone = 'UTC'"
             ),
-            runtime_task_type_count(),
+            runtime_task_type_count(binary),
             'rollup writes one row per dashboard task type',
         )
         expect(
@@ -408,7 +403,7 @@ def main():
                 "WHERE rollup_date = '2026-06-04' AND time_zone = 'UTC' "
                 "AND total_users > 0 AND active_users >= 1"
             ),
-            runtime_task_type_count(),
+            runtime_task_type_count(binary),
             'rollup counts users and their activity window',
         )
         expect(
@@ -426,7 +421,7 @@ def main():
                 "SELECT COUNT(*) FROM public.admin_dashboard_daily_rollups "
                 "WHERE rollup_date = '2026-06-04' AND time_zone = 'UTC'"
             ),
-            runtime_task_type_count(),
+            runtime_task_type_count(binary),
             'rollup refresh is idempotent',
         )
 

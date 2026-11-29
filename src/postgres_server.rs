@@ -4443,7 +4443,7 @@ async fn pg_sync_runtime_config(
     .await?;
     let epochs=sqlx::query("SELECT github_connection_id,processed_pages,processed_items,total_count_at_start,next_slice_not_before FROM public.star_sync_epochs WHERE status IN ('queued','running') ORDER BY created_at,id").fetch_all(&state.runtime.pool).await?;
     let epochs=epochs.into_iter().map(|r|{let items=r.get::<i64,_>("processed_items").max(0);let total=r.get::<Option<i64>,_>("total_count_at_start");json!({"github_connection_id":r.get::<String,_>("github_connection_id"),"processed_pages":r.get::<i64,_>("processed_pages").max(0),"processed_items":items,"total_count_at_start":total,"completion_percent":total.filter(|v|*v>0).map(|v|(items as f64/v as f64*100.0).min(100.0)),"next_slice_not_before":r.get::<Option<String>,_>("next_slice_not_before")})}).collect::<Vec<_>>();
-    let tasks = sqlx::query_scalar::<_, serde_json::Value>(
+    let mut tasks = sqlx::query_scalar::<_, serde_json::Value>(
         r#"
         SELECT jsonb_build_object(
           'id', id,
@@ -4475,6 +4475,20 @@ async fn pg_sync_runtime_config(
     .bind(&sync_task_types)
     .fetch_all(&state.runtime.pool)
     .await?;
+    // The row set is the query contract; the label comes from the same taxonomy
+    // every other task surface reads, so it cannot drift per endpoint.
+    for task in &mut tasks {
+        let Some(object) = task.as_object_mut() else {
+            continue;
+        };
+        let label = object
+            .get("task_type")
+            .and_then(serde_json::Value::as_str)
+            .and_then(crate::admin_job_groups::task_type_label);
+        if let Some(label) = label {
+            object.insert("label".to_owned(), serde_json::Value::from(label));
+        }
+    }
     let mut body = settings;
     body["star_sync"] = json!({"last_delta_completed_at":delta,"last_full_sweep_completed_at":full,"active_epochs":epochs});
     body["recent_sync_tasks"] = json!(tasks);

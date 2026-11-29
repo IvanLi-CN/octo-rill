@@ -1,6 +1,11 @@
 import { type Page, type Route, expect, test } from "@playwright/test";
 
 import { buildMockMeResponse } from "./mockApi";
+import {
+	TASK_CATALOGUE,
+	TASK_LABEL_BY_TYPE,
+	TASK_LANE_BY_TYPE,
+} from "../src/admin/taskCatalogue.generated";
 
 type MockRequestRule = {
 	pathname: string;
@@ -1294,55 +1299,18 @@ async function installAdminJobsMocks(
 				if (taskType && task.task_type !== taskType) return false;
 				if (excludeTaskType && task.task_type === excludeTaskType) return false;
 				if (taskGroup === "scheduled") {
-					return Boolean(
-						{
-							"brief.daily_slot": true,
-							"brief.generate": true,
-							"sync.releases": true,
-							"sync.notifications": true,
-							"webhook.push.manage": true,
-							"retry.recent_failures": true,
-							"release.reading_backfill": true,
-							"polish.backfill": true,
-						}[task.task_type],
-					);
+					return TASK_LANE_BY_TYPE[task.task_type] === "scheduled";
 				}
 				if (taskGroup === "realtime") {
-					return !{
-						"brief.daily_slot": true,
-						"brief.generate": true,
-						"sync.releases": true,
-						"sync.notifications": true,
-						"webhook.push.manage": true,
-						"retry.recent_failures": true,
-						"release.reading_backfill": true,
-						"sync.starred": true,
-						"sync.subscriptions": true,
-						"summarize.release.smart.batch": true,
-						"release.evidence": true,
-						"sync.starred.delta": true,
-						"sync.starred.reconcile": true,
-						"brief.history_recompute": true,
-						"brief.refresh_content": true,
-						"webhook.push.audit": true,
-					}[task.task_type];
+					return (
+						!task.legacy && TASK_LANE_BY_TYPE[task.task_type] === "realtime"
+					);
 				}
 				if (taskGroup === "user_sync") {
-					return task.task_type === "sync.starred";
+					return TASK_LANE_BY_TYPE[task.task_type] === "user_sync";
 				}
 				if (taskGroup === "legacy") {
-					return Boolean(
-						{
-							"sync.subscriptions": true,
-							"summarize.release.smart.batch": true,
-							"release.evidence": true,
-							"sync.starred.delta": true,
-							"sync.starred.reconcile": true,
-							"brief.history_recompute": true,
-							"brief.refresh_content": true,
-							"webhook.push.audit": true,
-						}[task.task_type],
-					);
+					return task.legacy;
 				}
 				if (taskGroup !== "all") {
 					return task.task_group === taskGroup;
@@ -1364,6 +1332,7 @@ async function installAdminJobsMocks(
 				items: filtered.slice(start, start + pageSize).map((task) => ({
 					...task,
 					skipped: task.id === "task-subscriptions-skipped",
+					label: TASK_LABEL_BY_TYPE[task.task_type],
 				})),
 				page: pageNumber,
 				page_size: pageSize,
@@ -1379,7 +1348,15 @@ async function installAdminJobsMocks(
 			const pageSize = Number(url.searchParams.get("page_size") ?? "20");
 			const start = (page - 1) * pageSize;
 			return json(route, {
-				items: subscriptionRunItems.slice(start, start + pageSize),
+				items: subscriptionRunItems
+					.slice(start, start + pageSize)
+					.map((run) => ({
+						...run,
+						tasks: run.tasks.map((task) => ({
+							...task,
+							label: TASK_LABEL_BY_TYPE[task.task_type],
+						})),
+					})),
 				page,
 				page_size: pageSize,
 				total: subscriptionRunItems.length,
@@ -1610,6 +1587,7 @@ async function installAdminJobsMocks(
 					task: {
 						id: taskId,
 						task_type: "sync.releases",
+						label: TASK_LABEL_BY_TYPE["sync.releases"],
 						task_group: "sync",
 						legacy: false,
 						status: "succeeded",
@@ -1653,6 +1631,7 @@ async function installAdminJobsMocks(
 					task: {
 						id: taskId,
 						task_type: "sync.notifications",
+						label: TASK_LABEL_BY_TYPE["sync.notifications"],
 						task_group: "sync",
 						legacy: false,
 						status: "succeeded",
@@ -1735,6 +1714,7 @@ async function installAdminJobsMocks(
 				return json(route, {
 					task: {
 						...task,
+						label: TASK_LABEL_BY_TYPE[task.task_type],
 						payload_json: JSON.stringify({
 							user_id: CURRENT_USER_ID,
 							release_ids: ["290978079", "290980132"],
@@ -1818,6 +1798,7 @@ async function installAdminJobsMocks(
 				return json(route, {
 					task: {
 						...task,
+						label: TASK_LABEL_BY_TYPE[task.task_type],
 						status: liveSubscriptionProgress ? "running" : task.status,
 						finished_at: liveSubscriptionProgress ? null : task.finished_at,
 						updated_at: liveSubscriptionProgress
@@ -2276,7 +2257,13 @@ async function installAdminJobsMocks(
 			req.method() === "GET" &&
 			pathname === "/api/admin/jobs/sync/runtime-config"
 		) {
-			return json(route, syncRuntimeConfig);
+			return json(route, {
+				...syncRuntimeConfig,
+				recent_sync_tasks: syncRuntimeConfig.recent_sync_tasks.map((task) => ({
+					...task,
+					label: TASK_LABEL_BY_TYPE[task.task_type],
+				})),
+			});
 		}
 
 		if (
@@ -2287,46 +2274,7 @@ async function installAdminJobsMocks(
 		}
 
 		if (req.method() === "GET" && pathname === "/api/admin/jobs/plan-tasks") {
-			return json(route, {
-				items: [
-					{
-						task_type: "translation.generate",
-						label: "翻译生成",
-						group_key: "translation",
-						group_label: "翻译",
-						lane: "scheduled",
-						triggerable: false,
-						trigger_params: [],
-					},
-					{
-						task_type: "brief.daily_slot",
-						label: "定时日报",
-						group_key: "briefs",
-						group_label: "日报",
-						lane: "scheduled",
-						triggerable: false,
-						trigger_params: [],
-					},
-					{
-						task_type: "polish.backfill",
-						label: "润色受众变体回填",
-						group_key: "translation",
-						group_label: "翻译",
-						lane: "scheduled",
-						triggerable: true,
-						trigger_params: [
-							{
-								name: "page_size",
-								label: "单次扫描 Release 数",
-								kind: "integer",
-								min: 25,
-								max: 100,
-								default: 25,
-							},
-						],
-					},
-				],
-			});
+			return json(route, { items: TASK_CATALOGUE });
 		}
 
 		if (

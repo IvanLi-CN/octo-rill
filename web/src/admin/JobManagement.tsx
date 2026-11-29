@@ -333,9 +333,7 @@ function SyncTaskDurationButton(props: {
 			aria-label={`查看定时拉取任务 ${task.id} 详情`}
 		>
 			<span className="min-w-0">
-				<span className="block text-xs font-medium">
-					{taskTypeLabel(task.task_type)}
-				</span>
+				<span className="block text-xs font-medium">{taskLabel(task)}</span>
 				<span className="mt-0.5 block truncate font-mono text-[11px] text-muted-foreground">
 					{task.id}
 				</span>
@@ -1159,59 +1157,9 @@ function TranslationTableSkeleton() {
 	);
 }
 
-function taskTypeLabel(taskType: string) {
-	switch (taskType) {
-		case "brief.daily_slot":
-			return "定时日报";
-		case "sync.subscriptions":
-			return "订阅同步";
-		case "sync.starred.delta":
-			return "星标增量同步";
-		case "sync.starred.reconcile":
-			return "星标全量对账";
-		case "retry.recent_failures":
-			return "失败数据重试";
-		case "webhook.push.audit":
-			return "Webhook 定时巡查";
-		case "brief.generate":
-			return "日报生成";
-		case "brief.refresh_content":
-			return "日报内容修复";
-		case "sync.all":
-			return "全量同步";
-		case "sync.access_refresh":
-			return "访问增量同步";
-		case "sync.starred":
-			return "同步 Star";
-		case "sync.releases":
-			return "同步 Release";
-		case "sync.notifications":
-			return "同步通知";
-		case "translate.release":
-			return "翻译 Release";
-		case "translation.generate":
-			return "翻译生成";
-		case "translate.release.batch":
-			return "批量翻译 Release";
-		case "summarize.release.smart.batch":
-			return "批量润色 Release";
-		case "translate.release_detail":
-			return "翻译 Release 详情";
-		case "translate.notification":
-			return "翻译通知";
-		case "sync.repo_release":
-			return "同步仓库 Release";
-		case "webhook.push.manage":
-			return "Webhook 管理";
-		case "webhook.push.reconcile":
-			return "Webhook 对账";
-		case "release.reading_backfill":
-			return "阅读回填";
-		case "polish.backfill":
-			return "润色受众变体回填";
-		default:
-			return taskType;
-	}
+/** Server labels cover runtime and imported types; unknown types stay raw. */
+function taskLabel(task: { task_type: string; label?: string | null }) {
+	return task.label ?? task.task_type;
 }
 
 type EventLevel = "normal" | "success" | "warning" | "danger";
@@ -1550,23 +1498,6 @@ const DEFAULT_LLM_CALL_ROUTE_FILTERS = parseLlmCallRouteFilters({});
 
 const TASK_PAGE_SIZE = 20;
 const SUBSCRIPTION_RUN_TASK_PREVIEW_LIMIT = 5;
-const USER_SYNC_TASK_TYPES: Record<string, true> = {
-	"sync.starred": true,
-};
-const GENERAL_SCHEDULED_TASK_TYPES: Record<string, true> = {
-	"brief.daily_slot": true,
-	"brief.generate": true,
-	"sync.releases": true,
-	"sync.notifications": true,
-	"webhook.push.manage": true,
-	"retry.recent_failures": true,
-	"release.reading_backfill": true,
-	"polish.backfill": true,
-};
-const SCHEDULED_TASK_TYPES: Record<string, true> = {
-	...GENERAL_SCHEDULED_TASK_TYPES,
-	...USER_SYNC_TASK_TYPES,
-};
 const STREAM_REFRESH_DELAY_MS = 600;
 const STREAM_RECONNECT_DELAY_MS = 1500;
 
@@ -4871,16 +4802,8 @@ export function JobManagement({
 				if (requestId !== tasksRequestIdRef.current) {
 					return;
 				}
-				const realtimeOnlyItems = res.items.filter(
-					(task) => !SCHEDULED_TASK_TYPES[task.task_type],
-				);
-				// Fallback for older backend versions that ignore task_group.
-				const realtimeTotal =
-					realtimeOnlyItems.length === res.items.length
-						? res.total
-						: realtimeOnlyItems.length;
-				setTasks(realtimeOnlyItems);
-				setTaskTotal(realtimeTotal);
+				setTasks(res.items);
+				setTaskTotal(res.total);
 				tasksLoadedOnceRef.current = true;
 			} catch (err) {
 				if (requestId !== tasksRequestIdRef.current) {
@@ -4900,9 +4823,11 @@ export function JobManagement({
 	const loadPlanTasks = useCallback(async () => {
 		try {
 			const res = await apiGetAdminPlanTasks();
-			setPlanTasks(res.items);
+			// The catalogue covers every lane; this column lists scheduled work only.
+			const scheduled = res.items.filter((task) => task.lane === "scheduled");
+			setPlanTasks(scheduled);
 			setSelectedPlanTaskType(
-				(current) => current ?? res.items[0]?.task_type ?? null,
+				(current) => current ?? scheduled[0]?.task_type ?? null,
 			);
 		} catch {
 			// The column degrades to empty rather than blocking the records list;
@@ -5023,15 +4948,8 @@ export function JobManagement({
 				if (requestId !== userSyncRunsRequestIdRef.current) {
 					return;
 				}
-				const userSyncItems = res.items.filter(
-					(task) => USER_SYNC_TASK_TYPES[task.task_type],
-				);
-				const userSyncTotal =
-					userSyncItems.length === res.items.length
-						? res.total
-						: userSyncItems.length;
-				setUserSyncRuns(userSyncItems);
-				setUserSyncRunTotal(userSyncTotal);
+				setUserSyncRuns(res.items);
+				setUserSyncRunTotal(res.total);
 				userSyncRunsLoadedOnceRef.current = true;
 			} catch (err) {
 				if (requestId !== userSyncRunsRequestIdRef.current) {
@@ -6620,7 +6538,7 @@ export function JobManagement({
 													<div className="min-w-0">
 														<div className="flex flex-wrap items-center gap-2">
 															<p className="font-medium text-sm">
-																{taskTypeLabel(task.task_type)}
+																{taskLabel(task)}
 															</p>
 															<StatusBadge
 																label={taskStatusLabel(displayStatus)}
@@ -6861,7 +6779,7 @@ export function JobManagement({
 														<div className="min-w-0">
 															<div className="flex flex-wrap items-center gap-2">
 																<p className="font-medium text-sm">
-																	{taskTypeLabel(task.task_type)}
+																	{taskLabel(task)}
 																</p>
 																<StatusBadge
 																	label={taskStatusLabel(displayStatus)}
@@ -7142,7 +7060,7 @@ export function JobManagement({
 													<div className="min-w-0">
 														<div className="flex flex-wrap items-center gap-2">
 															<p className="font-medium text-sm">
-																{taskTypeLabel(task.task_type)}
+																{taskLabel(task)}
 															</p>
 															<StatusBadge
 																label={taskStatusLabel(displayStatus)}
@@ -7508,7 +7426,7 @@ export function JobManagement({
 																		<div className="min-w-0">
 																			<div className="flex flex-wrap items-center gap-2">
 																				<p className="text-sm font-medium">
-																					{taskTypeLabel(task.task_type)}
+																					{taskLabel(task)}
 																				</p>
 																				<span className="rounded bg-muted/50 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
 																					#{task.user_id ?? "-"}
@@ -9262,7 +9180,7 @@ export function JobManagement({
 									<>
 										<div className="flex flex-wrap items-center gap-2">
 											<p className="text-muted-foreground text-sm">
-												{taskTypeLabel(activeTaskDetail.task.task_type)}
+												{taskLabel(activeTaskDetail.task)}
 											</p>
 											<StatusBadge
 												label={taskStatusLabel(activeTaskDetail.task.status)}

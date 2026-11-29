@@ -496,6 +496,7 @@ export type AdminWebhookPushRuntimeConfigResponse = {
 export type SyncAutoFetchTaskItem = {
 	id: string;
 	task_type: string;
+	label?: string | null;
 	task_group: string;
 	legacy: boolean;
 	status: string;
@@ -923,6 +924,7 @@ export type AdminDashboardResponse = {
 export type AdminRealtimeTaskItem = {
 	id: string;
 	task_type: string;
+	label?: string | null;
 	task_group: string | null;
 	legacy: boolean;
 	status: string;
@@ -955,6 +957,7 @@ export type AdminSubscriptionRunStatus =
 export type AdminSubscriptionRunTaskItem = {
 	id: string;
 	task_type: string;
+	label?: string | null;
 	status: string;
 	user_id: string | null;
 	created_at: string;

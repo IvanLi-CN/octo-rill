@@ -40,6 +40,11 @@ import type {
 } from "@/api";
 import { buildDemoHref } from "@/demo/registry";
 import {
+	TASK_CATALOGUE,
+	TASK_LABEL_BY_TYPE,
+	TASK_LANE_BY_TYPE,
+} from "@/admin/taskCatalogue.generated";
+import {
 	buildDemoOwnerReleaseFeedItem,
 	buildLlmActivityFromCalls,
 	DEMO_OWNER_RELEASE_ID,
@@ -856,29 +861,6 @@ function filterTasks(
 	items: AdminRealtimeTaskItem[],
 	searchParams: URLSearchParams,
 ) {
-	const userSyncTaskTypes: Record<string, true> = {
-		"sync.starred": true,
-	};
-	const scheduledTaskTypes: Record<string, true> = {
-		"brief.daily_slot": true,
-		"brief.generate": true,
-		"sync.releases": true,
-		"sync.notifications": true,
-		"webhook.push.manage": true,
-		"retry.recent_failures": true,
-		"release.reading_backfill": true,
-		"polish.backfill": true,
-	};
-	const legacyTaskTypes: Record<string, true> = {
-		"sync.subscriptions": true,
-		"summarize.release.smart.batch": true,
-		"release.evidence": true,
-		"sync.starred.delta": true,
-		"sync.starred.reconcile": true,
-		"brief.history_recompute": true,
-		"brief.refresh_content": true,
-		"webhook.push.audit": true,
-	};
 	const status = searchParams.get("status") ?? "all";
 	const taskType = searchParams.get("task_type");
 	const taskGroup = searchParams.get("task_group");
@@ -895,16 +877,18 @@ function filterTasks(
 	if (taskGroup === "realtime") {
 		filtered = filtered.filter(
 			(item) =>
-				!scheduledTaskTypes[item.task_type] &&
-				!userSyncTaskTypes[item.task_type] &&
-				!legacyTaskTypes[item.task_type],
+				!item.legacy && TASK_LANE_BY_TYPE[item.task_type] === "realtime",
 		);
 	} else if (taskGroup === "scheduled") {
-		filtered = filtered.filter((item) => scheduledTaskTypes[item.task_type]);
+		filtered = filtered.filter(
+			(item) => TASK_LANE_BY_TYPE[item.task_type] === "scheduled",
+		);
 	} else if (taskGroup === "user_sync") {
-		filtered = filtered.filter((item) => userSyncTaskTypes[item.task_type]);
+		filtered = filtered.filter(
+			(item) => TASK_LANE_BY_TYPE[item.task_type] === "user_sync",
+		);
 	} else if (taskGroup === "legacy") {
-		filtered = filtered.filter((item) => legacyTaskTypes[item.task_type]);
+		filtered = filtered.filter((item) => item.legacy);
 	} else if (taskGroup && taskGroup !== "all") {
 		filtered = filtered.filter((item) => item.task_group === taskGroup);
 	}
@@ -915,6 +899,15 @@ function filterTasks(
 		total: filtered.length,
 		page,
 		page_size: pageSize,
+	};
+}
+
+function withTaskLabel<T extends { task_type: string; label?: string | null }>(
+	task: T,
+): T & { label: string } {
+	return {
+		...task,
+		label: task.label ?? TASK_LABEL_BY_TYPE[task.task_type] ?? task.task_type,
 	};
 }
 
@@ -3308,52 +3301,14 @@ export const demoHandlers = [
 	http.get("/api/admin/jobs/plan-tasks", async ({ request }) => {
 		const network = await applyNetworkProfile(request);
 		if (network) return network;
-		return json({
-			items: [
-				{
-					task_type: "polish.backfill",
-					label: "润色受众变体回填",
-					group_key: "translation",
-					group_label: "翻译",
-					lane: "scheduled",
-					triggerable: true,
-					trigger_params: [
-						{
-							name: "page_size",
-							label: "单次扫描 Release 数",
-							kind: "integer",
-							min: 25,
-							max: 100,
-							default: 25,
-						},
-					],
-				},
-				{
-					task_type: "brief.daily_slot",
-					label: "定时日报",
-					group_key: "briefs",
-					group_label: "日报",
-					lane: "scheduled",
-					triggerable: false,
-					trigger_params: [],
-				},
-				{
-					task_type: "sync.releases",
-					label: "同步 Release",
-					group_key: "sync",
-					group_label: "同步",
-					lane: "scheduled",
-					triggerable: false,
-					trigger_params: [],
-				},
-			],
-		});
+		return json({ items: TASK_CATALOGUE });
 	}),
 	http.get("/api/admin/jobs/realtime", async ({ request }) => {
 		const url = new URL(request.url);
 		const network = await applyNetworkProfile(request);
 		if (network) return network;
-		return json(filterTasks(allAdminTasks(currentModel()), url.searchParams));
+		const result = filterTasks(allAdminTasks(currentModel()), url.searchParams);
+		return json({ ...result, items: result.items.map(withTaskLabel) });
 	}),
 	http.get("/api/admin/jobs/subscriptions/runs", async ({ request }) => {
 		const url = new URL(request.url);
@@ -3364,7 +3319,10 @@ export const demoHandlers = [
 		const runs = currentModel().adminJobs.subscriptionRuns;
 		const start = (page - 1) * pageSize;
 		return json({
-			items: runs.slice(start, start + pageSize),
+			items: runs.slice(start, start + pageSize).map((run) => ({
+				...run,
+				tasks: run.tasks.map(withTaskLabel),
+			})),
 			page,
 			page_size: pageSize,
 			total: runs.length,
@@ -3380,7 +3338,10 @@ export const demoHandlers = [
 				{ status: 404 },
 			);
 		}
-		return json(detail as AdminRealtimeTaskDetailResponse);
+		return json({
+			...detail,
+			task: withTaskLabel(detail.task),
+		} satisfies AdminRealtimeTaskDetailResponse);
 	}),
 	http.post(
 		"/api/admin/jobs/realtime/:taskId/retry",
@@ -3759,7 +3720,11 @@ export const demoHandlers = [
 	http.get("/api/admin/jobs/sync/runtime-config", async ({ request }) => {
 		const network = await applyNetworkProfile(request);
 		if (network) return network;
-		return json(currentModel().adminJobs.syncRuntimeConfig);
+		const config = currentModel().adminJobs.syncRuntimeConfig;
+		return json({
+			...config,
+			recent_sync_tasks: config.recent_sync_tasks.map(withTaskLabel),
+		});
 	}),
 	http.patch("/api/admin/jobs/sync/runtime-config", async ({ request }) => {
 		const network = await applyNetworkProfile(request);

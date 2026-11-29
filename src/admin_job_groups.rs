@@ -12,6 +12,8 @@
 
 use crate::jobs;
 
+use serde::Serialize;
+
 /// Task types outside the executor registry: PostgreSQL routes write them as
 /// tracking rows, so the registry in `postgres_server` never claims them.
 pub(crate) const TASK_TRANSLATION_GENERATE: &str = "translation.generate";
@@ -35,19 +37,52 @@ pub(crate) const POSTGRES_TASK_EXECUTOR_TYPES: &[&str] = &[
     crate::postgres_tasks::TASK_POLISH_BACKFILL,
 ];
 
+/// One imported-only task type and the label history renders for it.
+#[derive(Debug, Serialize)]
+pub(crate) struct AdminJobLegacyTaskType {
+    pub(crate) task_type: &'static str,
+    pub(crate) label: &'static str,
+}
+
 /// Imported SQLite task types the PostgreSQL runtime never writes.
 ///
 /// They remain in history so the job center can explain past failures, but the
-/// overview counters and dashboard rollups exclude them.
-pub(crate) const LEGACY_TASK_TYPES: &[&str] = &[
-    crate::postgres_tasks::TASK_SYNC_SUBSCRIPTIONS,
-    jobs::TASK_SUMMARIZE_RELEASE_SMART_BATCH,
-    jobs::TASK_RELEASE_EVIDENCE,
-    crate::jobs::TASK_SYNC_STARRED_DELTA,
-    crate::jobs::TASK_SYNC_STARRED_RECONCILE,
-    jobs::TASK_BRIEF_HISTORY_RECOMPUTE,
-    jobs::TASK_BRIEF_REFRESH_CONTENT,
-    jobs::TASK_WEBHOOK_PUSH_AUDIT,
+/// overview counters and dashboard rollups exclude them. Labels live here for
+/// the same reason runtime labels live on [`AdminJobTaskTypeSpec`]: no reader
+/// keeps a second type-to-label table.
+pub(crate) const LEGACY_TASK_TYPES: &[AdminJobLegacyTaskType] = &[
+    AdminJobLegacyTaskType {
+        task_type: crate::postgres_tasks::TASK_SYNC_SUBSCRIPTIONS,
+        label: "订阅同步",
+    },
+    AdminJobLegacyTaskType {
+        task_type: jobs::TASK_SUMMARIZE_RELEASE_SMART_BATCH,
+        label: "批量润色 Release",
+    },
+    AdminJobLegacyTaskType {
+        task_type: jobs::TASK_RELEASE_EVIDENCE,
+        label: "差异证据采集",
+    },
+    AdminJobLegacyTaskType {
+        task_type: crate::jobs::TASK_SYNC_STARRED_DELTA,
+        label: "星标增量同步",
+    },
+    AdminJobLegacyTaskType {
+        task_type: crate::jobs::TASK_SYNC_STARRED_RECONCILE,
+        label: "星标全量对账",
+    },
+    AdminJobLegacyTaskType {
+        task_type: jobs::TASK_BRIEF_HISTORY_RECOMPUTE,
+        label: "日报历史重算",
+    },
+    AdminJobLegacyTaskType {
+        task_type: jobs::TASK_BRIEF_REFRESH_CONTENT,
+        label: "日报内容修复",
+    },
+    AdminJobLegacyTaskType {
+        task_type: jobs::TASK_WEBHOOK_PUSH_AUDIT,
+        label: "Webhook 定时巡查",
+    },
 ];
 
 /// How a task type enters the queue. The job center exposes these as the
@@ -64,6 +99,12 @@ pub(crate) struct AdminJobTaskTypeSpec {
     pub(crate) task_type: &'static str,
     pub(crate) label: &'static str,
     pub(crate) lane: AdminJobTaskLane,
+    /// Whether an operator may start this type by hand.
+    ///
+    /// Declared on the spec rather than kept in a second allowlist: a type that
+    /// accepts a manual trigger and a type that exists in the taxonomy can then
+    /// never disagree about the same task type.
+    pub(crate) triggerable: bool,
     /// Parameter form the job center renders before a manual trigger.
     pub(crate) trigger_params: &'static [AdminJobTriggerParam],
 }
@@ -98,13 +139,19 @@ const fn spec(
     label: &'static str,
     lane: AdminJobTaskLane,
 ) -> AdminJobTaskTypeSpec {
-    spec_with_params(task_type, label, lane, &[])
+    AdminJobTaskTypeSpec {
+        task_type,
+        label,
+        lane,
+        triggerable: false,
+        trigger_params: &[],
+    }
 }
 
 /// Declare a task type that an operator may also trigger by hand.
 ///
-/// `NO_TRIGGER_PARAMS` is the common case: the task takes no input, so the job
-/// center renders a confirmation instead of a form.
+/// An empty `trigger_params` is valid: the job center then renders a
+/// confirmation instead of a form.
 const fn spec_with_params(
     task_type: &'static str,
     label: &'static str,
@@ -115,6 +162,7 @@ const fn spec_with_params(
         task_type,
         label,
         lane,
+        triggerable: true,
         trigger_params,
     }
 }
@@ -313,18 +361,26 @@ pub(crate) fn scheduled_group_task_types(group_key: &str) -> Vec<&'static str> {
 }
 
 pub(crate) fn is_legacy_task_type(task_type: &str) -> bool {
-    LEGACY_TASK_TYPES.contains(&task_type)
+    LEGACY_TASK_TYPES
+        .iter()
+        .any(|legacy| legacy.task_type == task_type)
 }
 
-/// Task types an operator may start by hand.
+/// Display label for any task type the job center can render.
 ///
-/// Kept as an explicit allowlist rather than "any type with a form": a global
-/// sync reachable from one misplaced click costs far more than the convenience
-/// of exposing every type.
-pub(crate) const TRIGGERABLE_TASK_TYPES: &[&str] = &[crate::postgres_tasks::TASK_POLISH_BACKFILL];
-
-pub(crate) fn task_type_is_triggerable(task_type: &str) -> bool {
-    TRIGGERABLE_TASK_TYPES.contains(&task_type)
+/// Runtime types answer from [`ADMIN_JOB_TASK_GROUPS`], imported history from
+/// [`LEGACY_TASK_TYPES`]; an unknown type returns `None` so the caller can fall
+/// back to the raw `task_type`.
+pub(crate) fn task_type_label(task_type: &str) -> Option<&'static str> {
+    runtime_task_specs()
+        .find(|spec| spec.task_type == task_type)
+        .map(|spec| spec.label)
+        .or_else(|| {
+            LEGACY_TASK_TYPES
+                .iter()
+                .find(|legacy| legacy.task_type == task_type)
+                .map(|legacy| legacy.label)
+        })
 }
 
 /// Page bound a `polish.backfill` task should use.
@@ -428,19 +484,25 @@ mod tests {
     }
 
     #[test]
-    fn only_declared_types_are_triggerable() {
-        assert!(task_type_is_triggerable(
-            crate::postgres_tasks::TASK_POLISH_BACKFILL
-        ));
-        assert!(!task_type_is_triggerable(
-            crate::postgres_tasks::TASK_SYNC_RELEASES
-        ));
-        for task_type in TRIGGERABLE_TASK_TYPES {
-            assert!(
-                runtime_task_specs().any(|spec| spec.task_type == *task_type),
-                "{task_type} is triggerable but not a runtime task type"
-            );
+    fn triggerability_is_part_of_the_spec() {
+        let spec = |task_type: &str| {
+            runtime_task_specs()
+                .find(|spec| spec.task_type == task_type)
+                .expect("runtime task type")
+        };
+        assert!(spec(crate::postgres_tasks::TASK_POLISH_BACKFILL).triggerable);
+        assert!(!spec(crate::postgres_tasks::TASK_SYNC_RELEASES).triggerable);
+    }
+
+    #[test]
+    fn every_declared_task_type_has_a_label() {
+        for spec in runtime_task_specs() {
+            assert_eq!(task_type_label(spec.task_type), Some(spec.label));
         }
+        for legacy in LEGACY_TASK_TYPES {
+            assert_eq!(task_type_label(legacy.task_type), Some(legacy.label));
+        }
+        assert_eq!(task_type_label("unknown.task.type"), None);
     }
 
     #[test]
@@ -514,10 +576,11 @@ mod tests {
     fn legacy_types_are_outside_every_group_and_lane() {
         for legacy in LEGACY_TASK_TYPES {
             assert!(
-                group_for_task_type(legacy).is_none(),
-                "{legacy} must not be a runtime task type"
+                group_for_task_type(legacy.task_type).is_none(),
+                "{} must not be a runtime task type",
+                legacy.task_type
             );
-            assert!(is_legacy_task_type(legacy));
+            assert!(is_legacy_task_type(legacy.task_type));
         }
         assert!(is_legacy_task_type(
             crate::postgres_tasks::TASK_SYNC_SUBSCRIPTIONS

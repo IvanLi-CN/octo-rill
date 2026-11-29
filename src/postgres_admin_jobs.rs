@@ -76,7 +76,10 @@ fn require_admin_response(status: StatusCode) -> Response {
 // ---------------------------------------------------------------- overview
 
 fn legacy_task_types() -> Vec<&'static str> {
-    admin_job_groups::LEGACY_TASK_TYPES.to_vec()
+    admin_job_groups::LEGACY_TASK_TYPES
+        .iter()
+        .map(|legacy| legacy.task_type)
+        .collect()
 }
 
 pub(super) async fn overview(
@@ -152,7 +155,7 @@ pub(super) async fn overview(
 
 /// One task type as the job center's plan-task column needs it.
 #[derive(Debug, Serialize)]
-pub(super) struct PlanTaskTypeView {
+pub(crate) struct PlanTaskTypeView {
     task_type: &'static str,
     label: &'static str,
     group_key: &'static str,
@@ -174,24 +177,14 @@ pub(super) struct PlanTaskTriggerParamView {
 
 /// Every runtime task type with its group, lane and trigger contract.
 ///
-/// The plan-task column renders itself from this instead of keeping another
-/// literal list: a task type added on the server then appears without a second
-/// edit, which is exactly what the frontend literals failed to do.
-pub(super) async fn admin_plan_tasks(
-    State(state): State<PostgresServerState>,
-    session: Session,
-) -> Response {
-    if let Err(status) = require_admin(&state, &session).await {
-        return require_admin_response(status);
-    }
+/// The web app renders labels and lane membership from this single projection:
+/// a task type added on the server then appears without a second edit, which is
+/// exactly what the frontend literals failed to do. The plan-task column keeps
+/// the `scheduled` lane; the response stays complete so every other reader can
+/// use it too.
+pub(crate) fn task_catalogue() -> Vec<PlanTaskTypeView> {
     let mut items = Vec::new();
     for spec in crate::admin_job_groups::runtime_task_specs() {
-        // The plan-task column lists the scheduled lane only. Every runtime type
-        // would put realtime work such as translation.generate beside it, and
-        // selecting one of those then shows an empty record list by design.
-        if spec.lane != crate::admin_job_groups::AdminJobTaskLane::Scheduled {
-            continue;
-        }
         let Some(group) = crate::admin_job_groups::group_for_task_type(spec.task_type) else {
             continue;
         };
@@ -218,11 +211,21 @@ pub(super) async fn admin_plan_tasks(
                 crate::admin_job_groups::AdminJobTaskLane::UserSync => "user_sync",
                 crate::admin_job_groups::AdminJobTaskLane::Realtime => "realtime",
             },
-            triggerable: crate::admin_job_groups::task_type_is_triggerable(spec.task_type),
+            triggerable: spec.triggerable,
             trigger_params,
         });
     }
-    Json(json!({ "items": items })).into_response()
+    items
+}
+
+pub(super) async fn admin_plan_tasks(
+    State(state): State<PostgresServerState>,
+    session: Session,
+) -> Response {
+    if let Err(status) = require_admin(&state, &session).await {
+        return require_admin_response(status);
+    }
+    Json(json!({ "items": task_catalogue() })).into_response()
 }
 
 // ------------------------------------------------------------ task listing
@@ -269,6 +272,9 @@ struct RealtimeTaskRow {
 struct RealtimeTaskItem {
     id: String,
     task_type: String,
+    /// Resolved from the taxonomy so every row carries what it renders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<&'static str>,
     task_group: Option<String>,
     legacy: bool,
     status: String,
@@ -297,6 +303,7 @@ impl From<RealtimeTaskRow> for RealtimeTaskItem {
         let legacy = admin_job_groups::is_legacy_task_type(&row.task_type);
         Self {
             id: row.id,
+            label: admin_job_groups::task_type_label(&row.task_type),
             task_type: row.task_type,
             task_group,
             legacy,
@@ -431,7 +438,12 @@ fn task_group_task_types(task_group: &str) -> Option<Vec<&'static str>> {
             Some(admin_job_groups::lane_task_types(AdminJobTaskLane::UserSync).collect())
         }
         "realtime" => Some(admin_job_groups::lane_task_types(AdminJobTaskLane::Realtime).collect()),
-        "legacy" => Some(admin_job_groups::LEGACY_TASK_TYPES.to_vec()),
+        "legacy" => Some(
+            admin_job_groups::LEGACY_TASK_TYPES
+                .iter()
+                .map(|legacy| legacy.task_type)
+                .collect(),
+        ),
         group_key => admin_job_groups::find_group(group_key)
             .map(|group| group.task_types.iter().map(|spec| spec.task_type).collect()),
     }
@@ -472,6 +484,8 @@ pub(crate) struct SubscriptionRunsQuery {
 struct SubscriptionRunTaskItem {
     id: String,
     task_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<&'static str>,
     status: String,
     user_id: Option<String>,
     created_at: DateTime<Utc>,
@@ -741,6 +755,7 @@ fn summarize_subscription_run(
         }
         tasks.push(SubscriptionRunTaskItem {
             id: row.id,
+            label: admin_job_groups::task_type_label(&row.task_type),
             task_type: row.task_type,
             status: row.status,
             user_id,
@@ -849,6 +864,7 @@ fn summarize_imported_subscription_run(
         },
         tasks: vec![SubscriptionRunTaskItem {
             id: row.id,
+            label: admin_job_groups::task_type_label(&row.task_type),
             task_type: row.task_type,
             status: row.status,
             user_id,
@@ -1553,6 +1569,8 @@ struct RealtimeTaskDetailRow {
 struct RealtimeTaskDetailItem {
     id: String,
     task_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<&'static str>,
     task_group: Option<String>,
     legacy: bool,
     status: String,
@@ -1682,6 +1700,7 @@ async fn load_task_detail(
     Ok(Some(RealtimeTaskDetailResponse {
         task: RealtimeTaskDetailItem {
             id: row.id,
+            label: admin_job_groups::task_type_label(&row.task_type),
             task_group: admin_job_groups::group_for_task_type(&row.task_type)
                 .map(|group| group.key.to_owned()),
             legacy: admin_job_groups::is_legacy_task_type(&row.task_type),
@@ -2122,6 +2141,30 @@ mod tests {
         let legacy = task_group_task_types("legacy").expect("legacy filter");
         assert!(legacy.contains(&crate::postgres_tasks::TASK_SYNC_SUBSCRIPTIONS));
         assert!(!legacy.contains(&admin_job_groups::TASK_TRANSLATION_GENERATE));
+    }
+
+    #[test]
+    fn plan_task_catalogue_covers_every_runtime_type() {
+        let catalogue = task_catalogue();
+        assert_eq!(
+            catalogue.len(),
+            admin_job_groups::runtime_task_specs().count()
+        );
+        assert!(catalogue.iter().all(|item| !item.label.is_empty()));
+        assert_eq!(
+            catalogue
+                .iter()
+                .filter(|item| item.lane == "scheduled")
+                .count(),
+            admin_job_groups::lane_task_types(admin_job_groups::AdminJobTaskLane::Scheduled)
+                .count()
+        );
+        let polish = catalogue
+            .iter()
+            .find(|item| item.task_type == crate::postgres_tasks::TASK_POLISH_BACKFILL)
+            .expect("polish backfill in catalogue");
+        assert!(polish.triggerable);
+        assert_eq!(polish.trigger_params.len(), 1);
     }
 
     #[test]
