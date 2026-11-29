@@ -7,6 +7,7 @@ import {
 	PopoverContent,
 	PopoverTrigger,
 } from "@/components/ui/popover";
+import { Play } from "lucide-react";
 import { useState } from "react";
 
 type PlanTaskColumnProps = {
@@ -68,7 +69,7 @@ export function PlanTaskColumn({
 							return (
 								<li key={task.task_type}>
 									<div
-										className={`flex items-center gap-1 rounded-md pr-1 transition-colors ${
+										className={`flex items-center gap-1 rounded-md p-1 transition-colors ${
 											selected ? "bg-accent" : "hover:bg-accent/60"
 										}`}
 									>
@@ -76,7 +77,7 @@ export function PlanTaskColumn({
 											type="button"
 											onClick={() => onSelect(task.task_type)}
 											aria-current={selected ? "true" : undefined}
-											className="min-w-0 flex-1 rounded-md px-2 py-1.5 text-left"
+											className="min-w-0 flex-1 rounded-md px-2.5 py-2 text-left"
 										>
 											<span className="block truncate text-sm">
 												{task.label}
@@ -138,13 +139,14 @@ function TriggerControl({
 			<PopoverTrigger asChild>
 				<Button
 					type="button"
-					size="sm"
-					variant="outline"
-					className="shrink-0"
+					size="icon"
+					variant="ghost"
+					className="text-muted-foreground hover:text-foreground size-7 shrink-0"
 					disabled={busy}
 					aria-label={`触发 ${task.label}`}
+					title={`触发 ${task.label}`}
 				>
-					触发
+					<Play className="size-3.5" />
 				</Button>
 			</PopoverTrigger>
 			<PopoverContent align="end" className="w-72 space-y-3">
