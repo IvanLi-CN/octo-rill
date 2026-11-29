@@ -867,6 +867,7 @@ function filterTasks(
 		"webhook.push.manage": true,
 		"retry.recent_failures": true,
 		"release.reading_backfill": true,
+		"polish.backfill": true,
 	};
 	const legacyTaskTypes: Record<string, true> = {
 		"sync.subscriptions": true,
@@ -3303,6 +3304,50 @@ export const demoHandlers = [
 		const network = await applyNetworkProfile(request);
 		if (network) return network;
 		return json(currentModel().adminJobs.overview);
+	}),
+	http.get("/api/admin/jobs/plan-tasks", async ({ request }) => {
+		const network = await applyNetworkProfile(request);
+		if (network) return network;
+		return json({
+			items: [
+				{
+					task_type: "polish.backfill",
+					label: "润色受众变体回填",
+					group_key: "translation",
+					group_label: "翻译",
+					lane: "scheduled",
+					triggerable: true,
+					trigger_params: [
+						{
+							name: "page_size",
+							label: "单次扫描 Release 数",
+							kind: "integer",
+							min: 25,
+							max: 100,
+							default: 25,
+						},
+					],
+				},
+				{
+					task_type: "brief.daily_slot",
+					label: "定时日报",
+					group_key: "briefs",
+					group_label: "日报",
+					lane: "scheduled",
+					triggerable: false,
+					trigger_params: [],
+				},
+				{
+					task_type: "sync.releases",
+					label: "同步 Release",
+					group_key: "sync",
+					group_label: "同步",
+					lane: "scheduled",
+					triggerable: false,
+					trigger_params: [],
+				},
+			],
+		});
 	}),
 	http.get("/api/admin/jobs/realtime", async ({ request }) => {
 		const url = new URL(request.url);
