@@ -256,6 +256,9 @@ struct RealtimeTaskRow {
     parent_task_id: Option<String>,
     cancel_requested: bool,
     error_message: Option<String>,
+    /// Present so a plan-task card can render structure the type cares about
+    /// (`polish.backfill` shows its scan counters) without a second request.
+    result_json: Option<String>,
     created_at: DateTime<Utc>,
     started_at: Option<DateTime<Utc>>,
     finished_at: Option<DateTime<Utc>>,
@@ -275,6 +278,10 @@ struct RealtimeTaskItem {
     parent_task_id: Option<String>,
     cancel_requested: bool,
     error_message: Option<String>,
+    /// Omitted when the task never wrote a result, which is the common case for
+    /// queued and running rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result_json: Option<String>,
     created_at: DateTime<Utc>,
     started_at: Option<DateTime<Utc>>,
     finished_at: Option<DateTime<Utc>>,
@@ -300,6 +307,7 @@ impl From<RealtimeTaskRow> for RealtimeTaskItem {
             parent_task_id: row.parent_task_id,
             cancel_requested: row.cancel_requested,
             error_message: row.error_message,
+            result_json: row.result_json,
             created_at: row.created_at,
             started_at: row.started_at,
             finished_at: row.finished_at,
@@ -367,7 +375,7 @@ async fn load_realtime_tasks(
     let mut items_query = QueryBuilder::<Postgres>::new(format!(
         "SELECT id, task_type, status, source, {SKIPPED_EXPRESSION} AS skipped, \
          requested_by, parent_task_id, (cancel_requested <> 0) AS cancel_requested, \
-         error_message, created_at, started_at, finished_at, updated_at \
+         error_message, result_json, created_at, started_at, finished_at, updated_at \
          FROM public.job_tasks WHERE 1 = 1"
     ));
     push_task_filters(&mut items_query, filters);

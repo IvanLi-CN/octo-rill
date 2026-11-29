@@ -932,6 +932,7 @@ export type AdminRealtimeTaskItem = {
 	parent_task_id: string | null;
 	cancel_requested: boolean;
 	error_message: string | null;
+	result_json?: string | null;
 	created_at: string;
 	started_at: string | null;
 	finished_at: string | null;
