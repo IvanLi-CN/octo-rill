@@ -414,6 +414,20 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_lane_excludes_realtime_types() {
+        // The plan-task column lists the scheduled lane; anything else would show
+        // an empty record list when selected, because the records query filters
+        // by task_group=scheduled.
+        let scheduled: Vec<&str> = runtime_task_specs()
+            .filter(|spec| spec.lane == AdminJobTaskLane::Scheduled)
+            .map(|spec| spec.task_type)
+            .collect();
+        assert!(scheduled.contains(&crate::postgres_tasks::TASK_POLISH_BACKFILL));
+        assert!(!scheduled.contains(&TASK_TRANSLATION_GENERATE));
+        assert!(!scheduled.contains(&crate::postgres_tasks::TASK_SYNC_STARRED));
+    }
+
+    #[test]
     fn only_declared_types_are_triggerable() {
         assert!(task_type_is_triggerable(
             crate::postgres_tasks::TASK_POLISH_BACKFILL
