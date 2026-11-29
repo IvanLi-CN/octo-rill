@@ -6663,8 +6663,7 @@ export function JobManagement({
 																PLAN_TASK_RUN_RENDERERS[task.task_type];
 															if (!renderer) return null;
 															const summary = parsePlanTaskResult(
-																(task as { result_json?: string | null })
-																	.result_json,
+																task.result_json,
 															);
 															return summary ? renderer(summary) : null;
 														})()}
