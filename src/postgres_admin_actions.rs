@@ -319,7 +319,7 @@ pub(crate) async fn admin_trigger_plan_task(
     else {
         return bad_request("unknown plan task type");
     };
-    if !crate::admin_job_groups::task_type_is_triggerable(spec.task_type) {
+    if !spec.triggerable {
         return bad_request("this plan task does not support manual triggers");
     }
     let params =

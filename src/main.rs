@@ -102,6 +102,20 @@ use dotenvy::{dotenv, from_filename};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Tooling contract: the same projection the HTTP endpoint serves, without
+    // booting config, tracing or the database. `pg_seed_scheduler_test.py` and
+    // the web fixture generator read it instead of parsing Rust source.
+    if std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--print-task-catalogue")
+    {
+        let catalogue = serde_json::json!({
+            "items": postgres_admin_jobs::task_catalogue(),
+            "legacy_items": admin_job_groups::LEGACY_TASK_TYPES,
+        });
+        println!("{}", serde_json::to_string_pretty(&catalogue)?);
+        return Ok(());
+    }
     from_filename(".env.local").ok();
     dotenv().ok();
     observability::init_tracing();

@@ -359,6 +359,11 @@ jobs:
       - name: Run cargo test
         run: cargo test --locked --all-features
 
+      - name: Task catalogue fixture freshness
+        run: |
+          cargo build --locked --bin octo-rill
+          python3 scripts/generate_task_catalogue.py --check
+
   frontend-e2e:
     name: Frontend E2E
     runs-on: ubuntu-24.04
