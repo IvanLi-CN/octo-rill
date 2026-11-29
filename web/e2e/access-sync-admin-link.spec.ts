@@ -9,6 +9,7 @@ import {
 } from "@playwright/test";
 
 import { buildMockMeResponse } from "./mockApi";
+import { TASK_LABEL_BY_TYPE } from "../src/admin/taskCatalogue.generated";
 
 const CURRENT_USER_ID = "2f4k7m9p3x6c8v2a";
 const ACCESS_TASK_ID = "task-access-click";
@@ -133,6 +134,7 @@ test("dashboard sync click creates the same access-refresh task visible in admin
 	const accessRefreshTask = {
 		id: ACCESS_TASK_ID,
 		task_type: "sync.access_refresh",
+		label: TASK_LABEL_BY_TYPE["sync.access_refresh"],
 		status: "failed",
 		source: "api.sync_all",
 		requested_by: CURRENT_USER_ID,
