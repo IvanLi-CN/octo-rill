@@ -186,6 +186,12 @@ pub(super) async fn admin_plan_tasks(
     }
     let mut items = Vec::new();
     for spec in crate::admin_job_groups::runtime_task_specs() {
+        // The plan-task column lists the scheduled lane only. Every runtime type
+        // would put realtime work such as translation.generate beside it, and
+        // selecting one of those then shows an empty record list by design.
+        if spec.lane != crate::admin_job_groups::AdminJobTaskLane::Scheduled {
+            continue;
+        }
         let Some(group) = crate::admin_job_groups::group_for_task_type(spec.task_type) else {
             continue;
         };
