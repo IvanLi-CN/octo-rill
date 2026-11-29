@@ -4929,16 +4929,6 @@ export function JobManagement({
 		return inflight;
 	}, [scheduledRuns]);
 
-	const visibleScheduledRuns = useMemo(
-		() =>
-			selectedPlanTaskType
-				? scheduledRuns.filter(
-						(task) => task.task_type === selectedPlanTaskType,
-					)
-				: scheduledRuns,
-		[scheduledRuns, selectedPlanTaskType],
-	);
-
 	const loadScheduledRuns = useCallback(
 		async (options?: LoadOptions) => {
 			if (
@@ -4959,21 +4949,20 @@ export function JobManagement({
 				const params = new URLSearchParams();
 				params.set("status", scheduledRunStatusFilter);
 				params.set("task_group", "scheduled");
+				// Filter on the server: the records list is paginated, so filtering
+				// one page in the browser shows an empty column whenever the
+				// selected type is not on that page.
+				if (selectedPlanTaskType) {
+					params.set("task_type", selectedPlanTaskType);
+				}
 				params.set("page", String(scheduledRunPage));
 				params.set("page_size", String(TASK_PAGE_SIZE));
 				const res = await apiGetAdminRealtimeTasks(params);
 				if (requestId !== scheduledRunsRequestIdRef.current) {
 					return;
 				}
-				const scheduledItems = res.items.filter(
-					(task) => GENERAL_SCHEDULED_TASK_TYPES[task.task_type],
-				);
-				const scheduledTotal =
-					scheduledItems.length === res.items.length
-						? res.total
-						: scheduledItems.length;
-				setScheduledRuns(scheduledItems);
-				setScheduledRunTotal(scheduledTotal);
+				setScheduledRuns(res.items);
+				setScheduledRunTotal(res.total);
 				scheduledRunsLoadedOnceRef.current = true;
 			} catch (err) {
 				if (requestId !== scheduledRunsRequestIdRef.current) {
@@ -4987,8 +4976,14 @@ export function JobManagement({
 				}
 			}
 		},
-		[scheduledRunPage, scheduledRunStatusFilter],
+		[scheduledRunPage, scheduledRunStatusFilter, selectedPlanTaskType],
 	);
+
+	// The first type is selected once the catalogue arrives; load its records
+	// then, otherwise the column stays on the default page of every type.
+	useEffect(() => {
+		if (selectedPlanTaskType) void loadScheduledRuns();
+	}, [selectedPlanTaskType, loadScheduledRuns]);
 	const triggerPlanTask = useCallback(
 		async (taskType: string, params: Record<string, number>) => {
 			setPlanTaskTriggerBusy(taskType);
@@ -6864,7 +6859,7 @@ export function JobManagement({
 										/>
 									) : (
 										<div className="space-y-2">
-											{visibleScheduledRuns.map((task) => {
+											{scheduledRuns.map((task) => {
 												const busy = taskActionBusyId === task.id;
 												const displayStatus = realtimeTaskDisplayStatus(task);
 												const tone = taskStatusTone(displayStatus);

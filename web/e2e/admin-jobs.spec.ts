@@ -105,6 +105,46 @@ async function installAdminJobsMocks(
 			finished_at: "2026-02-26T00:01:00Z",
 			updated_at: "2026-02-26T00:01:00Z",
 		},
+		...Array.from({ length: 25 }, (_, index) => ({
+			id: `task-sync-bulk-${index}`,
+			task_type: "sync.releases",
+			task_group: "sync",
+			legacy: false,
+			status: "succeeded",
+			source: "scheduler",
+			requested_by: null,
+			parent_task_id: null,
+			cancel_requested: false,
+			error_message: null,
+			created_at: "2026-02-26T03:00:00Z",
+			started_at: "2026-02-26T03:00:05Z",
+			finished_at: "2026-02-26T03:01:00Z",
+			updated_at: "2026-02-26T03:01:00Z",
+		})),
+		{
+			id: "task-polish-backfill-1",
+			task_type: "polish.backfill",
+			task_group: "translation",
+			legacy: false,
+			status: "succeeded",
+			source: "scheduler.polish_backfill",
+			requested_by: null,
+			parent_task_id: null,
+			cancel_requested: false,
+			error_message: null,
+			result_json: JSON.stringify({
+				scanned: 25,
+				admitted: 61,
+				cursor: 12345678,
+				complete: false,
+				quota_scanned: 0,
+				quota_requeued: 0,
+			}),
+			created_at: "2026-02-26T02:00:00Z",
+			started_at: "2026-02-26T02:00:05Z",
+			finished_at: "2026-02-26T02:01:00Z",
+			updated_at: "2026-02-26T02:01:00Z",
+		},
 		{
 			id: "task-running-1",
 			task_type: "translation.generate",
@@ -1263,6 +1303,7 @@ async function installAdminJobsMocks(
 							"webhook.push.manage": true,
 							"retry.recent_failures": true,
 							"release.reading_backfill": true,
+							"polish.backfill": true,
 						}[task.task_type],
 					);
 				}
@@ -1308,13 +1349,24 @@ async function installAdminJobsMocks(
 				}
 				return true;
 			});
+			// Paginate like the server: a client-side filter over one page is the
+			// bug this suite guards, so the mock must not hand back every row.
+			const pageNumber = Math.max(
+				1,
+				Number(url.searchParams.get("page") ?? "1"),
+			);
+			const pageSize = Math.max(
+				1,
+				Number(url.searchParams.get("page_size") ?? "20"),
+			);
+			const start = (pageNumber - 1) * pageSize;
 			return json(route, {
-				items: filtered.map((task) => ({
+				items: filtered.slice(start, start + pageSize).map((task) => ({
 					...task,
 					skipped: task.id === "task-subscriptions-skipped",
 				})),
-				page: 1,
-				page_size: 20,
+				page: pageNumber,
+				page_size: pageSize,
 				total: filtered.length,
 			});
 		}
@@ -2234,6 +2286,49 @@ async function installAdminJobsMocks(
 			return json(route, webhookPushRuntimeConfig);
 		}
 
+		if (req.method() === "GET" && pathname === "/api/admin/jobs/plan-tasks") {
+			return json(route, {
+				items: [
+					{
+						task_type: "translation.generate",
+						label: "翻译生成",
+						group_key: "translation",
+						group_label: "翻译",
+						lane: "scheduled",
+						triggerable: false,
+						trigger_params: [],
+					},
+					{
+						task_type: "brief.daily_slot",
+						label: "定时日报",
+						group_key: "briefs",
+						group_label: "日报",
+						lane: "scheduled",
+						triggerable: false,
+						trigger_params: [],
+					},
+					{
+						task_type: "polish.backfill",
+						label: "润色受众变体回填",
+						group_key: "translation",
+						group_label: "翻译",
+						lane: "scheduled",
+						triggerable: true,
+						trigger_params: [
+							{
+								name: "page_size",
+								label: "单次扫描 Release 数",
+								kind: "integer",
+								min: 25,
+								max: 100,
+								default: 25,
+							},
+						],
+					},
+				],
+			});
+		}
+
 		if (
 			req.method() === "PATCH" &&
 			pathname === "/api/admin/jobs/webhook-push/runtime-config"
@@ -2738,6 +2833,25 @@ test("admin can manage jobs center", async ({ page }) => {
 	await expect(
 		page.getByText("sync.subscriptions", { exact: true }),
 	).toHaveCount(0);
+
+	await expect(page.getByRole("heading", { name: "任务类型" })).toBeVisible();
+
+	// Selecting a type must show that type's records. Filtering one page in the
+	// browser left the column blank whenever the selected type was not on that
+	// page, and the empty state stayed hidden because the unfiltered list was
+	// non-empty: the user saw nothing at all.
+	const scheduledPanel = page.getByRole("tabpanel", { name: "计划任务" });
+	// polish.backfill has a record, but it is ordered after the first page of
+	// every other scheduled type, so a client-side filter over one page shows
+	// nothing for it.
+	await page
+		.getByRole("button", { name: "润色受众变体回填 polish.backfill" })
+		.click();
+	await expect(
+		scheduledPanel.getByText(/polish\.backfill/).first(),
+	).toBeVisible();
+	await expect(scheduledPanel.getByText(/ID:/).first()).toBeVisible();
+	await expect(scheduledPanel.getByText("暂无运行记录")).toHaveCount(0);
 	await expect(page.getByText("执行时间配置（24小时槽）")).toHaveCount(0);
 
 	await subscriptionsTab.click();
