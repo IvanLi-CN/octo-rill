@@ -11,7 +11,7 @@
   - `postgres_admin_ai_records.rs` 3,629 行、0 个直接测试，与死文件 89% 行级相同，69 个同名函数。
   - 活 SQL 仍有 25 处 `julianday()`，库中无该函数，靠 `pg_sql()` 扫描器改写方言、占位符与表前缀。
   - `public` 与 `octo_rill` 各有同名表；`octo_rill` 20 张表中仅 `tower_sessions`、迁移记录与 3 行控制/标志有数据，`content_processing_control` 与 `public` 取值相反。
-- In scope: 不可达模块删除、共用纯核心抽取、原生 PostgreSQL SQL、schema 收敛、测试迁移与 CI PostgreSQL 测试层、SQLite 迁移历史退役、退役保留与生命周期处置。
+- In scope: 不可达模块删除、共用纯核心抽取、原生 PostgreSQL SQL、schema 收敛、测试迁移与 CI PostgreSQL 测试层、SQLite 迁移历史退役、退役保留与生命周期处置、治理账本 `repo_refresh_governance_*` 及其读写路径退役（替代读模型见 [`../repo-refresh-governance/SPEC.md`](../repo-refresh-governance/SPEC.md)）。
 - Out of scope: 翻译/润色语义本身（PGCP）、`api.rs`/`sync.rs` 的其余大文件拆分、部署拓扑、把 SQLite 恢复为可运行后端。
 
 ## Terms and Interfaces
@@ -70,7 +70,7 @@
 
 ### REQ-RTR-008 功能门禁
 
-- 删除 `translation.generate` 旧自动入队之前，PGCP 的翻译全局通路 MUST 已发布等价结果，并满足 `REQ-PGCP-006`。
+- 删除 `translation.generate` 旧自动入队之前，PGCP 的翻译全局通路 MUST 已发布等价结果，并满足 [`REQ-PGCP-006`](../postgres-content-processing/SPEC.md)（见 [postgres-content-processing](../postgres-content-processing/SPEC.md)）。
 - 按用户翻译表 `translation_work_items` / `translation_requests` 与 `ai_translations` 的只读兼容 MUST 保留；删除的是写入方与运行时代码，不是历史行。
 
 ### REQ-RTR-009 在线迁移 operator 与接口退役
@@ -84,6 +84,14 @@
 - `superseded` 标记 MUST 随替代需求合并立即生效，不等删除完成；删除完成后相关篇目 MUST 为 `superseded` 或 `archived`。
 - 词表 MUST 区分“旧事实”与“退役运行时”。仅顺带提及 SQLite 的篇目 MUST 只在契约语义变化时加注。
 
+### REQ-RTR-011 治理账本退役
+
+- 当 `repo_refresh_governance_snapshots`、`repo_refresh_governance_cycles`、`repo_refresh_governance_cycle_members`、`repo_refresh_governance_retention_state` 与 `admin_runtime_settings.repo_refresh_system_budget_per_window` 既无写入方也无读方时，MUST 以新 `migrations_pg` forward migration 删除；MUST NOT 修改已发布迁移。
+- 删除前 MUST 先切换管理端仓库治理读模型与公开指标到 `repo_release_sync_state`，并移除 `GET/PATCH /api/admin/jobs/sync/runtime-config`、Admin Jobs 设置页与 [brief-snapshot-timezone](../brief-snapshot-timezone/contracts/http-apis.md) 中的 `repo_refresh_system_budget_per_window`；否则删除会清空 `/admin/repos` 数据源并破坏同步设置。
+- 导入库中的历史行属于旧事实；若删除，MUST 在维护记录中声明不再可查，MUST NOT 保留只读假象的接口。
+- Inputs: 读写方引用清单与迁移版本。
+- Outputs: 单一 `public` schema，无无主治理表。
+
 ## Non-goals
 
 - 不做大爆炸重写；不重写本主题外的业务逻辑。
@@ -94,15 +102,16 @@
 
 ## Verification
 
-- VER-RTR-REACH: covers REQ-RTR-001、REQ-RTR-007。模块树与两个独立二进制构建通过；`allow(dead_code)` 清单归零；标签包含完整退役源码。
-- VER-RTR-CORE: covers REQ-RTR-002。共用函数单实现；抽取面清单逐项有活模块归属；管理读模型只剩一份。
-- VER-RTR-SQL: covers REQ-RTR-003。方言 `grep` 零命中；同一查询在空库与导入库计划一致。
-- VER-RTR-SCHEMA: covers REQ-RTR-004、REQ-RTR-006。仅解析出 `public`；控制行唯一；会话与迁移同 schema；升级后服务可启动。
-- VER-RTR-TESTS: covers REQ-RTR-005。CI PostgreSQL job 绿；删除前后测试数不降；无新增常驻 `#[ignore]`。
-- VER-RTR-GATES: covers REQ-RTR-003、REQ-RTR-004。`grep -RE 'julianday|json_extract|sqlite_master|INSERT OR IGNORE' src/postgres_*.rs` 与 `grep -R 'allow(dead_code)' src/` 归零；`bash scripts/check-spec-lifecycle.sh` 绿。
-- VER-RTR-FUNCTIONAL-GATE: covers REQ-RTR-008。翻译全局通路等价结果已发布；按用户端点 wire shape 快照不变；旧事实行未被改写。
-- VER-RTR-OPERATOR: covers REQ-RTR-009。退役后迁移管理接口与其控件不存在；不得只读展示陈旧运行。
-- VER-RTR-LIFECYCLE: covers REQ-RTR-010。`scripts/check-spec-lifecycle.sh` 绿；superseded 行均有后继；词表无 `legacy` 裸用。
+- VER-RTR-REACH: covers: `REQ-RTR-001`, `REQ-RTR-007`. 模块树与两个独立二进制构建通过；`allow(dead_code)` 清单归零；标签包含完整退役源码。
+- VER-RTR-CORE: covers: `REQ-RTR-002`. 共用函数单实现；抽取面清单逐项有活模块归属；管理读模型只剩一份。
+- VER-RTR-SQL: covers: `REQ-RTR-003`. 方言 `grep` 零命中；同一查询在空库与导入库计划一致。
+- VER-RTR-SCHEMA: covers: `REQ-RTR-004`, `REQ-RTR-006`. 仅解析出 `public`；控制行唯一；会话与迁移同 schema；升级后服务可启动。
+- VER-RTR-TESTS: covers: `REQ-RTR-005`. CI PostgreSQL job 绿；删除前后测试数不降；无新增常驻 `#[ignore]`。
+- VER-RTR-GATES: covers: `REQ-RTR-003`, `REQ-RTR-004`. `grep -RE 'julianday|json_extract|sqlite_master|INSERT OR IGNORE' src/postgres_*.rs` 与 `grep -R 'allow(dead_code)' src/` 归零；`bash scripts/check-spec-lifecycle.sh` 绿。
+- VER-RTR-FUNCTIONAL-GATE: covers: `REQ-RTR-008`, `REQ-PGCP-006`. 翻译全局通路等价结果已发布；按用户端点 wire shape 快照不变；旧事实行未被改写。
+- VER-RTR-OPERATOR: covers: `REQ-RTR-009`. 退役后迁移管理接口与其控件不存在；不得只读展示陈旧运行。
+- VER-RTR-LIFECYCLE: covers: `REQ-RTR-010`. `scripts/check-spec-lifecycle.sh` 绿；superseded 行均有后继；词表无 `legacy` 裸用。
+- VER-RTR-GOVERNANCE-LEDGER: covers: `REQ-RTR-011`. `grep -rn "repo_refresh_governance\|repo_refresh_system_budget" src/ web/src/ scripts/` 零命中（含 seed fixture），且删表迁移后 `/admin/repos` 两个读接口仍返回池与新鲜度。
 
 ## Interfaces & Contracts
 
@@ -118,3 +127,4 @@
 - [ADR 0023: PostgreSQL 作为运行时持久化权威](../../adr/0023-postgresql-runtime-authority.md)
 - [ADR 0024: PostgreSQL 原生全局内容处理运行时](../../adr/0024-postgres-content-processing-runtime.md)
 - [ADR 0025: 运行时 schema 收敛与 SQLite 退役边界](../../adr/0025-runtime-schema-convergence-and-sqlite-retirement.md)
+- [ADR 0026: 账号级同步拥有仓库新鲜度](../../adr/0026-account-sync-owns-repo-freshness.md)

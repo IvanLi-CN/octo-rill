@@ -1,6 +1,6 @@
 # 公开指标 API
 
-## 背景 / 问题陈述
+## Context and Scope
 
 外部客户端需要读取 OctoRill 中可公开展示的仓库刷新治理指标。现有管理 API 需要登录，且会携带更宽的内部管理读模型，不适合作为匿名数据源。趋势历史会在服务上线后逐步形成，因此冷启动不能等待完整历史。
 
@@ -10,7 +10,7 @@
 
 - 提供独立、无登录、只读的 `GET /api/public/metrics/v1/octo-rill`。
 - 响应顶层字段严格限制为 `deduplicatedRepositories`、`pressure`、`freshness`。
-- 当前值必须从真实治理快照和 runtime budget 计算；新部署第一次成功聚合即可提供数据。
+- 当前值必须从刷新池与逐仓同步账本实时派生；新部署第一次成功聚合即可提供数据。
 - 趋势按真实 UTC 小时样本累积；历史不足时返回已有点，不补零、不插值、不阻止当前值返回。
 - 将匿名接口的 CORS origin 与既有 credential CORS 隔离，并支持显式 allowlist 配置。
 - 为请求限流、重复刷新合并、缓存、条件请求和刷新失败时的 last-known-good 回退提供确定合同。
@@ -25,8 +25,8 @@
 ## Requirements
 
 - REQ-PUBLIC-METRICS-001: 未登录 `GET /api/public/metrics/v1/octo-rill` 必须返回只包含 `deduplicatedRepositories`、`pressure`、`freshness` 的 JSON。其他顶层字段不得出现在响应中。
-- REQ-PUBLIC-METRICS-002: `deduplicatedRepositories.value` 必须等于 `repo_refresh_governance_snapshots` 当前行数。`pressure.value` 必须沿用治理页口径 `sum(max(0, min(urgency_score, 4) - 1)) / repo_refresh_system_budget_per_window`。预算不可用或源数据无效时不得伪造成功值。
-- REQ-PUBLIC-METRICS-003: `freshness` 必须按 `priority_rank ASC, repo_id ASC` 排列；每项仅为 0 到 4 的 JSON 整数，分别表示不超过 4 小时、不超过 12 小时、不超过 24 小时、超过 24 小时和无成功记录。
+- REQ-PUBLIC-METRICS-002: `deduplicatedRepositories.value` 必须等于刷新池的去重仓库数；`pressure.value` 必须等于同一份池与逐仓同步账本派生出的平均老化倍数。两项口径由 [`repo-refresh-governance`](../repo-refresh-governance/SPEC.md) 的“刷新池”与“老化分桶、压力与覆盖率”需求拥有。源数据不可读时不得伪造成功值。
+- REQ-PUBLIC-METRICS-003: `freshness` 必须按 [`repo-refresh-governance`](../repo-refresh-governance/SPEC.md) 定义的治理优先级顺序排列；每项仅为 0 到 4 的 JSON 整数，分别表示不超过 30 分钟、不超过 6 小时、不超过 24 小时、超过 24 小时和无成功记录。
 - REQ-PUBLIC-METRICS-004: 第一次成功实时聚合必须立即返回当前值并写入一个真实趋势点。每个 UTC 小时最多保留一个最新观测值；趋势最多返回 12 点，按时间升序排列。历史不足 12 点时必须返回当前真实点及已有历史点，点数可以少于 12；不得补零、插值或阻塞响应等待样本增长。样本表最多保留 24 小时。
 - REQ-PUBLIC-METRICS-005: 5 分钟缓存内复用序列化响应和 ETag；同一进程的并发过期请求只执行一次刷新。刷新预算最多 3 秒。刷新失败时返回过期 last-known-good 数据；首次刷新失败时返回 HTTP 503、`{"error":"metrics_unavailable"}`、`Retry-After: 5` 与 `Cache-Control: no-store`。
 - REQ-PUBLIC-METRICS-006: 支持强 ETag 与 `If-None-Match` 的 304 响应。正常响应的 HTTP 缓存策略允许 60 秒新鲜缓存与 300 秒 stale-while-revalidate。
@@ -46,7 +46,7 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | `/api/public/metrics/v1/octo-rill` | HTTP API | external | Add | 无登录 JSON 汇总；仅返回三个字段；趋势接受不完整历史 | backend | 外部网页 |
 | `OCTORILL_PUBLIC_METRICS_CORS_ORIGINS` | environment variable | deployment | Add | 逗号分隔的裸 HTTP(S) origin；独立匿名 API CORS allowlist | backend ops | deployment |
-| `public_metrics_hourly_snapshots` | SQLite table | internal | Add | 仅保留汇总样本，按 UTC 小时 upsert，保留 24 小时 | backend | public runtime API |
+| `public.public_metrics_hourly_snapshots` | PostgreSQL table | internal | Add | 仅保留汇总样本，按 UTC 小时 upsert，保留 24 小时 | backend | public runtime API |
 
 ## Related ADRs
 

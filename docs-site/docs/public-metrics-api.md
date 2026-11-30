@@ -17,6 +17,8 @@ GET /api/public/metrics/v1/octo-rill
 
 ## 响应
 
+> 当前部署尚未完成口径切换：`deduplicatedRepositories.value` 仍按搜索索引中的仓库名计数，`pressure` 固定返回 `0.0`，`freshness` 与两个 `trend` 数组均为空。下文示例与三个字段的定义描述切换后的形状；`ETag`/`304`、5 分钟后台刷新、每 IP 120 次限流、`HEAD` 405 与独立 CORS allowlist 同样尚未启用。
+
 ```json
 {
   "deduplicatedRepositories": {
@@ -33,13 +35,15 @@ GET /api/public/metrics/v1/octo-rill
 
 只有以上三个顶层字段会公开：
 
-- `deduplicatedRepositories.value` 是治理快照中的去重仓库数；`trend` 是该统计最近可用的小时趋势。
-- `pressure.value` 是当前仓库刷新压力，定义为 `sum(max(0, min(urgency_score, 4) - 1)) / repo_refresh_system_budget_per_window`；其 `trend` 是同口径小时趋势。
-- `freshness` 按治理优先级排列，与仓库明细不带仓库名称或标识。数值 `0` 表示最近成功刷新不超过 4 小时，`1` 不超过 12 小时，`2` 不超过 24 小时，`3` 超过 24 小时，`4` 表示没有成功刷新记录。
+- `deduplicatedRepositories.value` 是刷新池中的去重仓库数，即账号级 Release 同步实际读取的仓库集合；`trend` 是该统计最近可用的小时趋势。
+- `pressure.value` 是当前仓库刷新的平均老化倍数，定义为有成功记录仓库的 `avg(min(4, age_minutes / 目标周期))`；目标周期是服务端的账号同步周期，`1.0` 表示平均落后一个同步周期，取值 0.0–4.0；其 `trend` 是同口径小时趋势。
+- `freshness` 按治理优先级排列，不附带仓库名称或标识。数值 `0` 表示最近成功刷新不超过 30 分钟，`1` 不超过 6 小时，`2` 不超过 24 小时，`3` 超过 24 小时，`4` 表示没有成功刷新记录。
 
 ## 趋势数据
 
 服务第一次成功聚合时会立即返回当前统计，并记录第一个真实样本。服务每小时保留一个样本，最多返回最近 12 个 UTC 小时样本，按时间从旧到新排列；同一小时再次采样会更新为该小时最近的真实统计。
+
+口径变更前的趋势点来自旧的预算压力口径（趋势点只包含仓库数与压力，不含分桶），不能与新口径直接拼接比较。
 
 新部署或历史不足时，`trend` 会包含当前真实统计点及已有历史点，通常只有 1 到 12 个。服务不会补零、插值或伪造历史。趋势点会随服务持续运行逐步累积。
 

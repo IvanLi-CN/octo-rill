@@ -1,246 +1,228 @@
-# 仓库刷新治理页与预算调度收敛
+# 仓库治理页与账号级同步观测
 
-## 背景 / 问题陈述
+## Context and Scope
 
-现有后台把用户“仓库数”展示成宽口径总数，容易把 owned baseline、disabled 用户和有效关注池混在一起，导致运营对实际调度压力与仓库新旧程度产生误判。与此同时，`sync.subscriptions` 的 system release demand 仍以“全池全量挂队列”为主，缺少预算窗口、全量闭环状态与老化治理解释面。
+PostgreSQL 是 OctoRill 的唯一运行时权威（ADR 0023）。仓库刷新由每个活跃账号的 `sync.releases` 定时任务覆盖其全部可见仓库；单仓刷新与 webhook 推送走 `sync.repo_release`。两条路径共享同一份本地 Release 缓存，也应共享同一份逐仓同步账本。
+
+历史实现用 `sync.subscriptions` 的全局预算选仓与冻结闭环批次表达“系统刷新压力”。该模型只存在于已退役的 SQLite 运行时，其物化快照在 PostgreSQL 切换后不再有写入者，页面读取的是迁移时刻的冻结行。ADR 0026 决定不迁移它：账号级全量同步已经是仓库新鲜度的唯一真相，再造一层预算调度会产生两套互相矛盾的调度事实。
+
+本主题因此只拥有两件事：**刷新池的口径**，以及**从逐仓同步账本派生的管理读面**。
 
 ## 目标 / 非目标
 
 ### Goals
 
-- 新增后台一级独立页 `/admin/repos`，作为“仓库治理”唯一展示入口，用于展示有效关注池、system budget 调度与仓库老化。
-- 固定“有效关注池”语义：
-  - `starred_repos` 恒纳入；
-  - owned repo 仅当 `users.include_own_releases=1` 时纳入；
-  - `users.is_disabled=1` 或 `users.paused_at IS NOT NULL` 的用户整池排除。
-- system release 调度改为“每 `N` 分钟预算窗口内最多挑选一批仓库”，其中 `N` 唯一取自 `sync_auto_fetch_interval_minutes`（1-120 分钟），预算字段为 `repo_refresh_system_budget_per_window`，并与 Admin Jobs 共用同一 runtime config。`N` 是调度预算窗口，不是全池刷新完成 SLA。
-- 排序合同固定为：
-  - `watcher_user_count DESC`
-  - `watcher_repo_total_sum ASC`
-  - `cached_stargazer_count DESC`
-- 其中：
-  - `watcher_user_count` 按同一用户去重；
-  - `watcher_repo_total_sum` 按关系来源不去重，同一用户对同一 repo 的 `starred + owned` 需要累计两次；
-  - `cached_stargazer_count` 使用 best-effort 本地缓存，允许过时，未知值落后于已知值。
-- 新增 repo 治理物化快照与 system full-cycle 跟踪，页面读取和 scheduler 选仓都只读快照，不在请求链路里临时跨多表重聚合。
-- 连续 30 天未访问的账号由每日维护任务标记暂停；暂停账号主动恢复后才重新进入有效关注池并触发访问同步。
-- 已完成 cycle 的 member 明细在周期闭环后分批删除，只保留 cycle 汇总；存量明细通过可让步的在线维护任务渐进收敛。
-- `/api/admin/users` 与用户详情中的 `repo_total` 改为有效关注池口径，并把 owner-facing 文案同步改成“有效关注仓库数”。
+- `/admin/repos` 作为“仓库治理”唯一展示入口，展示刷新池规模、老化分布、同步覆盖率与逐仓失败。
+- 固定“刷新池”语义，与账号级同步实际读取的仓库集合一致：`public.user_release_visible_repos` 为合格用户返回的全部行；disabled 或 paused 用户整池排除。
+- 固定治理优先级排序，页面展示与公开指标共用同一顺序。
+- 逐仓同步账本 `repo_release_sync_state` 是新鲜度的唯一来源；成功与失败互不覆盖，匿名预算延后不写账本。
+- 页面与 API 不展示、不计算 system budget、闭环批次或选择窗口。
 
 ### Non-goals
 
-- 不为长尾 repo 追加 24h/72h 的硬保底 SLA；只通过软目标频段和 aging 提升调度优先级。
-- 不把交互式 `sync.access_refresh`、手动 sync、公开 release 访问 demand 并入这 `N` 分钟 system budget。
-- Dashboard 全量同步的动态 Release 新鲜度只调整交互 demand 的复用窗口，不消费 system budget，也不改变系统调度闭环。
-- 不把仓库老化信息塞回 `/admin` 主仪表盘；治理信息只在新的 `/admin/repos` 独立页展示。
-- 不在治理页面读取链路里直接请求 GitHub；页面只读本地快照与共享队列状态。
+- 不重建预算选仓：不存在“每 `N` 分钟选 `B` 个仓库”的调度器；账号级同步按用户覆盖全池。
+- 不承诺全池刷新 SLA；覆盖率是观测值，不是强制的完成承诺。
+- 不在治理读路径请求 GitHub、运行快照重建或写入账本。
+- 不把仓库老化信息塞回 `/admin` 主仪表盘。
+- 不改变交互刷新与 webhook 刷新本身的抓取行为；它们只负责把结果写进账本。
 
-## 范围（Scope）
+## 术语与接口
+
+- **刷新池**: 账号级 Release 同步实际读取的去重仓库集合，口径见 REQ-RRG-001。它与用户列表的 `repo_total` 不是同一集合。
+- **治理优先级**: 池内仓库的稳定排序，见 REQ-RRG-002。
+- **逐仓同步账本**: `public.repo_release_sync_state`，每个 `repo_id` 一行的最近尝试与最近成功事实，见 REQ-RRG-003。
+- **目标周期**: `admin_runtime_settings.sync_auto_fetch_interval_minutes`，账号同步的调度间隔，也是老化倍数的分母。
+- **老化倍数**: `age_minutes / 目标周期`，表示某仓库落后多少个同步周期。
+- **同步覆盖率**: 老化倍数不超过 2 的仓库占池内仓库的比例。
+- Interface: `GET /api/admin/repos/overview`、`GET /api/admin/repos`、`/admin/repos` 路由、`public.repo_release_sync_state` 表、`GET /api/admin/jobs/sync/runtime-config` 的 `sync_auto_fetch_interval_minutes`。
+
+## In scope / Out of scope
 
 ### In scope
 
-- DB migration:
-  - `users.paused_at`
-  - `admin_runtime_settings.repo_refresh_system_budget_per_window`
-  - `starred_repos.repo_stargazer_count(_updated_at)`
-  - `owned_repo_star_baselines.repo_stargazer_count(_updated_at)`
-  - `repo_refresh_governance_snapshots`
-  - `repo_refresh_governance_cycles`
-  - `repo_refresh_governance_cycle_members`
-  - `repo_refresh_governance_retention_state`
-  - completed-cycle retention index on `repo_refresh_governance_cycles`
-  - `admin_runtime_settings.dashboard_release_freshness_profile`
-  - `repo_release_watchers` freshness assessment fields and audit index
-- scheduler:
-  - 有效关注池聚合
-  - repo governance snapshot rebuild
-  - fixed-order priority ranking
-  - budgeted system repo selection
-  - system full-cycle freeze/attempt/complete semantics
-- admin HTTP APIs:
-  - `GET /api/admin/repos/overview`
-  - `GET /api/admin/repos`
-  - `GET/PATCH /api/admin/jobs/sync/runtime-config` 扩展 budget 字段
-  - `GET /api/admin/users` `repo_total` 新口径
-  - `GET /api/me` 暂停会话状态读取与 `POST /api/me/resume` 自助恢复
-- web admin:
-  - `/admin/repos` route
-  - `AdminHeader` 导航项“仓库治理”
-  - summary cards / activity grid / filtered repo list
-  - budget 只读展示与入口提示，实际编辑收口到 Admin Jobs 的“订阅同步设置”弹窗
-- web account recovery:
-  - `/account/paused` 暂停账号恢复页与访问同步 SSE 状态，复用应用全局画布并保留主题模式切换
-  - 管理员用户列表的 `all / enabled / paused / disabled` 状态筛选
-- Storybook fallback / visual evidence for the new admin page
+- 逐仓账本写入：账号级 `sync.releases` 与单仓 `sync.repo_release` 共用同一 upsert 语义。
+- 刷新池派生查询，供治理页与公开指标共用；用户列表 `repo_total` 的口径仍由 `admin-panel-user-management` 拥有。
+- 老化分桶、压力与覆盖率定义。
+- admin HTTP APIs：`GET /api/admin/repos/overview`、`GET /api/admin/repos`。
+- web admin：`/admin/repos` 路由、导航项、summary 卡片、活动图、明细列表、Storybook fallback 与视觉证据。
+- 闲置账号暂停、`/account/paused` 自助恢复与管理员状态筛选。
+- Dashboard 手动刷新新鲜度审计（REQ-RRG-010）。
 
 ### Out of scope
 
-- 改造公开 release 仓库登记页的职责边界。
-- 引入新的 GitHub 在线探测或页面级实时数据拉取。
-- 在普通用户界面展示或配置 Release 新鲜度策略。
+- Release 抓取、凭据轮换与匿名读取预算（`postgresql-runtime`）。
+- 公开指标 HTTP 缓存、ETag、限流与 CORS（`public-metrics-api`）。
+- 公开 release 仓库登记页的职责边界。
+- 退役 SQLite 治理表与写入路径的删除（`sqlite-runtime-retirement`）。
 
-## 功能与行为规格（Functional / Behavior Spec）
+## Requirements
 
-### 有效关注池
+### REQ-RRG-001 刷新池
 
-- scheduler 与后台展示共享同一口径：
-  - `starred_repos`
-  - `owned_repo_star_baselines` only when `include_own_releases=1`
-  - disabled 用户整池排除
-- `/admin/users` 的 `repo_total` 表示该用户当前有效关注池中的去重 repo 数，而不是“历史处理过的所有仓库总数”。
+- 系统 MUST 以 `repo_id` 去重计算池，成员为 `public.user_release_visible_repos` 为合格用户返回的全部行；该视图已按 `(user, repo)` 折叠 starred / owned / following 关系，来源取舍以视图为准，本需求不重述视图内部条件。
+- `users.is_disabled <> 0` 或 `users.paused_at IS NOT NULL` 的用户 MUST 整池排除。
+- `watcher_user_count` MUST 按 `repo_id` 去重后的用户数。
+- `watcher_repo_total_sum` MUST 对池内每个 `(user, repo)` 累加其命中的来源数，来源集合为 `starred_repos` 行、`user_repo_associations` 中 `is_following <> 0` 的行、`include_own_releases <> 0` 时纳入的 `owned_repo_star_baselines` 行；同一用户以 starred 与 owned/followed 出现时计 2，视图外的来源行计 0。
+- `repo_total` 不在本口径内，仍按 `admin-panel-user-management` 的“有效关注池”定义计算；本主题不再改写该口径，两者可以不同。
+- Inputs: `user_release_visible_repos`、视图所依据的三类来源表与 `users` 的状态列。
+- Outputs: 去重仓库集合，以及每个仓库的 `watcher_user_count`、`watcher_repo_total_sum`、`cached_stargazer_count`。
 
-### Budget 调度
+### REQ-RRG-002 治理优先级
 
-- system window 长度为当前周期冻结的 `N`；其语义是“本窗口最多选中多少个 repo 发起 system release 尝试”，不是“在 `N` 分钟内刷新完整个仓库池”。
-- 保存 `N` 时持久化严格大于保存时刻的下一个 UTC epoch 对齐边界；边界前不入队、不补跑。活动 cycle 继续使用启动时冻结的 `N+B`，新 cycle 才采用最新配置。
-- 每次 scheduler window 先用 set-based SQL 重建 active pool 快照，并按固定排序写入 `priority_rank`。
-- 软目标频段定义为：
-  - `target_window = ceil(priority_rank / budget_per_window)`
-  - `target_interval_minutes = target_window * 10`
-- 目标频段是按当前排序和预算推导的软目标窗口，用于解释 repo 在 system 预算下大约应多久被再次尝试；`target_interval_minutes = target_window * N`。它不承诺 GitHub API 一定成功，也不代表全池必须在 `N` 分钟内完成。
-- system 选仓顺序固定为：
-  - 未有 system success 的 repo 优先；
-  - 其后按 `system_age / target_interval` 形成的 `urgency_score` 倒序；
-  - 再按 `priority_rank ASC`
-- 每轮最多挑选 `repo_refresh_system_budget_per_window` 个 repo 挂入 shared repo release queue。
-- 同一 cycle/window 在 SQLite writer 事务中至多认领一次；重叠 scheduler 只记录 `skipped`，不并发执行第二轮。
-- 交互式/手动 demand 不消费该 budget；如果某 repo 已被本轮 system 选中，而对应 release work item 后续被交互式需求复用或提升，work item 到达 `succeeded` 或 `failed` 终态时仍必须结算本轮 system attempt。
-- 失败的 system attempt 记录 `system_last_attempt_at/status/error`，但不更新 `system_last_success_at`；成功的 attempt 同时更新 `system_last_success_at` 和实际刷新成功时间。
+- 排序 MUST 为 `watcher_user_count DESC`、`watcher_repo_total_sum ASC`、`cached_stargazer_count DESC`（`NULL` 排在已知值之后）、`repo_full_name ASC`、`repo_id ASC`。
+- `watcher_user_count` MUST 按用户去重；`watcher_repo_total_sum` MUST 按关系来源累加。
+- `cached_stargazer_count` MUST 取本地 best-effort 缓存（`starred_repos.repo_stargazer_count` 与 `owned_repo_star_baselines.repo_stargazer_count` 中的最大已知值），允许过时。
+- Inputs: REQ-RRG-001 的派生集合。
+- Outputs: 稳定且可复现的 `priority_rank`。
 
-### Dashboard 手动刷新新鲜度
+### REQ-RRG-003 逐仓同步账本
 
-- 只有 `POST /api/sync/all?return_mode=task_id` 创建的 `sync.access_refresh` 任务携带 Dashboard 自适应标记；其他访问同步继续使用共享缓存的 30 分钟默认窗口。
-- Release 阶段开始时冻结评估时刻、有效仓库数量、Release 队列数量、Release worker 并发、活跃 Dashboard 自适应任务数和管理员策略档位。每个仓库随后独立计算 1–30 分钟窗口。
-- 压力分档分别按 `(queued + running) / repo_release_worker_concurrency` 与活跃 Dashboard 任务数计算，最终压力取两者最大档位；压力只增加窗口，不减少有效关注仓库覆盖。
-- `latest / balanced / capacity` 使用固定的规模、共享人数和压力加权矩阵，结果钳制在 1–30 分钟。共享人数读取治理快照，缺失时按 1 计算并记录 `snapshot_missing`。
-- 任务 `result_json.release_freshness_assessment`、`release_freshness_assessed` 事件和 `repo_release_watchers` 逐仓字段共同构成审计合同。管理员任务详情展示摘要，并通过分页接口查询仓库决策明细。
-- 逐仓明细按 watcher 状态（`pending` / `succeeded` / `failed` / `deferred`）白名单筛选，响应同时返回状态计数；`deferred` 表示匿名 GitHub 读取预算耗尽导致的延后，界面以“已延后 / 预算延后”呈现，并进入状态筛选与统计。
-- 账户级 `sync.access_refresh` 结果中的 `deferred_repositories` 以同样的“已延后 / 预算延后”语义展示；管理界面不得直接渲染裸机器状态或原因码。
-- `release.releases` 保留复用缓存后的兼容总量；`current_run_releases` 与抓取/写入字段只统计本轮实际处理的 work item。
+- 每次真实上游读取 MUST 以 `repo_id` 为键 upsert `public.repo_release_sync_state`；账号级与单仓路径 MUST 共用同一写入语义。
+- 成功（含 304 未修改）MUST 更新 `last_success_at` 与 `last_attempt_at`，保存 `etag` / `last_modified`（无新值时保留旧值），并清除 `last_error_text` 与 `backoff_until`。
+- 失败 MUST 更新 `last_attempt_at` 与 `last_error_text`，可保留或写入 `backoff_until`；MUST NOT 改写 `last_success_at`。
+- 匿名 GitHub 预算延后 MUST NOT 写账本：MUST NOT 改写 `last_attempt_at`、`last_error_text`、`backoff_until` 或 `last_success_at`；该仓库保持上一次已知事实。只经历过延后的仓库因此仍无账本行，按 REQ-RRG-004 恒为 `missing` 且不计入覆盖率分子；延后本身只在 REQ-RRG-010 的任务审计中可见。
+- `last_attempt_status` MUST 由 `last_attempt_at` 与 `last_error_text` 派生：无尝试为 `null`，无错误为 `succeeded`，有错误为 `failed`。
+- 后续读取 MUST 使用已保存的 `etag` / `last_modified` 发起条件请求。
+- Inputs: 单仓读取结果；成功或失败。
+- Outputs: 可直接驱动页面与公开指标的新鲜度事实。
 
-### 全量 cycle
+### REQ-RRG-004 老化分桶、压力与覆盖率
 
-- system full-cycle 在开始时冻结成员集。
-- cycle 同时冻结 `window_minutes`、`window_budget` 与最近一次选择窗口索引；历史任务、cycle、member 和 watcher 保存实际参数，不随当前配置回写。
-- cycle member 的完成条件是“本轮 system 选中后，对应 release work item 已处理到终态”，不是“必须成功刷新”。终态包括 `succeeded` 与 `failed`。
-- cycle 完成条件只看冻结成员：
-  - 新入池 repo 进入下一轮；
-  - 离池 repo 不得永久阻塞当前轮完成；
-  - 当前轮完成后写入“上次完成全量更新时间”。
-- 已选中但卡在旧语义下的 active cycle 必须在治理快照重建时自动 reconciliation：若系统选中时间之后已经存在终态 release work item，则补写 member `completed_at/attempt_status/attempt_error` 与 snapshot `system_last_attempt_*`，并按新语义推进 cycle 计数。
-- reconciliation、终态补账与候选选择只能读取 `status='active'` 的 cycle；已完成历史不得进入在线治理查询。
-- cycle 完成后以最多 500 行的短事务删除其 member 明细，cycle 汇总行继续保留。
-- 存量历史以 SQLite 持久化的共享时间窗限流，每分钟最多删除 50000 行；预算跨进程 owner 与重启连续生效。SQLite busy 或前台写入积压时立即让步，并在后续维护轮次继续。
-- 新建 SQLite 数据库在启用 WAL 前配置 incremental auto-vacuum；既有生产库不得由在线任务自动执行 full `VACUUM` 转换，转换仍需单独批准的维护窗口。
+- 老化 MUST 以 `now - last_success_at` 的分钟数分桶：`≤30` 为 `fresh`、`≤360` 为 `warm`、`≤1440` 为 `aging`、`>1440` 为 `stale`、无 `last_success_at` 为 `missing`。
+- 目标周期 MUST 取自 `sync_auto_fetch_interval_minutes`，合法区间 1–120 分钟；缺失或不可读时 MUST 按默认 60 分钟计算，且 MUST NOT 让读请求失败。
+- 压力输出 `pressure_windows` MUST 是以目标周期为单位的平均老化倍数：单仓按 `min(4, age_minutes / 目标周期)` 计算，`missing` 仓库不参与，取值 0.0–4.0（`1.0` 表示落后一个目标周期）。
+- 覆盖率 MUST 定义为 `age ≤ 2 × 目标周期` 的仓库数除以池内仓库数。
+- 池为空时 `coverage_ratio` 与 `pressure_windows` MUST 为 `0.0`；池内全部为 `missing` 时 `pressure_windows` MUST 为 `0.0`。
+- 页面图例、API 分桶与公开指标 MUST 使用同一组阈值。
+- Inputs: REQ-RRG-001 的集合与 REQ-RRG-003 的账本。
+- Outputs: 逐仓 `age_bucket`、`pressure_windows`、`coverage_ratio`；分桶计数由页面按 `grid_cells` 自行汇总，不在本需求输出。
 
-### 闲置账号暂停
+### REQ-RRG-005 概览读契约
+
+- `GET /api/admin/repos/overview` MUST 只读本地表并返回：
+  - `summary`：`dedup_repo_count`、`pressure_windows`、`last_account_sync_at`；
+  - `account_sync`：`interval_minutes`（本次压力与覆盖率实际使用的有效目标周期，配置缺失或不可读时为 60）、`active_users`、`running`、`coverage_ratio`；
+  - `grid_cells`：每个仓库的 `repo_id`、`age_bucket`、`age_minutes`、`last_attempt_status`；无 `last_success_at` 时 `age_minutes` MUST 为 `null`。
+- 响应 MUST NOT 包含 system budget、闭环批次、选择窗口、紧迫值或任何由 `repo_refresh_governance_*` 派生的字段。
+- `active_users` MUST 是刷新池非空的未禁用、未暂停用户数；`running` MUST 是 `task_type='sync.releases' AND status='running'` 的任务数。
+- `last_account_sync_at` MUST 取最近一次 `source='scheduler'` 且成功的 `sync.releases` 任务完成时间；不存在时 MUST 返回 `null`。
+- `grid_cells` MUST 按 REQ-RRG-002 的顺序返回池内全部仓库。
+- Inputs: 刷新池、逐仓账本、`job_tasks`。
+- Outputs: 页面首屏所需的单一响应。
+
+### REQ-RRG-006 明细读契约
+
+- `GET /api/admin/repos` MUST 支持 `page`、`page_size`、`query`（仓库全名子串，忽略大小写）与 `aging`（`all` / `stale` / `missing`），并返回 `items`、`total`、`page`、`page_size`。
+- `items` MUST 包含 `repo_id`、`repo_full_name`、`watcher_user_count`、`watcher_repo_total_sum`、`cached_stargazer_count`、`priority_rank`、`age_minutes`、`age_bucket`、`last_success_at`、`last_attempt_at`、`last_attempt_status`、`last_attempt_error`；无 `last_success_at` 时 `age_minutes` MUST 为 `null`。
+- `total` MUST 是满足筛选条件的全量计数，与当前页记录数无关。
+- 默认顺序 MUST 为 `missing` 优先，其后 `age_minutes DESC`，再 `priority_rank ASC`。
+- 响应 MUST NOT 返回目标窗口选项，也 MUST NOT 接受窗口或紧迫值筛选。
+- Inputs: 请求参数。
+- Outputs: 与筛选条件一致的全量计数与当前页记录。
+
+### REQ-RRG-007 治理页
+
+- `/admin/repos` MUST 只展示 REQ-RRG-005 与 REQ-RRG-006 的字段。
+- summary 固定三卡：去重仓库数、平均压力（老化倍数，`summary.pressure_windows`）、最近账号同步。
+- 页面 MUST 以一行文字说明账号同步周期与覆盖率，取代已退役的闭环批次区块。
+- 活动图每格一个仓库，顺序按 REQ-RRG-002，颜色按 REQ-RRG-004 分桶；最近一次尝试失败 MUST 同时以格子角标与明细 badge 暴露。
+- 页面 MUST NOT 出现“系统预算”“闭环批次”“选择窗口”“目标窗口 W*”等已退役术语。
+- 桌面与窄屏 MUST 都保持可读，不退化为不可滚动的密集表格。
+- Inputs: 上述两个读接口。
+- Outputs: 只读治理视图。
+
+### REQ-RRG-008 闲置账号暂停
 
 - 每日 03:15 按 `APP_DEFAULT_TIME_ZONE` 执行一次幂等维护，重启时补跑当天错过的轮次。
-- `COALESCE(last_active_at, created_at) <= now - 30 days` 且未禁用、未暂停的账号写入 `paused_at`；所有角色均适用。
-- 登录不会解除暂停或更新暂停账号的 `last_active_at`。
-- 暂停会话允许的接口面仅为 `GET /api/me`、`POST /api/me/resume` 与退出登录；不新增第二个自状态接口。
-- `GET /api/me` 对暂停会话保持可用，返回用户有效 `account_status=paused` 与 `paused_at`，`access_sync` 为 `none`，且不触发业务数据或访问同步副作用，也不更新 `last_active_at`。
-- 主动恢复通过 `POST /api/me/resume` 清除 `paused_at`、更新 `last_active_at`，随后创建或复用 `sync.access_refresh`；入队失败不回滚恢复状态。
-- 状态优先级为 `disabled > paused > enabled`。暂停账号的业务 API 与 API key 请求返回稳定错误码 `account_paused`。
+- `COALESCE(last_active_at, created_at) <= now - 30 days` 且未禁用、未暂停的账号 MUST 写入 `paused_at`；所有角色均适用。
+- 登录不会解除暂停，也不更新暂停账号的 `last_active_at`。
+- 暂停会话允许的接口面仅为 `GET /api/me`、`POST /api/me/resume` 与退出登录。
+- `GET /api/me` 对暂停会话 MUST 返回 `account_status=paused` 与 `paused_at`，`access_sync=none`，且不触发业务数据、访问同步或活动时间写入。
+- 主动恢复通过 `POST /api/me/resume` 清除 `paused_at`、更新 `last_active_at`，随后创建或复用 `sync.access_refresh`；入队失败 MUST NOT 回滚恢复状态。
+- 状态优先级 MUST 为 `disabled > paused > enabled`；暂停账号的业务 API 与 API key 请求 MUST 返回 `403 account_paused`。
+- Inputs: 用户活动时间、暂停请求、恢复请求。
+- Outputs: 暂停状态、恢复状态与访问同步任务。
 
-### 治理页
+### REQ-RRG-009 读路径只读
 
-- `/admin/repos` summary 固定包含：
-  - 去重仓库数
-  - 压力值
-  - 上次完成全量更新时间
-- 压力值定义为：
-  - `sum(max(0, min(overdue_ratio, 4) - 1)) / budget_per_window`
-  - 语义是“按当前预算清掉超期积压还需多少个 `N` 分钟窗口”
-- 活动图：
-  - 每格代表一个 repo
-  - 顺序按治理优先级
-  - 颜色按实际最后成功刷新时间（任意来源）分桶
-  - 不把交互 demand 的表面新鲜度误当成 system 频段完成
-  - 需要能暴露 system attempt 失败状态，避免绿色新鲜度掩盖 system 闭环卡住或失败事实
-- 明细列表：
-  - 按迫切值与优先级排序
-  - 支持搜索 repo full name
-  - 支持老化筛选，`全部 / 仅超 24 小时 / 仅未成功` 三个互斥状态收口为单个下拉选择
-  - 支持按目标窗口多选筛选，选项来自 `GET /api/admin/repos` 返回的真实 `target_window_options`
-  - 支持按迫切值范围筛选，前端用滑杆表达范围，API 使用 `urgency_min` / `urgency_max`
-  - 搜索、老化、目标窗口与迫切值筛选在用户停止操作后 300ms 自动应用，并重置到第 1 页；状态下拉、目标窗口筛选、迫切值筛选作为三个并列控件展示，右侧均提供下拉箭头提示，其中目标窗口与迫切值打开各自的筛选面板
-  - 同时解释实际刷新时间、system 最近尝试、system 最近成功与目标窗口：
-    - 实际刷新时间：任意来源成功刷新后的表面新鲜度
-    - system 最近尝试：本轮或最近一次 system 账本终态，可成功也可失败
-    - system 最近成功：最近一次 system 尝试成功时间
-    - 目标窗口：按排序和预算推导的软目标，不是硬 SLA
-  - 桌面与窄屏均需稳定展示
+- 治理读路径 MUST NOT 请求 GitHub、重建快照、写入账本或触发同步。
+- 单仓失败 MUST NOT 让页面请求整体失败；账本缺行 MUST 表现为 `missing`，不是错误状态。
+- Inputs: 上述两个读请求。
+- Outputs: 与上游可用性无关的稳定响应。
 
-## 验收标准（Acceptance Criteria）
+### REQ-RRG-010 Dashboard 手动刷新新鲜度
 
-- Given 同一 repo 同时存在 `starred` 与 `owned` 关系
-  When 计算治理排序
-  Then `watcher_user_count` 只把同一用户算一次，`watcher_repo_total_sum` 按关系来源重复累加。
+- 只有 `POST /api/sync/all?return_mode=task_id` 创建的 `sync.access_refresh` 任务携带 Dashboard 自适应标记；其他访问同步继续使用共享缓存的 30 分钟默认窗口。
+- Release 阶段开始时 MUST 冻结评估时刻、有效仓库数量、Release 队列数量、Release worker 并发、活跃 Dashboard 自适应任务数与管理员策略档位；每个仓库随后独立计算 1–30 分钟窗口。
+- 压力 MUST 取 `(queued + running) / repo_release_worker_concurrency` 与活跃 Dashboard 任务数两者中的较高档位；压力只增加窗口，MUST NOT 减少有效关注仓库覆盖。
+- `latest` / `balanced` / `capacity` MUST 使用固定的规模、共享人数与压力加权矩阵，结果钳制在 1–30 分钟。共享人数 MUST 取自 REQ-RRG-001 的 `watcher_user_count`，仓库不在池内时按 1 计算并记录 `watcher_count_missing`。
+- 任务 `result_json.release_freshness_assessment`、`release_freshness_assessed` 事件与 `repo_release_watchers` 逐仓字段共同构成审计合同。
+- 逐仓明细 MUST 按 watcher 状态（`pending` / `succeeded` / `failed` / `deferred`）白名单筛选并返回状态计数；`deferred` 表示匿名 GitHub 预算耗尽导致的延后，界面呈现为“已延后 / 预算延后”，不得渲染裸状态串或原因码。
+- `release.releases` MUST 保留复用缓存后的兼容总量；`current_run_releases` 与抓取、写入、分页字段只统计本轮实际处理的 work item。
+- Inputs: Dashboard 同步任务、队列与并发配置。
+- Outputs: 逐仓窗口决策、任务级审计摘要与逐仓明细。
 
-- Given `repo_refresh_system_budget_per_window=1000`
-  When 任一 `N` 分钟 system scheduler window 触发
-  Then 附着到 shared repo release queue 的 repo 数量不超过 `repo_refresh_system_budget_per_window`。
+## Verification
 
-- Given 某 repo 仅被交互刷新而未被本轮 system 选中
-  When 查看治理页
-  Then 活动图颜色可显示为新，但其 system `urgency/band/full-cycle` 不提前结算。
+### VER-RRG-001
 
-- Given 某 repo 已被本轮 system 选中
-  When 该 repo 的 release work item 被 interactive demand 复用并最终成功
-  Then 当前 cycle member 完成，`system_last_attempt_status=succeeded`，`system_last_success_at` 更新，同时实际刷新来源保留 interactive 事实。
+- Method: 治理池种子套件（待新增 `scripts/pg_seed_admin_governance_test.py`）种入 starred、following、owned baseline、`include_own_releases=0`、disabled 与 paused 用户，并让同一用户对同一 repo 持有两种关系。
+- covers: `REQ-RRG-001`
+- Pass condition: 池只含视图应返回的去重仓库；`GET /api/admin/repos` 中该用户贡献的仓库 `watcher_user_count=1` 且 `watcher_repo_total_sum=2`；`repo_total` 口径由 `admin-panel-user-management` 的验收覆盖，本主题不断言。
 
-- Given 某 repo 已被本轮 system 选中
-  When 对应 release work item 最终失败
-  Then 当前 cycle member 完成，`system_last_attempt_status=failed` 且记录错误，但 `system_last_success_at` 不更新；该 repo 不得在同一个 active cycle 内重复抢占 system budget。
+### VER-RRG-002
 
-- Given 历史 active cycle 中存在已选中且选中后已有终态 work item 的 member
-  When 治理快照重建
-  Then reconciliation 自动补写 attempt 与 completed 状态，不需要人工 SQL 修复。
+- Method: 同一 fixture 上检查 `grid_cells` 与明细 `priority_rank`。
+- covers: `REQ-RRG-002`
+- Pass condition: 顺序严格按用户数、关系数、星标缓存、全名、`repo_id`；未知星标排在已知之后；重复查询顺序不变。
 
-- Given active cycle 开始后新增或移除 repo
-  When 当前轮继续推进
-  Then 新入池 repo 归下一轮，离池 repo 不阻塞本轮闭环完成时间。
+### VER-RRG-003
 
-- Given `/admin/users` 与用户详情展示 `repo_total`
-  When 用户关闭 `include_own_releases`、账号被 disabled 或 paused
-  Then owned baseline 不再虚增其有效关注仓库数，disabled/paused 用户的有效关注仓库数归零。
+- Method: 账号级与单仓路径分别执行成功、失败、延后三种结果，再读取账本，并用上游桩记录第二次读取的 `If-None-Match` / `If-Modified-Since` 请求头。
+- covers: `REQ-RRG-003`
+- Pass condition: 成功写入 `last_success_at` 并清空错误与退避；失败只推进 `last_attempt_at` 并保留旧成功时间；延后四项（`last_attempt_at`、`last_error_text`、`backoff_until`、`last_success_at`）均不变；第二次读取携带条件请求头。
 
-- Given 用户连续 30 天未访问
-  When 每日账号维护任务执行
-  Then 用户被标记暂停，且不再进入仓库池、发布候选、订阅同步和用户后台任务。
+### VER-RRG-004
 
-- Given 暂停用户重新登录并点击“立即恢复”
-  When 恢复状态已持久化但访问同步入队失败
-  Then 用户仍保持启用状态，可返回首页并重试同步。
+- Method: 固定时刻的账本行覆盖五个分桶边界，并分别验证有成功记录与全 `missing` 两种池。
+- covers: `REQ-RRG-004`
+- Pass condition: `30/360/1440` 分钟边界归桶正确；`missing` 不进入压力平均；`coverage_ratio` 按逐仓 `age` 直接复算一致；空池与全 `missing` 池的压力、覆盖率均为 0。
 
-- Given 暂停用户持有有效会话
-  When 调用 `GET /api/me`
-  Then 返回 `account_status=paused` 与 `paused_at`，不创建访问同步、不产生业务副作用且不更新活动时间。
+### VER-RRG-005
 
-- Given 暂停账号通过会话或 API key 调用业务接口
-  When 请求不属于 `GET /api/me`、`POST /api/me/resume` 或退出登录
-  Then 返回 `403 account_paused`。
+- Method: 请求 `/api/admin/repos/overview` 并检查 JSON 键集合。
+- covers: `REQ-RRG-005`
+- Pass condition: 字段集合与 REQ 一致；不含 `cycle`、`budget`、`target_window`、`urgency`、`band_label`、`system_attempt_status` 等退役键；`grid_cells` 条数等于 `dedup_repo_count`；`last_account_sync_at` 等于最近一次调度器成功账号同步的 `finished_at`，无成功任务时为 `null`。
 
-- Given 暂停会话打开 `/account/paused`
-  When 用户查看或切换浅色、深色、跟随系统主题
-  Then 页面不引入独立背景层，恢复操作、主题控件与页脚在各主题下均可访问。
+### VER-RRG-006
 
-- Given 治理库存在已完成 cycle 的大量 member 历史
-  When 治理重建与在线清理运行
-  Then 在线查询只扫描 active cycle，历史以最多 500 行短事务渐进删除，所有 owner 与重启共享每分钟 50000 行预算，cycle 汇总仍可查询。
+- Method: 组合 `query`、`aging`、`page`、`page_size` 请求明细接口。
+- covers: `REQ-RRG-006`
+- Pass condition: `total` 与筛选条件的全量匹配数一致；分页无重复无遗漏；`aging=stale` 只返回超 24 小时行，`aging=missing` 只返回无成功行；响应无窗口选项。
 
-- Given 新建 SQLite 数据库初始化治理功能
-  When 应用配置运行时数据库
-  Then 在 WAL 启用前配置 incremental auto-vacuum，且不会自动对既有生产库执行 full `VACUUM`。
+### VER-RRG-007
 
-- Given 管理员在仓库明细中选择目标窗口 `W1` 与 `W3`，并把迫切值范围设为 `2.0-4.0`
-  When 前端防抖后请求 `GET /api/admin/repos`
-  Then 请求包含 `target_windows=1,3`、`urgency_min=2.0`、`urgency_max=4.0`，返回的 `items` 与 `total` 都只统计匹配全量筛选条件的仓库。
+- Method: Storybook 画布与真实视口快照检查桌面与窄屏渲染。
+- covers: `REQ-RRG-007`
+- Pass condition: 三张 summary 卡、周期与覆盖率说明、活动图与图例齐备；页面不出现退役术语；失败角标与明细 badge 同时出现；窄屏无横向溢出。
 
-- Given 某仓库的 Release 读取因匿名 GitHub 预算耗尽被延后
-  When 管理员查看 `sync.access_refresh` 任务详情或新鲜度逐仓明细
-  Then 该仓库显示为“已延后 / 预算延后”，可被状态筛选与状态计数命中，页面不出现裸的 `deferred` 状态串或原因码。
+### VER-RRG-008
+
+- Method: 暂停维护任务与 `/account/paused` 恢复流程的接口级检查。
+- covers: `REQ-RRG-008`
+- Pass condition: 30 天阈值与幂等重跑正确；暂停会话只放行三个接口面；恢复后进入 `sync.access_refresh`，入队失败仍保持启用。
+
+### VER-RRG-009
+
+- Method: 注入上游失败并断开 GitHub 访问后请求两个治理接口。
+- covers: `REQ-RRG-009`
+- Pass condition: 两个接口均返回 200；无账本行的仓库落入 `missing`；日志中无上游调用记录。
+
+### VER-RRG-010
+
+- Method: 现有 `sync.access_refresh` 新鲜度审计测试与逐仓状态筛选测试。
+- covers: `REQ-RRG-010`
+- Pass condition: 三档策略窗口均在 1–30 分钟内；压力只放宽窗口；`deferred` 进入筛选与计数；任务摘要与逐仓明细一致。
 
 ## Visual Evidence
 
@@ -295,58 +277,6 @@
   submission_gate: `approved`
   evidence_note: 证明暂停账号页在精确 `393x852` CSS px 深色移动视口中没有 Demo 控件覆盖页脚，恢复操作、主题控件与版本信息均清晰可读。
   ![暂停账号恢复深色移动证据](./assets/paused-account-dark-mobile.png)
-
-- source_type: `storybook_canvas`
-  story_id_or_title: `admin-admin-repos--evidence-desktop`
-  state: `desktop governance with dynamic subscription window`
-  target_program: `mock-only`
-  capture_scope: `browser-viewport`
-  requested_viewport: `1440x900`
-  viewport_strategy: `storybook-viewport`
-  margin_policy: `trim_only`
-  evidence_surface: `page`
-  sensitive_exclusion: `N/A`
-  submission_gate: `approved`
-  evidence_note: 证明 `/admin/repos` 在严格 1440x900 Storybook 视口中展示冻结的实际窗口与预算、动态 W 标签、活动图及治理摘要。
-  ![仓库治理桌面证据](./assets/admin-repos-desktop.png)
-
-- source_type: `storybook_canvas`
-  story_id_or_title: `admin-admin-repos--evidence-narrow-tablet`
-  state: `narrow tablet governance`
-  target_program: `mock-only`
-  capture_scope: `browser-viewport`
-  requested_viewport: `768x1180`
-  viewport_strategy: `playwright-viewport`
-  sensitive_exclusion: `N/A`
-  submission_gate: `owner-approved`
-  evidence_note: 证明 `/admin/repos` 在窄平板视口下仍能稳定展示 summary、预算 CTA、活动图图例与明细筛选，不退化为不可滚动的密集表格。
-  ![仓库治理窄屏证据](./assets/admin-repos-narrow-tablet.png)
-
-- source_type: `storybook_canvas`
-  story_id_or_title: `admin-admin-repos--evidence-desktop`
-  state: `desktop governance with system attempts`
-  evidence_note: 证明 `/admin/repos` 在桌面视口下明确区分实际刷新新鲜度、system 尝试成功/失败、system 成功时间与软目标窗口。
-  ![仓库治理桌面 system 尝试证据](./assets/admin-repos-desktop-attempts.png)
-
-- source_type: `storybook_canvas`
-  story_id_or_title: `admin-admin-repos--evidence-narrow-tablet`
-  state: `narrow tablet governance with system attempts`
-  evidence_note: 证明 `/admin/repos` 在窄平板视口下仍能展示 system 尝试成功/失败、失败原因与软目标窗口说明。
-  ![仓库治理窄屏 system 尝试证据](./assets/admin-repos-narrow-attempts.png)
-
-- source_type: `storybook_canvas`
-  story_id_or_title: `admin-admin-jobs--subscription-sync-settings-auto-open`
-  state: `subscription sync settings unique editor, 1440x900 viewport`
-  target_program: `mock-only`
-  capture_scope: `browser-viewport`
-  requested_viewport: `1440x900`
-  viewport_strategy: `storybook-viewport`
-  margin_policy: `trim_only`
-  evidence_surface: `page`
-  sensitive_exclusion: `N/A`
-  submission_gate: `approved`
-  evidence_note: 证明仓库刷新 budget 的唯一编辑入口已经收口到任务中心“订阅同步设置”弹窗，并在严格 1440x900 Storybook 视口内展示同步间隔、待生效边界、Release 并发和预算。
-  ![订阅同步设置预算弹窗证据](./assets/subscription-sync-settings-budget-dialog.png)
 
 - source_type: `storybook_canvas`
   story_id_or_title: `admin-admin-jobs--subscription-sync-settings-freshness-help`
@@ -429,14 +359,17 @@
 
 - supersedes:
   - `subscription-sync` 中“**不新增专门的 repo release 管理后台页面**”这一旧非目标
-  - `admin-panel-user-management` 中 `repo_total = starred ∪ owned baseline` 的旧宽口径定义
 - related:
   - [subscription-sync](../subscription-sync/SPEC.md)
   - [admin-panel-user-management](../admin-panel-user-management/SPEC.md)
+  - [public-metrics-api](../public-metrics-api/SPEC.md)
+  - [postgresql-runtime](../postgresql-runtime/SPEC.md)
+  - [sqlite-runtime-retirement](../sqlite-runtime-retirement/SPEC.md)
 
 ## Related ADRs
 
-- [ADR 0005: Unify Subscription and Governance Windows](../../adr/0005-subscription-governance-window.md)
+- [ADR 0023: PostgreSQL Runtime Authority](../../adr/0023-postgresql-runtime-authority.md)
+- [ADR 0026: Account-Level Sync Owns Repository Freshness](../../adr/0026-account-sync-owns-repo-freshness.md)
 
 ## 参考
 
