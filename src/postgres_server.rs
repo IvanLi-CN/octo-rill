@@ -2705,20 +2705,34 @@ async fn list_following_repos(
 }
 
 async fn public_metrics(State(state): State<PostgresServerState>) -> impl IntoResponse {
-    let repositories = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(DISTINCT repo_full_name) FROM public.search_documents WHERE repo_full_name IS NOT NULL",
-    )
-    .fetch_one(&state.runtime.pool)
+    let result = async {
+        let interval =
+            crate::postgres_repo_governance::load_interval_minutes(&state.runtime.pool).await;
+        let pool_rows = crate::postgres_repo_governance::load_pool(&state.runtime.pool).await?;
+        let stats = crate::postgres_repo_governance::stats(
+            crate::postgres_repo_governance::govern(pool_rows, Utc::now()),
+            interval,
+        );
+        let freshness = stats
+            .repos
+            .iter()
+            .map(|repo| match repo.age_bucket {
+                "fresh" => 0,
+                "warm" => 1,
+                "aging" => 2,
+                "stale" => 3,
+                _ => 4,
+            })
+            .collect::<Vec<_>>();
+        Ok::<_, sqlx::Error>(json!({
+            "deduplicatedRepositories": {"value": stats.repos.len(), "trend": []},
+            "pressure": {"value": stats.pressure_windows, "trend": []},
+            "freshness": freshness,
+        }))
+    }
     .await;
-    match repositories {
-        Ok(value) => (
-            StatusCode::OK,
-            axum::Json(json!({
-                "deduplicatedRepositories": {"value": value, "trend": []},
-                "pressure": {"value": 0.0, "trend": []},
-                "freshness": []
-            })),
-        ),
+    match result {
+        Ok(body) => (StatusCode::OK, axum::Json(body)),
         Err(error) => {
             warn!(%error, "PostgreSQL public metrics query failed");
             (
@@ -4521,9 +4535,6 @@ struct PgGovernanceQuery {
     page_size: Option<i64>,
     query: Option<String>,
     aging: Option<String>,
-    target_windows: Option<String>,
-    urgency_min: Option<f64>,
-    urgency_max: Option<f64>,
 }
 async fn admin_repo_governance(
     State(state): State<PostgresServerState>,
@@ -4537,41 +4548,48 @@ async fn admin_repo_governance(
     let size = query.page_size.unwrap_or(100).clamp(1, 500);
     let text = query.query.unwrap_or_default().trim().to_lowercase();
     let aging = query.aging.unwrap_or_else(|| "all".to_owned());
-    let windows = query
-        .target_windows
-        .unwrap_or_default()
-        .split(',')
-        .filter(|v| !v.trim().is_empty())
-        .map(|v| v.trim().parse::<i64>())
-        .collect::<Result<Vec<_>, _>>();
-    let valid = query.urgency_min.is_none_or(|v| v.is_finite() && v >= 0.0)
-        && query.urgency_max.is_none_or(|v| v.is_finite() && v >= 0.0)
-        && !matches!((query.urgency_min,query.urgency_max),(Some(a),Some(b)) if a>b);
-    let windows = match windows {
-        Ok(w)
-            if w.iter().all(|v| *v > 0)
-                && valid
-                && matches!(aging.as_str(), "all" | "stale" | "missing") =>
-        {
-            w
-        }
-        _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"code":"bad_request","message":"invalid governance filter"})),
-            )
-                .into_response();
-        }
-    };
-    let result=async{
-        let filter=" WHERE ($1='' OR lower(repo_full_name) LIKE $2) AND ($3='all' OR ($3='stale' AND actual_last_success_at::timestamptz <= now()-interval '1 day') OR ($3='missing' AND actual_last_success_at IS NULL)) AND (cardinality($4::bigint[])=0 OR target_window=ANY($4)) AND ($5::float8 IS NULL OR urgency_score >= $5) AND ($6::float8 IS NULL OR urgency_score <= $6)";
-        let count=format!("SELECT COUNT(*) FROM public.repo_refresh_governance_snapshots {filter}");let pattern=format!("%{text}%");
-        let total=sqlx::query_scalar::<_,i64>(&count).bind(&text).bind(&pattern).bind(&aging).bind(&windows).bind(query.urgency_min).bind(query.urgency_max).fetch_one(&state.runtime.pool).await?;
-        let sql=format!("SELECT to_jsonb(item) FROM (SELECT repo_id,repo_full_name,watcher_user_count,watcher_repo_total_sum,cached_stargazer_count,priority_rank,target_window,target_interval_minutes,urgency_score,urgency_bucket,system_last_selected_at,system_last_success_at,system_last_attempt_at,system_last_attempt_status,system_last_attempt_error,actual_last_success_at,actual_last_success_source FROM public.repo_refresh_governance_snapshots {filter} ORDER BY urgency_score DESC,priority_rank,repo_id LIMIT $7 OFFSET $8) item");
-        let items=sqlx::query_scalar::<_,serde_json::Value>(&sql).bind(&text).bind(&pattern).bind(&aging).bind(&windows).bind(query.urgency_min).bind(query.urgency_max).bind(size).bind(page.saturating_sub(1).saturating_mul(size)).fetch_all(&state.runtime.pool).await?;
-        let options=sqlx::query_scalar::<_,serde_json::Value>("SELECT jsonb_build_object('target_window',target_window,'repo_count',COUNT(*)) FROM public.repo_refresh_governance_snapshots GROUP BY target_window ORDER BY target_window").fetch_all(&state.runtime.pool).await?;
-        Ok::<_,sqlx::Error>(json!({"items":items,"page":page,"page_size":size,"total":total,"target_window_options":options}))
-    }.await;
+    if !matches!(aging.as_str(), "all" | "stale" | "missing") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"code":"bad_request","message":"invalid governance filter"})),
+        )
+            .into_response();
+    }
+    let result = async {
+        let pool_rows = crate::postgres_repo_governance::load_pool(&state.runtime.pool).await?;
+        let mut repos = crate::postgres_repo_governance::govern(pool_rows, Utc::now());
+        repos.retain(|repo| {
+            (text.is_empty() || repo.repo_full_name.to_lowercase().contains(&text))
+                && match aging.as_str() {
+                    "stale" => repo.age_bucket == "stale",
+                    "missing" => repo.age_bucket == "missing",
+                    _ => true,
+                }
+        });
+        repos.sort_by(|left, right| {
+            left.age_minutes
+                .is_some()
+                .cmp(&right.age_minutes.is_some())
+                .then_with(|| {
+                    right
+                        .age_minutes
+                        .unwrap_or_default()
+                        .cmp(&left.age_minutes.unwrap_or_default())
+                })
+                .then_with(|| left.priority_rank.cmp(&right.priority_rank))
+                .then_with(|| left.repo_id.cmp(&right.repo_id))
+        });
+        let total = repos.len();
+        let offset =
+            usize::try_from(page.saturating_sub(1).saturating_mul(size)).unwrap_or(usize::MAX);
+        let items: Vec<_> = repos
+            .into_iter()
+            .skip(offset)
+            .take(usize::try_from(size).unwrap_or(0))
+            .collect();
+        Ok::<_, sqlx::Error>(json!({"items":items,"page":page,"page_size":size,"total":total}))
+    }
+    .await;
     match result {
         Ok(body) => Json(body).into_response(),
         Err(error) => {
@@ -4589,25 +4607,52 @@ async fn admin_repo_governance_overview(
     State(state): State<PostgresServerState>,
     session: Session,
 ) -> axum::response::Response {
-    use sqlx::Row;
     if let Err(status) = require_admin(&state, &session).await {
         return (status, Json(json!({"code":"admin_required"}))).into_response();
     }
-    let result=async{
-        let settings=pg_sync_runtime_config(&state).await?;
-        let budget=settings["repo_refresh_system_budget_per_window"].as_i64().unwrap_or(1).max(1);
-        let count=sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM public.repo_refresh_governance_snapshots").fetch_one(&state.runtime.pool).await?;
-        let pressure=sqlx::query_scalar::<_,f64>("SELECT COALESCE(SUM(GREATEST(0.0,LEAST(COALESCE(urgency_score,1),4.0)-1.0))/$1::float8,0) FROM public.repo_refresh_governance_snapshots").bind(budget as f64).fetch_one(&state.runtime.pool).await?;
-        let last=sqlx::query_scalar::<_,Option<String>>("SELECT completed_at FROM public.repo_refresh_governance_cycles WHERE status='completed' ORDER BY completed_at DESC,updated_at DESC LIMIT 1").fetch_optional(&state.runtime.pool).await?.flatten();
-        let cycle=sqlx::query_scalar::<_,serde_json::Value>("SELECT jsonb_build_object('active_cycle_id',id,'active_cycle_started_at',started_at,'active_cycle_repo_count',frozen_repo_count,'active_cycle_completed_count',completed_repo_count,'active_cycle_window_minutes',window_minutes,'active_cycle_window_budget',window_budget,'active_cycle_last_selection_window_index',last_selection_window_index) FROM public.repo_refresh_governance_cycles WHERE status='active' ORDER BY started_at DESC LIMIT 1").fetch_optional(&state.runtime.pool).await?.unwrap_or(json!({"active_cycle_id":null,"active_cycle_started_at":null,"active_cycle_repo_count":0,"active_cycle_completed_count":0,"active_cycle_window_minutes":null,"active_cycle_window_budget":null,"active_cycle_last_selection_window_index":null}));
-        let rows=sqlx::query("SELECT repo_id,actual_last_success_at,target_window,target_interval_minutes,urgency_score,system_last_attempt_status FROM public.repo_refresh_governance_snapshots ORDER BY priority_rank,repo_id").fetch_all(&state.runtime.pool).await?;
-        let cells=rows.into_iter().map(|r|{
-            let last:Option<String>=r.get("actual_last_success_at");let age=last.as_deref().and_then(|v|chrono::DateTime::parse_from_rfc3339(v).ok()).map(|t|Utc::now().signed_duration_since(t.with_timezone(&Utc)).num_minutes());
-            let bucket=match age{Some(v) if v<=30=>"fresh",Some(v) if v<=360=>"warm",Some(v) if v<=1440=>"aging",Some(_)=>"stale",None=>"unknown"};
-            json!({"repo_id":r.get::<i64,_>("repo_id"),"age_bucket":bucket,"band_label":format!("W{} · {} 分钟",r.get::<i64,_>("target_window"),r.get::<i64,_>("target_interval_minutes")),"urgency_score":r.get::<f64,_>("urgency_score"),"system_attempt_status":r.get::<Option<String>,_>("system_last_attempt_status")})
-        }).collect::<Vec<_>>();
-        Ok::<_,sqlx::Error>(json!({"summary":{"dedup_repo_count":count,"pressure_windows":pressure,"last_full_cycle_completed_at":last},"cycle":cycle,"settings":settings,"grid_cells":cells}))
-    }.await;
+    let result = async {
+        let interval =
+            crate::postgres_repo_governance::load_interval_minutes(&state.runtime.pool).await;
+        let pool_rows = crate::postgres_repo_governance::load_pool(&state.runtime.pool).await?;
+        let stats = crate::postgres_repo_governance::stats(
+            crate::postgres_repo_governance::govern(pool_rows, Utc::now()),
+            interval,
+        );
+        let active_users =
+            crate::postgres_repo_governance::active_user_count(&state.runtime.pool).await?;
+        let running =
+            crate::postgres_repo_governance::running_account_syncs(&state.runtime.pool).await?;
+        let last =
+            crate::postgres_repo_governance::last_account_sync_at(&state.runtime.pool).await?;
+        let cells = stats
+            .repos
+            .iter()
+            .map(|repo| {
+                json!({
+                    "repo_id":repo.repo_id,
+                    "age_bucket":repo.age_bucket,
+                    "age_minutes":repo.age_minutes,
+                    "last_attempt_status":repo.last_attempt_status,
+                })
+            })
+            .collect::<Vec<_>>();
+        let dedup_repo_count = stats.repos.len();
+        Ok::<_, sqlx::Error>(json!({
+            "summary":{
+                "dedup_repo_count":dedup_repo_count,
+                "pressure_windows":stats.pressure_windows,
+                "last_account_sync_at":last,
+            },
+            "account_sync":{
+                "interval_minutes":stats.interval_minutes,
+                "active_users":active_users,
+                "running":running,
+                "coverage_ratio":stats.coverage_ratio,
+            },
+            "grid_cells":cells,
+        }))
+    }
+    .await;
     match result {
         Ok(body) => Json(body).into_response(),
         Err(error) => {

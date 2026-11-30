@@ -15,7 +15,7 @@ export function AdminReposPage({ me }: { me: MeResponse }) {
 		>
 			<div className="space-y-3 sm:space-y-4">
 				<p className="text-muted-foreground text-sm">
-					这里只看系统预算、闭环进度和仓库老化，不把交互刷新带来的表面新鲜度混进来。
+					这里只看账号级同步实际覆盖的仓库池、老化分布与逐仓结果，不把交互刷新带来的表面新鲜度混进来。
 				</p>
 				<AdminRepoGovernance />
 			</div>

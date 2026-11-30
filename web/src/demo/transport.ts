@@ -3262,29 +3262,11 @@ export const demoHandlers = [
 		const url = new URL(request.url);
 		const query = (url.searchParams.get("query") ?? "").trim().toLowerCase();
 		const aging = url.searchParams.get("aging");
-		const targetWindows = new Set(
-			(url.searchParams.get("target_windows") ?? "")
-				.split(",")
-				.filter(Boolean)
-				.map((value) => Number(value)),
-		);
-		const urgencyMin = Number(url.searchParams.get("urgency_min") ?? "NaN");
 		const items = model.adminRepoGovernance.list.items.filter((item) => {
 			if (query && !item.repo_full_name.toLowerCase().includes(query))
 				return false;
-			if (targetWindows.size > 0 && !targetWindows.has(item.target_window)) {
-				return false;
-			}
-			if (Number.isFinite(urgencyMin) && item.urgency_score < urgencyMin) {
-				return false;
-			}
-			if (
-				aging === "missing" &&
-				item.system_last_attempt_status === "succeeded"
-			) {
-				return false;
-			}
-			if (aging === "stale" && item.urgency_bucket !== "stale") return false;
+			if (aging === "missing" && item.age_bucket !== "missing") return false;
+			if (aging === "stale" && item.age_bucket !== "stale") return false;
 			return true;
 		});
 		return json({

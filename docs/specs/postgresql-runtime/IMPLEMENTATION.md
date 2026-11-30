@@ -24,7 +24,7 @@
 
 ### REQ-PGR-011 coverage
 
-- pending：`src/postgres_repo_release_worker.rs::record_sync_success` 只被单仓路径调用；`src/postgres_tasks.rs::ReleasesExecutor` 尚未写 `repo_release_sync_state`，`src/postgres_server.rs` 的治理读接口仍查 `repo_refresh_governance_*`。
+- implemented：`src/postgres_repo_sync_ledger.rs` 是唯一账本写入方，被 `RepoReleaseRefreshExecutor`（事务内）与 `ReleasesExecutor`（成功、失败两态）共用；治理读接口已改为 `postgres_repo_governance`，不再读退役表。
 
 ## Coverage / rollout summary
 
@@ -37,7 +37,6 @@
 - 生产凭据冒烟（GitHub 登录、`github_connections` 解密、真实 LLM 调用）只能在切换后执行。
 - 基线漂移自动比对（`0015` 与 SQLite 迁移历史）尚未实现。
 - 旧 SQLite 模块尚未删除。
-- 账号级 `sync.releases` 尚未写 `repo_release_sync_state`，治理读接口仍读退役快照，`REQ-PGR-011` 未满足。
 - 回滚产物的 `REINDEX`（issue #381）待授权。
 
 ## Related Changes

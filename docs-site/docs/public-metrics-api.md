@@ -17,7 +17,7 @@ GET /api/public/metrics/v1/octo-rill
 
 ## 响应
 
-> 当前部署尚未完成口径切换：`deduplicatedRepositories.value` 仍按搜索索引中的仓库名计数，`pressure` 固定返回 `0.0`，`freshness` 与两个 `trend` 数组均为空。下文示例与三个字段的定义描述切换后的形状；`ETag`/`304`、5 分钟后台刷新、每 IP 120 次限流、`HEAD` 405 与独立 CORS allowlist 同样尚未启用。
+> 当前值与 `freshness` 已按刷新池与逐仓同步账本输出；`trend` 仍为空数组（尚未写入小时样本），`ETag`/`304`、5 分钟后台刷新、每 IP 120 次限流、`HEAD` 405 与独立 CORS allowlist 尚未启用。
 
 ```json
 {

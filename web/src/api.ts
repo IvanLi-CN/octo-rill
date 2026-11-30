@@ -533,27 +533,22 @@ export type AdminSyncRuntimeConfigResponse = {
 };
 export type AdminRepoGovernanceGridCell = {
 	repo_id: number;
-	age_bucket: string;
-	band_label: string;
-	urgency_score: number;
-	system_attempt_status: string | null;
+	age_bucket: "fresh" | "warm" | "aging" | "stale" | "missing";
+	age_minutes: number | null;
+	last_attempt_status: "succeeded" | "failed" | null;
 };
 export type AdminRepoGovernanceOverviewResponse = {
 	summary: {
 		dedup_repo_count: number;
 		pressure_windows: number;
-		last_full_cycle_completed_at: string | null;
+		last_account_sync_at: string | null;
 	};
-	cycle: {
-		active_cycle_id: string | null;
-		active_cycle_started_at: string | null;
-		active_cycle_repo_count: number;
-		active_cycle_completed_count: number;
-		active_cycle_window_minutes?: number | null;
-		active_cycle_window_budget?: number | null;
-		active_cycle_last_selection_window_index?: number | null;
+	account_sync: {
+		interval_minutes: number;
+		active_users: number;
+		running: number;
+		coverage_ratio: number;
 	};
-	settings: AdminSyncRuntimeConfigResponse;
 	grid_cells: AdminRepoGovernanceGridCell[];
 };
 export type AdminRepoGovernanceListItem = {
@@ -563,27 +558,18 @@ export type AdminRepoGovernanceListItem = {
 	watcher_repo_total_sum: number;
 	cached_stargazer_count: number | null;
 	priority_rank: number;
-	target_window: number;
-	target_interval_minutes: number;
-	urgency_score: number;
-	urgency_bucket: string;
-	system_last_selected_at: string | null;
-	system_last_success_at: string | null;
-	system_last_attempt_at: string | null;
-	system_last_attempt_status: string | null;
-	system_last_attempt_error: string | null;
-	actual_last_success_at: string | null;
-	actual_last_success_source: string | null;
+	age_minutes: number | null;
+	age_bucket: "fresh" | "warm" | "aging" | "stale" | "missing";
+	last_success_at: string | null;
+	last_attempt_at: string | null;
+	last_attempt_status: "succeeded" | "failed" | null;
+	last_attempt_error: string | null;
 };
 export type AdminRepoGovernanceListResponse = {
 	items: AdminRepoGovernanceListItem[];
 	page: number;
 	page_size: number;
 	total: number;
-	target_window_options: {
-		target_window: number;
-		repo_count: number;
-	}[];
 };
 export type AdminPublicReleaseRepoItem = {
 	id: string;

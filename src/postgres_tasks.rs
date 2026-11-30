@@ -1648,6 +1648,27 @@ async fn fetch_one_account_repo(
             failure,
             deferred,
         };
+    let record_failure = |failure: &RefreshFailure| {
+        let pool = executor.pool.clone();
+        let repo_id = repo.repo_id;
+        let repo_full_name = repo.full_name.clone();
+        let summary = failure.summary();
+        let now = now.to_owned();
+        async move {
+            if let Err(error) = crate::postgres_repo_sync_ledger::record_failure(
+                &pool, repo_id, &summary, None, &now,
+            )
+            .await
+            {
+                warn!(
+                    event = "sync.releases",
+                    repo = repo_full_name,
+                    error = %error,
+                    "failed to record repository sync ledger failure"
+                );
+            }
+        }
+    };
     let outcome = match fetch_releases(
         &executor.pool,
         &executor.http,
@@ -1697,6 +1718,7 @@ async fn fetch_one_account_repo(
                     "failed to record public release usage failure"
                 );
             }
+            record_failure(&failure).await;
             return skipped(None, Some(failure));
         }
     };
@@ -1712,6 +1734,31 @@ async fn fetch_one_account_repo(
         );
     }
     if outcome.fetch.not_modified {
+        if let Err(error) = crate::postgres_repo_sync_ledger::record_success(
+            &executor.pool,
+            &crate::postgres_repo_sync_ledger::SyncLedgerSuccess {
+                repo_id: repo.repo_id,
+                etag: outcome.fetch.etag.as_deref(),
+                last_modified: outcome.fetch.last_modified.as_deref(),
+                not_modified: true,
+                pages_fetched: outcome.fetch.pages_fetched,
+                fetched_count: 0,
+                inserted_count: 0,
+                updated_count: 0,
+                unchanged_count: 0,
+                stopped_reason: outcome.fetch.stopped_reason.as_str(),
+                now,
+            },
+        )
+        .await
+        {
+            warn!(
+                event = "sync.releases",
+                repo = repo.full_name,
+                error = %error,
+                "failed to record repository sync ledger success"
+            );
+        }
         return AccountRepoOutcome {
             repo_id: repo.repo_id,
             repo_full_name: repo.full_name.clone(),
@@ -1725,13 +1772,44 @@ async fn fetch_one_account_repo(
     for release in &outcome.fetch.releases {
         match upsert_release(&executor.pool, user_id, repo, release, now).await {
             Ok(upsert) => push_inserted_release(&mut new_release_ids, upsert),
-            Err(error) => return skipped(None, Some(RefreshFailure::local(error))),
+            Err(error) => {
+                let failure = RefreshFailure::local(error);
+                record_failure(&failure).await;
+                return skipped(None, Some(failure));
+            }
         }
+    }
+    let fetched = outcome.fetch.releases.len();
+    let inserted = new_release_ids.len();
+    if let Err(error) = crate::postgres_repo_sync_ledger::record_success(
+        &executor.pool,
+        &crate::postgres_repo_sync_ledger::SyncLedgerSuccess {
+            repo_id: repo.repo_id,
+            etag: outcome.fetch.etag.as_deref(),
+            last_modified: outcome.fetch.last_modified.as_deref(),
+            not_modified: false,
+            pages_fetched: outcome.fetch.pages_fetched,
+            fetched_count: fetched,
+            inserted_count: inserted,
+            updated_count: fetched.saturating_sub(inserted),
+            unchanged_count: 0,
+            stopped_reason: outcome.fetch.stopped_reason.as_str(),
+            now,
+        },
+    )
+    .await
+    {
+        warn!(
+            event = "sync.releases",
+            repo = repo.full_name,
+            error = %error,
+            "failed to record repository sync ledger success"
+        );
     }
     AccountRepoOutcome {
         repo_id: repo.repo_id,
         repo_full_name: repo.full_name.clone(),
-        fetched: outcome.fetch.releases.len(),
+        fetched,
         new_release_ids,
         failure: None,
         deferred: None,

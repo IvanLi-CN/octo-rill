@@ -788,24 +788,13 @@ impl RepoReleaseRefreshExecutor {
             )
             .await?;
         }
-        sqlx::query(
-            r#"
-            INSERT INTO public.repo_release_sync_state (
-              repo_id, last_attempt_at, last_error_text, backoff_until, updated_at
-            )
-            VALUES ($1, $2, $3, $4, $2)
-            ON CONFLICT (repo_id) DO UPDATE SET
-              last_attempt_at = EXCLUDED.last_attempt_at,
-              last_error_text = EXCLUDED.last_error_text,
-              backoff_until = EXCLUDED.backoff_until,
-              updated_at = EXCLUDED.updated_at
-            "#,
+        crate::postgres_repo_sync_ledger::record_failure(
+            &mut *transaction,
+            payload.repo_id,
+            &error_text,
+            backoff_until.as_deref(),
+            &now_text,
         )
-        .bind(payload.repo_id)
-        .bind(&now_text)
-        .bind(&error_text)
-        .bind(backoff_until.as_deref())
-        .execute(&mut *transaction)
         .await
         .context("record repo release sync failure")?;
         mark_public_usage_failed(&mut *transaction, payload.repo_id, failure, &now_text)
@@ -917,48 +906,22 @@ async fn record_sync_success(
     stats: &RefreshStats,
     now: &str,
 ) -> Result<()> {
-    let not_modified_at = fetch.not_modified.then_some(now);
-    sqlx::query(
-        r#"
-        INSERT INTO public.repo_release_sync_state (
-          repo_id, etag, last_modified, last_success_at, last_attempt_at,
-          last_not_modified_at, last_error_text, backoff_until, last_page_count,
-          last_fetched_count, last_inserted_count, last_updated_count,
-          last_unchanged_count, last_stopped_reason, updated_at
-        )
-        VALUES ($1, $2, $3, $4, $4, $5, NULL, NULL, $6, $7, $8, $9, $10, $11, $4)
-        ON CONFLICT (repo_id) DO UPDATE SET
-          etag = COALESCE(EXCLUDED.etag, public.repo_release_sync_state.etag),
-          last_modified = COALESCE(EXCLUDED.last_modified, public.repo_release_sync_state.last_modified),
-          last_success_at = EXCLUDED.last_success_at,
-          last_attempt_at = EXCLUDED.last_attempt_at,
-          last_not_modified_at = COALESCE(EXCLUDED.last_not_modified_at, public.repo_release_sync_state.last_not_modified_at),
-          last_error_text = NULL,
-          backoff_until = NULL,
-          last_page_count = CASE
-            WHEN EXCLUDED.last_page_count > 0 THEN EXCLUDED.last_page_count
-            ELSE public.repo_release_sync_state.last_page_count
-          END,
-          last_fetched_count = EXCLUDED.last_fetched_count,
-          last_inserted_count = EXCLUDED.last_inserted_count,
-          last_updated_count = EXCLUDED.last_updated_count,
-          last_unchanged_count = EXCLUDED.last_unchanged_count,
-          last_stopped_reason = EXCLUDED.last_stopped_reason,
-          updated_at = EXCLUDED.updated_at
-        "#,
+    crate::postgres_repo_sync_ledger::record_success(
+        &mut **transaction,
+        &crate::postgres_repo_sync_ledger::SyncLedgerSuccess {
+            repo_id,
+            etag: fetch.etag.as_deref(),
+            last_modified: fetch.last_modified.as_deref(),
+            not_modified: fetch.not_modified,
+            pages_fetched: stats.pages_fetched,
+            fetched_count: stats.fetched_count,
+            inserted_count: stats.inserted_count,
+            updated_count: stats.updated_count,
+            unchanged_count: stats.unchanged_count,
+            stopped_reason: stats.stopped_reason.as_str(),
+            now,
+        },
     )
-    .bind(repo_id)
-    .bind(fetch.etag.as_deref())
-    .bind(fetch.last_modified.as_deref())
-    .bind(now)
-    .bind(not_modified_at)
-    .bind(count_i64(stats.pages_fetched))
-    .bind(count_i64(stats.fetched_count))
-    .bind(count_i64(stats.inserted_count))
-    .bind(count_i64(stats.updated_count))
-    .bind(count_i64(stats.unchanged_count))
-    .bind(&stats.stopped_reason)
-    .execute(&mut **transaction)
     .await
     .context("record repo release sync success")?;
     Ok(())

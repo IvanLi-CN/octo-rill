@@ -34,4 +34,4 @@
 - 2026-11-30: 原地修订本主题 SPEC：删除 Budget 调度与全量 cycle 需求，新增逐仓同步账本（`REQ-RRG-003`）与老化、压力、覆盖率定义（`REQ-RRG-004`）；概览与明细读契约删除闭环、选择窗口、目标窗口与紧迫值字段；补齐 `REQ-RRG-*` / `VER-RRG-*` 标识。
 - 2026-11-30: 退役契约的视觉证据（`/admin/repos` 预算与 system attempt 截图、订阅同步设置预算弹窗）移出 SPEC 的 Visual Evidence；资产保留在 `assets/` 供历史查阅。新口径的页面证据随读模型实现补充。
 - 2026-11-30: 刷新池口径对齐 `user_release_visible_repos` 的折叠结果（starred、纳入的 owned、following）；`repo_total` 仍按 `admin-panel-user-management` 的“有效关注池”定义，本主题不改写该口径，两者可以不同。
-- 2026-11-30: SQLite 时代的 `IMPLEMENTATION.md` 里程碑清单（预算快照、attempt 账本、cycle retention、chunked rebuild）已在上文日期记录中保留；其中接口与验收细节不再单独记录，实现面以 `IMPLEMENTATION.md` 追溯。
+- 2026-12-01: 落地账本与读模型：`postgres_repo_sync_ledger` 统一两条刷新路径的 `repo_release_sync_state` 写入；`postgres_repo_governance` 派生刷新池、治理优先级、老化、压力与覆盖率；`/api/admin/repos*`、公开指标与页面改用新读面。退役表仍未删除。
