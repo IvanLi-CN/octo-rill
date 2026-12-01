@@ -89,6 +89,7 @@
 - 当 `repo_refresh_governance_snapshots`、`repo_refresh_governance_cycles`、`repo_refresh_governance_cycle_members`、`repo_refresh_governance_retention_state` 与 `admin_runtime_settings.repo_refresh_system_budget_per_window` 既无写入方也无读方时，MUST 以新 `migrations_pg` forward migration 删除；MUST NOT 修改已发布迁移。
 - 删除前 MUST 先切换管理端仓库治理读模型与公开指标到 `repo_release_sync_state`，并移除 `GET/PATCH /api/admin/jobs/sync/runtime-config`、Admin Jobs 设置页与 [brief-snapshot-timezone](../brief-snapshot-timezone/contracts/http-apis.md) 中的 `repo_refresh_system_budget_per_window`；否则删除会清空 `/admin/repos` 数据源并破坏同步设置。
 - 导入库中的历史行属于旧事实；若删除，MUST 在维护记录中声明不再可查，MUST NOT 保留只读假象的接口。
+- SQLite 导入器 MUST 跳过已删除的 `repo_refresh_governance_*` 表，并在 manifest 中标记 `skipped` 与原因；MUST NOT 为无 PostgreSQL 目标的旧表构造列映射或失败退出。
 - Inputs: 读写方引用清单与迁移版本。
 - Outputs: 单一 `public` schema，无无主治理表。
 
