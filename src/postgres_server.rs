@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -63,6 +63,7 @@ pub(super) struct PostgresServerState {
 /// native PG implementation remains registered and fails closed explicitly.
 pub async fn serve_postgres(config: AppConfig) -> Result<()> {
     let metrics_config = crate::metrics::MetricsConfig::from_env()?;
+    let public_metrics_cors_origins = crate::config::public_metrics_cors_origins_from_env()?;
     let metrics = crate::metrics::install_global(Arc::new(crate::metrics::Metrics::new()));
     metrics.set_enabled(metrics_config.enabled);
 
@@ -468,7 +469,6 @@ pub async fn serve_postgres(config: AppConfig) -> Result<()> {
             "/api/admin/jobs/subscriptions/runs",
             get(crate::postgres_admin_jobs::subscription_runs),
         )
-        .route("/api/public/metrics/v1/octo-rill", get(public_metrics))
         .route("/api/reaction-token/status", get(reaction_token_status))
         .route(
             "/api/reaction-token/check",
@@ -719,7 +719,21 @@ pub async fn serve_postgres(config: AppConfig) -> Result<()> {
         .on_request(())
         .on_response(())
         .on_failure(());
-    let app = app.layer(cors).layer(
+    // The anonymous metrics route is merged after the session layer and the
+    // credential CORS layer, so it inherits neither. Its own router supplies a
+    // GET-only CORS allowlist without credentials.
+    let public_metrics_service = Arc::new(
+        crate::postgres_public_metrics::PublicMetricsService::new(runtime.pool.clone()),
+    );
+    let public_metrics_worker =
+        crate::postgres_public_metrics::spawn_refresh_worker(public_metrics_service.clone());
+    let app = app
+        .layer(cors)
+        .merge(crate::postgres_public_metrics::router(
+            public_metrics_service,
+            public_metrics_cors_origins,
+        ));
+    let app = app.layer(
         ServiceBuilder::new()
             .layer(set_request_id)
             .layer(trace_layer)
@@ -784,11 +798,15 @@ pub async fn serve_postgres(config: AppConfig) -> Result<()> {
         }
     });
 
-    let serve_result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("PostgreSQL service exited");
+    let serve_result = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("PostgreSQL service exited");
     let _ = worker_shutdown.send(true);
+    public_metrics_worker.abort();
     heartbeat.abort();
     session_cleanup.abort();
     if let Ok(Err(error)) = worker.await {
@@ -2738,45 +2756,6 @@ async fn list_following_repos(
             json!({"following_count": items.len(), "associated_count": associated_items.len(), "items": items, "associated_items": associated_items}),
         ),
     )
-}
-
-async fn public_metrics(State(state): State<PostgresServerState>) -> impl IntoResponse {
-    let result = async {
-        let interval =
-            crate::postgres_repo_governance::load_interval_minutes(&state.runtime.pool).await;
-        let pool_rows = crate::postgres_repo_governance::load_pool(&state.runtime.pool).await?;
-        let stats = crate::postgres_repo_governance::stats(
-            crate::postgres_repo_governance::govern(pool_rows, Utc::now()),
-            interval,
-        );
-        let freshness = stats
-            .repos
-            .iter()
-            .map(|repo| match repo.age_bucket {
-                "fresh" => 0,
-                "warm" => 1,
-                "aging" => 2,
-                "stale" => 3,
-                _ => 4,
-            })
-            .collect::<Vec<_>>();
-        Ok::<_, sqlx::Error>(json!({
-            "deduplicatedRepositories": {"value": stats.repos.len(), "trend": []},
-            "pressure": {"value": stats.pressure_windows, "trend": []},
-            "freshness": freshness,
-        }))
-    }
-    .await;
-    match result {
-        Ok(body) => (StatusCode::OK, axum::Json(body)),
-        Err(error) => {
-            warn!(%error, "PostgreSQL public metrics query failed");
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                axum::Json(json!({"error": "metrics_unavailable"})),
-            )
-        }
-    }
 }
 
 #[derive(Debug, FromRow)]
