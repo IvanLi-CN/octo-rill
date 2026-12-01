@@ -97,6 +97,7 @@
 
 - 账号级 `sync.releases` 与单仓 `sync.repo_release` 是 `public.repo_release_sync_state` 的唯一写入方；成功、失败与延后不写账本的语义由 [`repo-refresh-governance`](../repo-refresh-governance/SPEC.md) 的“逐仓同步账本”需求拥有，本主题只拥有表归属与写入方。
 - 管理端仓库治理读模型 MUST NOT 以 `repo_refresh_governance_*` 作为数据源；这些表在 PostgreSQL 运行时没有写入者（ADR 0026）。
+- 304 成功 MUST 保留上一次真实读取的 `last_fetched_count` 与 `last_page_count`；账号通道失败 MUST NOT 清除单仓 worker 设置的回退窗口，单仓非重试失败仍可显式清除。
 - Inputs: 单仓读取结果与池表。
 - Outputs: 治理页与公开指标共同读取的新鲜度事实；用户 `repo_total` 仍按 `admin-panel-user-management` 的有效关注池口径计算，不读账本。
 

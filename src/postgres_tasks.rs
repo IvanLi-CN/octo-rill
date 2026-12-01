@@ -3033,7 +3033,32 @@ mod tests {
             }
             record_success(&pool, &success(false, 5, 2, "2026-12-01T00:00:00Z")).await?;
             record_failure(&pool, 7, "http_500", Some("2026-12-01T00:10:00Z"), false, "2026-12-01T00:05:00Z").await?;
+            let after_worker_failure: (Option<String>, Option<String>) = sqlx::query_as(
+                "SELECT last_success_at, backoff_until FROM repo_release_sync_state WHERE repo_id = 7",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                after_worker_failure.0.as_deref(),
+                Some("2026-12-01T00:00:00Z"),
+                "a failure must not move last_success_at"
+            );
+            assert_eq!(
+                after_worker_failure.1.as_deref(),
+                Some("2026-12-01T00:10:00Z"),
+                "the worker owns the durable backoff"
+            );
             record_success(&pool, &success(true, 0, 0, "2026-12-01T00:20:00Z")).await?;
+            let after_not_modified: (Option<String>, Option<String>, i64, i64) = sqlx::query_as(
+                "SELECT last_error_text, backoff_until, last_fetched_count, last_page_count FROM repo_release_sync_state WHERE repo_id = 7",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(after_not_modified.0, None, "success clears the error");
+            assert_eq!(after_not_modified.1, None, "success clears the backoff");
+            assert_eq!(after_not_modified.2, 5, "a 304 must keep the last real read count");
+            assert_eq!(after_not_modified.3, 2, "a 304 must keep the last page count");
+            record_failure(&pool, 7, "http_500", Some("2026-12-01T00:30:00Z"), false, "2026-12-01T00:27:00Z").await?;
             record_failure(&pool, 7, "http_500", None, true, "2026-12-01T00:25:00Z").await?;
             let row: (String, Option<String>, Option<String>, i64, i64) = sqlx::query_as(
                 "SELECT last_success_at, last_error_text, backoff_until, last_fetched_count, last_page_count FROM repo_release_sync_state WHERE repo_id = 7",
@@ -3042,9 +3067,12 @@ mod tests {
             .await?;
             assert_eq!(row.0, "2026-12-01T00:20:00Z");
             assert_eq!(row.1.as_deref(), Some("http_500"));
-            assert_eq!(row.2.as_deref(), Some("2026-12-01T00:10:00Z"));
-            assert_eq!(row.3, 5, "a 304 must keep the last real read count");
-            assert_eq!(row.4, 2, "a 304 must keep the last page count");
+            assert_eq!(
+                row.2.as_deref(),
+                Some("2026-12-01T00:30:00Z"),
+                "the account lane must not clear the worker backoff"
+            );
+            assert_eq!(row.4, 2);
             // Deferral writes nothing; the ledger still holds the failure fact.
             let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM repo_release_sync_state")
                 .fetch_one(&pool)

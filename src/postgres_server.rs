@@ -4755,21 +4755,20 @@ async fn admin_patch_sync_runtime_config(
     };
     // Serialization and deadlock failures are retried inside a fresh
     // transaction; exhausting them maps to the documented 503 contract.
+    let patch = SyncRuntimePatchValues {
+        interval,
+        effective_at: effective_at.as_deref(),
+        star_delta,
+        star_sweep,
+        retry,
+        worker,
+        profile: profile.as_deref(),
+        local_time: local_time.as_deref(),
+    };
     let mut attempt = 0u8;
     let settings = loop {
         attempt += 1;
-        let outcome = apply_sync_runtime_patch(
-            &state,
-            interval,
-            effective_at.as_deref(),
-            star_delta,
-            star_sweep,
-            retry,
-            worker,
-            profile.as_deref(),
-            local_time.as_deref(),
-        )
-        .await;
+        let outcome = apply_sync_runtime_patch(&state, &patch).await;
         match outcome {
             Ok(settings) => break settings,
             Err(error) if attempt < 3 && is_retryable_pg_error(&error) => continue,
@@ -4822,20 +4821,33 @@ fn is_retryable_pg_error(error: &sqlx::Error) -> bool {
         .is_some_and(|code| matches!(code.as_ref(), "40001" | "40P01"))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn apply_sync_runtime_patch(
-    state: &PostgresServerState,
+struct SyncRuntimePatchValues<'a> {
     interval: Option<i64>,
-    effective_at: Option<&str>,
+    effective_at: Option<&'a str>,
     star_delta: Option<i64>,
     star_sweep: Option<i64>,
     retry: Option<i64>,
     worker: Option<i64>,
-    profile: Option<&str>,
-    local_time: Option<&str>,
+    profile: Option<&'a str>,
+    local_time: Option<&'a str>,
+}
+
+async fn apply_sync_runtime_patch(
+    state: &PostgresServerState,
+    patch: &SyncRuntimePatchValues<'_>,
 ) -> Result<serde_json::Value, sqlx::Error> {
     use sqlx::Row;
     let mut transaction = state.runtime.pool.begin().await?;
+    let SyncRuntimePatchValues {
+        interval,
+        effective_at,
+        star_delta,
+        star_sweep,
+        retry,
+        worker,
+        profile,
+        local_time,
+    } = *patch;
     let row = sqlx::query(
         r#"
         UPDATE public.admin_runtime_settings
