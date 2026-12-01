@@ -5038,7 +5038,11 @@ mod tests {
             .fetch_one(&pool)
             .await?;
             assert_eq!(count, 1, "one logical model failure, not one per attempt");
-            assert!(cooldown.is_none());
+            let cooldown = cooldown.expect("a model failure sets its backoff");
+            assert!(
+                cooldown > chrono::Utc::now()
+                    && cooldown <= chrono::Utc::now() + chrono::Duration::seconds(10)
+            );
             assert_eq!(class.as_deref(), Some("rate_limited"));
             fail_all.store(true, Ordering::SeqCst);
             sqlx::query(
