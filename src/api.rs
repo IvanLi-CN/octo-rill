@@ -19,7 +19,6 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use sqlx::{QueryBuilder, Row, Sqlite, Transaction};
 use tokio::{io::AsyncReadExt, sync::mpsc, task::JoinSet};
-use tokio_stream::wrappers::ReceiverStream;
 use tower_sessions::Session;
 
 use crate::github::RELEASE_READING_EVIDENCE_UNAVAILABLE;
@@ -23003,464 +23002,12 @@ fn collect_release_batch_translation_results(
         .then_some(translated)
 }
 
-async fn translate_pending_release_batch_candidates(
-    state: &AppState,
-    user_id: &str,
-    pending: &[ReleaseBatchCandidate],
-) -> Result<Vec<TranslateBatchItem>, ApiError> {
-    if pending.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let batch_budget =
-        ai::compute_input_budget_with_source(state, RELEASE_BATCH_MAX_OUTPUT_TOKENS).await;
-    let chunk_budget = release_detail_chunk_budget(state).await;
-    let mut batchable = Vec::new();
-    let mut fallback = HashMap::<i64, ReleaseBatchCandidate>::new();
-    for candidate in pending {
-        if release_candidate_can_batch(
-            candidate,
-            chunk_budget.max_chars,
-            batch_budget.input_budget,
-            RELEASE_BATCH_MAX_OUTPUT_TOKENS,
-        ) {
-            batchable.push(candidate.clone());
-        } else {
-            fallback.insert(candidate.release_id, candidate.clone());
-        }
-    }
-
-    let input_estimated = batchable
-        .iter()
-        .map(estimate_release_batch_candidate_input_tokens)
-        .collect::<Vec<_>>();
-    let output_estimated = batchable
-        .iter()
-        .map(estimate_release_batch_candidate_output_tokens)
-        .collect::<Vec<_>>();
-    let groups = pack_release_batch_indices(
-        &input_estimated,
-        &output_estimated,
-        batch_budget.input_budget,
-        RELEASE_BATCH_MAX_OUTPUT_TOKENS,
-        RELEASE_BATCH_OVERHEAD_TOKENS,
-    );
-    if !batchable.is_empty() {
-        let split_count = groups.len().saturating_sub(1);
-        let saved_calls = batchable.len().saturating_sub(groups.len());
-        let estimated_input_tokens = input_estimated.iter().copied().sum::<u32>();
-        let estimated_output_tokens = output_estimated.iter().copied().sum::<u32>();
-        tracing::info!(
-            batch_size = batchable.len(),
-            estimated_input_tokens,
-            estimated_output_tokens,
-            split_count,
-            saved_calls,
-            fallback_source = batch_budget.fallback_source,
-            input_budget = batch_budget.input_budget,
-            output_budget = RELEASE_BATCH_MAX_OUTPUT_TOKENS,
-            model_input_limit = batch_budget.model_input_limit,
-            "release detail batch plan"
-        );
-    }
-
-    let mut translated = HashMap::<i64, (Option<String>, Option<String>)>::new();
-    let mut non_retryable_error_text: Option<String> = None;
-    let mut non_retryable_error_class: Option<String> = None;
-    let mut abort_remaining_batches = false;
-    let mut pending_groups = groups;
-    while let Some(batch_indices) = pending_groups.pop() {
-        if abort_remaining_batches {
-            break;
-        }
-        let batch = batch_indices
-            .iter()
-            .map(|idx| batchable[*idx].clone())
-            .collect::<Vec<_>>();
-        let max_tokens = release_batch_output_budget_for_group(&output_estimated, &batch_indices);
-        let prompt = build_release_batch_prompt(&batch);
-        let raw = ai::chat_completion(
-            state,
-            "你是一个批量翻译助手，负责把 GitHub Release 标题与 Markdown 正文翻译成自然中文。",
-            &prompt,
-            max_tokens,
-        )
-        .await;
-
-        match raw {
-            Ok(raw) => {
-                if let Some(batch_translated) =
-                    collect_release_batch_translation_results(&batch, &raw)
-                {
-                    translated.extend(batch_translated);
-                    continue;
-                } else if batch_indices.len() > 1 {
-                    let mid = batch_indices.len() / 2;
-                    pending_groups.push(batch_indices[mid..].to_vec());
-                    pending_groups.push(batch_indices[..mid].to_vec());
-                    tracing::warn!(
-                        batch_size = batch_indices.len(),
-                        "release detail batch translation response parse failed or missed items; retrying split batch"
-                    );
-                    continue;
-                } else {
-                    tracing::warn!(
-                        "release detail batch translation response parse failed; fallback to single"
-                    );
-                }
-            }
-            Err(err) => {
-                if ai_error_is_non_retryable(&err) {
-                    abort_remaining_batches = true;
-                    tracing::warn!(
-                        ?err,
-                        "release detail batch translation upstream error is non-retryable; skipping remaining batch calls"
-                    );
-                    let safe_error = ApiError::from_llm_error(err);
-                    non_retryable_error_class = safe_error.failure_class().map(str::to_owned);
-                    non_retryable_error_text = Some(safe_error.to_string());
-                } else if batch_indices.len() > 1 {
-                    let mid = batch_indices.len() / 2;
-                    pending_groups.push(batch_indices[mid..].to_vec());
-                    pending_groups.push(batch_indices[..mid].to_vec());
-                    tracing::warn!(
-                        ?err,
-                        batch_size = batch_indices.len(),
-                        "release detail batch translation failed; retrying split batch"
-                    );
-                    continue;
-                } else {
-                    tracing::warn!(
-                        ?err,
-                        "release detail batch translation failed; fallback to single"
-                    );
-                }
-            }
-        }
-
-        for candidate in &batch {
-            if !translated.contains_key(&candidate.release_id) {
-                fallback.insert(candidate.release_id, candidate.clone());
-            }
-        }
-    }
-
-    let requested_at = chrono::Utc::now().to_rfc3339();
-    let mut items = Vec::with_capacity(pending.len());
-    for candidate in pending {
-        if let Some((title, summary)) = translated.get(&candidate.release_id).cloned() {
-            upsert_translation(
-                state,
-                user_id,
-                requested_at.as_str(),
-                TranslationUpsert {
-                    entity_type: "release_detail",
-                    entity_id: &candidate.entity_id,
-                    lang: "zh-CN",
-                    source_hash: &candidate.source_hash,
-                    title: title.as_deref(),
-                    summary: summary.as_deref(),
-                },
-            )
-            .await?;
-            items.push(TranslateBatchItem {
-                id: candidate.release_id.to_string(),
-                lang: "zh-CN".to_owned(),
-                status: "ready".to_owned(),
-                title,
-                summary,
-                error: None,
-                failure_class: None,
-            });
-            continue;
-        }
-
-        if let Some(error_text) = non_retryable_error_text.as_ref() {
-            upsert_translation_terminal_status(
-                state,
-                user_id,
-                requested_at.as_str(),
-                TranslationUpsert {
-                    entity_type: "release_detail",
-                    entity_id: &candidate.entity_id,
-                    lang: "zh-CN",
-                    source_hash: &candidate.source_hash,
-                    title: None,
-                    summary: None,
-                },
-                "error",
-                Some(error_text.as_str()),
-            )
-            .await?;
-            items.push(TranslateBatchItem {
-                id: candidate.release_id.to_string(),
-                lang: "zh-CN".to_owned(),
-                status: "error".to_owned(),
-                title: None,
-                summary: None,
-                error: Some(error_text.clone()),
-                failure_class: non_retryable_error_class.clone(),
-            });
-            continue;
-        }
-
-        match translate_release_detail_internal(state, user_id, candidate.release_id).await {
-            Ok(translated) => items.push(TranslateBatchItem {
-                id: candidate.release_id.to_string(),
-                lang: translated.lang,
-                status: translated.status,
-                title: translated.title,
-                summary: translated.summary,
-                error: None,
-                failure_class: None,
-            }),
-            Err(err) if err.code() == "not_found" => items.push(TranslateBatchItem {
-                id: candidate.release_id.to_string(),
-                lang: "zh-CN".to_owned(),
-                status: "missing".to_owned(),
-                title: None,
-                summary: None,
-                error: Some("release not found".to_owned()),
-                failure_class: None,
-            }),
-            Err(err) => {
-                let error_text = err.to_string();
-                tracing::warn!(
-                    release_id = candidate.release_id,
-                    error_code = err.code(),
-                    "release detail translation failed inside batch"
-                );
-                items.push(TranslateBatchItem {
-                    id: candidate.release_id.to_string(),
-                    lang: "zh-CN".to_owned(),
-                    status: "error".to_owned(),
-                    title: None,
-                    summary: None,
-                    error: Some(error_text),
-                    failure_class: err.failure_class().map(str::to_owned),
-                });
-            }
-        }
-    }
-
-    Ok(items)
-}
-
 #[derive(Debug)]
 struct PreparedReleaseBatch {
     detail_pending_candidates: Vec<ReleaseBatchCandidate>,
     translated: HashMap<i64, (Option<String>, Option<String>)>,
     terminal: HashMap<i64, ReleaseBatchTerminalState>,
     missing: HashSet<i64>,
-}
-
-async fn prepare_release_batch(
-    state: &AppState,
-    user_id: &str,
-    release_ids: &[i64],
-) -> Result<PreparedReleaseBatch, ApiError> {
-    if state.config.ai.is_none() {
-        return Ok(PreparedReleaseBatch {
-            detail_pending_candidates: Vec::new(),
-            translated: HashMap::new(),
-            terminal: HashMap::new(),
-            missing: HashSet::new(),
-        });
-    }
-
-    let mut source_query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-        r#"
-        SELECT r.release_id, sr.full_name, r.tag_name, r.name, r.body
-        FROM repo_releases r
-        JOIN user_release_visible_repos sr
-          ON sr.user_id = "#,
-    );
-    source_query.push_bind(user_id);
-    source_query.push(" AND sr.repo_id = r.repo_id AND r.release_id IN (");
-    {
-        let mut separated = source_query.separated(", ");
-        for release_id in release_ids {
-            separated.push_bind(release_id);
-        }
-    }
-    source_query.push(")");
-
-    let source_rows = source_query
-        .build_query_as::<ReleaseBatchSourceRow>()
-        .fetch_all(&state.pool)
-        .await
-        .map_err(ApiError::internal)?;
-
-    let mut source_by_id = HashMap::new();
-    for row in source_rows {
-        source_by_id.insert(row.release_id, row);
-    }
-
-    let mut candidates = Vec::new();
-    let mut missing = HashSet::new();
-    let mut terminal = HashMap::<i64, ReleaseBatchTerminalState>::new();
-    for release_id in release_ids {
-        let Some(row) = source_by_id.get(release_id) else {
-            missing.insert(*release_id);
-            continue;
-        };
-        let title = row
-            .name
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&row.tag_name)
-            .to_owned();
-        let body = row
-            .body
-            .as_deref()
-            .map(|value| value.replace("\r\n", "\n"))
-            .map(|value| value.trim().to_owned())
-            .unwrap_or_default();
-        let legacy_body = release_feed_body(Some(body.as_str()));
-        let legacy_source_hash =
-            (!release_feed_body_is_over_limit(Some(body.as_str()))).then(|| {
-                release_feed_translation_source_hash(
-                    row.full_name.as_str(),
-                    title.as_str(),
-                    legacy_body.as_deref(),
-                )
-            });
-        let candidate = ReleaseBatchCandidate {
-            release_id: *release_id,
-            entity_id: release_id.to_string(),
-            full_name: row.full_name.trim().to_owned(),
-            title: title.trim().to_owned(),
-            body: body.clone(),
-            source_hash: release_detail_source_hash(
-                row.full_name.as_str(),
-                title.as_str(),
-                body.as_str(),
-            ),
-            legacy_source_hash,
-        };
-        candidates.push(candidate);
-    }
-
-    let mut detail_cache_by_entity: HashMap<String, TranslationCacheRow> = HashMap::new();
-    if !candidates.is_empty() {
-        let mut cache_query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-            r#"
-            SELECT entity_id, source_hash, status, title, summary, error_text
-            FROM ai_translations
-            WHERE user_id = "#,
-        );
-        cache_query.push_bind(user_id);
-        cache_query.push(" AND entity_type = 'release_detail' AND lang = 'zh-CN' AND status IN ('ready', 'disabled', 'missing', 'error') AND entity_id IN (");
-        {
-            let mut separated = cache_query.separated(", ");
-            for item in &candidates {
-                separated.push_bind(&item.entity_id);
-            }
-        }
-        cache_query.push(")");
-
-        let cache_rows = cache_query
-            .build_query_as::<TranslationCacheRow>()
-            .fetch_all(&state.pool)
-            .await
-            .map_err(ApiError::internal)?;
-        for row in cache_rows {
-            detail_cache_by_entity.insert(row.entity_id.clone(), row);
-        }
-    }
-
-    let mut legacy_cache_by_entity: HashMap<String, TranslationCacheRow> = HashMap::new();
-    if candidates
-        .iter()
-        .any(|candidate| candidate.legacy_source_hash.is_some())
-    {
-        let mut cache_query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-            r#"
-            SELECT entity_id, source_hash, status, title, summary, error_text
-            FROM ai_translations
-            WHERE user_id = "#,
-        );
-        cache_query.push_bind(user_id);
-        cache_query.push(" AND entity_type = 'release' AND lang = 'zh-CN' AND status IN ('ready', 'disabled', 'missing', 'error') AND entity_id IN (");
-        {
-            let mut separated = cache_query.separated(", ");
-            for item in &candidates {
-                separated.push_bind(&item.entity_id);
-            }
-        }
-        cache_query.push(")");
-
-        let cache_rows = cache_query
-            .build_query_as::<TranslationCacheRow>()
-            .fetch_all(&state.pool)
-            .await
-            .map_err(ApiError::internal)?;
-        for row in cache_rows {
-            legacy_cache_by_entity.insert(row.entity_id.clone(), row);
-        }
-    }
-
-    let mut detail_pending_candidates = Vec::new();
-    let mut translated = HashMap::<i64, (Option<String>, Option<String>)>::new();
-
-    for item in &candidates {
-        if let Some(cache) = detail_cache_by_entity.get(&item.entity_id)
-            && cache.source_hash == item.source_hash
-        {
-            if matches!(cache.status.as_str(), "disabled" | "missing" | "error") {
-                terminal.insert(
-                    item.release_id,
-                    ReleaseBatchTerminalState {
-                        status: cache.status.clone(),
-                        error: cache.error_text.clone(),
-                        failure_class: None,
-                    },
-                );
-                continue;
-            }
-            let (title, summary) =
-                normalize_translation_fields(cache.title.clone(), cache.summary.clone());
-            if release_detail_translation_ready(Some(item.body.as_str()), summary.as_deref()) {
-                translated.insert(item.release_id, (title, summary));
-                continue;
-            }
-        }
-        if let Some(legacy_source_hash) = item.legacy_source_hash.as_deref()
-            && let Some(cache) = legacy_cache_by_entity.get(&item.entity_id)
-            && cache.source_hash == legacy_source_hash
-        {
-            if cache.status == "disabled" {
-                terminal.insert(
-                    item.release_id,
-                    ReleaseBatchTerminalState {
-                        status: cache.status.clone(),
-                        error: cache.error_text.clone(),
-                        failure_class: None,
-                    },
-                );
-                continue;
-            }
-            if cache.status == "ready" {
-                let (title, summary) =
-                    normalize_translation_fields(cache.title.clone(), cache.summary.clone());
-                if summary
-                    .as_deref()
-                    .is_some_and(|value| !value.trim().is_empty())
-                {
-                    translated.insert(item.release_id, (title, summary));
-                    continue;
-                }
-            }
-        }
-        detail_pending_candidates.push(item.clone());
-    }
-
-    Ok(PreparedReleaseBatch {
-        detail_pending_candidates,
-        translated,
-        terminal,
-        missing,
-    })
 }
 
 fn build_release_batch_item(
@@ -23575,114 +23122,44 @@ async fn upsert_translation_terminal_status(
     Ok(())
 }
 
-async fn translate_releases_batch_internal(
-    state: &AppState,
-    user_id: &str,
-    release_ids: &[i64],
-) -> Result<Vec<TranslateBatchItem>, ApiError> {
-    if state.config.ai.is_none() {
-        return Ok(release_ids
-            .iter()
-            .map(|release_id| TranslateBatchItem {
-                id: release_id.to_string(),
-                lang: "zh-CN".to_owned(),
-                status: "disabled".to_owned(),
-                title: None,
-                summary: None,
-                error: None,
-                failure_class: None,
-            })
-            .collect());
-    }
-
-    let mut prepared = prepare_release_batch(state, user_id, release_ids).await?;
-    if !prepared.detail_pending_candidates.is_empty() {
-        for item in translate_pending_release_batch_candidates(
-            state,
-            user_id,
-            &prepared.detail_pending_candidates,
-        )
-        .await?
-        {
-            let Ok(release_id) = item.id.parse::<i64>() else {
-                continue;
-            };
-            match item.status.as_str() {
-                "ready" => {
-                    prepared
-                        .translated
-                        .insert(release_id, (item.title, item.summary));
-                }
-                "disabled" | "missing" | "error" => {
-                    prepared.terminal.insert(
-                        release_id,
-                        ReleaseBatchTerminalState {
-                            status: item.status,
-                            error: item.error,
-                            failure_class: item.failure_class,
-                        },
-                    );
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(release_ids
-        .iter()
-        .map(|release_id| {
-            build_release_batch_item(
-                *release_id,
-                &prepared.missing,
-                &prepared.terminal,
-                &prepared.translated,
-            )
-        })
-        .collect())
-}
-
 pub async fn translate_releases_batch_for_user(
     state: &AppState,
     user_id: &str,
     release_ids: &[i64],
 ) -> Result<TranslateBatchResponse, ApiError> {
-    let legacy_route = legacy_writer_available(state).await?;
-    if legacy_route.is_none() {
-        let mut items = Vec::with_capacity(release_ids.len());
-        for release_id in release_ids {
-            let input = global_release_request_item(
-                state,
-                user_id,
-                *release_id,
-                "release_summary",
-                "api.translate_releases_batch",
-            )
-            .await?;
-            let (_, response) =
-                content_processing::submit_item(state, user_id, "async", &input).await?;
-            let result = response.result;
-            items.push(TranslateBatchItem {
-                id: input.entity_id,
-                lang: input.target_lang,
-                status: result
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("queued")
-                    .to_owned(),
-                title: result
-                    .get("title_zh")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                summary: result
-                    .get("summary_md")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                error: None,
-                failure_class: None,
-            });
-        }
-        return Ok(TranslateBatchResponse { items });
+    let mut items = Vec::with_capacity(release_ids.len());
+    for release_id in release_ids {
+        let input = global_release_request_item(
+            state,
+            user_id,
+            *release_id,
+            "release_summary",
+            "api.translate_releases_batch",
+        )
+        .await?;
+        let (_, response) =
+            content_processing::submit_item(state, user_id, "async", &input).await?;
+        let result = response.result;
+        items.push(TranslateBatchItem {
+            id: input.entity_id,
+            lang: input.target_lang,
+            status: result
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("queued")
+                .to_owned(),
+            title: result
+                .get("title_zh")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            summary: result
+                .get("summary_md")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            error: None,
+            failure_class: None,
+        });
     }
-    let items = translate_releases_batch_internal(state, user_id, release_ids).await?;
     Ok(TranslateBatchResponse { items })
 }
 
@@ -26242,365 +25719,6 @@ pub(crate) async fn read_release_smart_translation_batch_for_user(
 }
 
 #[allow(dead_code)]
-async fn translate_releases_batch_stream_worker(
-    state: Arc<AppState>,
-    user_id: String,
-    release_ids: Vec<i64>,
-    task_id: String,
-    tx: mpsc::Sender<Result<Bytes, Infallible>>,
-) {
-    let heartbeat = jobs::spawn_task_lease_heartbeat(state.clone(), task_id.clone());
-    let mut ready_count = 0usize;
-    let mut disabled_count = 0usize;
-    let mut missing_count = 0usize;
-    let mut error_count = 0usize;
-
-    let context = ai::LlmCallContext {
-        source: "api.translate_releases_batch_stream".to_owned(),
-        requested_by: Some(user_id.clone()),
-        parent_task_id: Some(task_id.clone()),
-        parent_task_type: Some(jobs::TASK_TRANSLATE_RELEASE_BATCH.to_owned()),
-        parent_translation_batch_id: None,
-        parent_brief_id: None,
-    };
-
-    let result = ai::with_llm_call_context(context, async {
-        jobs::append_task_event(
-            state.as_ref(),
-            task_id.as_str(),
-            "task.progress",
-            json!({
-                "task_id": task_id.as_str(),
-                "stage": "collect",
-                "total_releases": release_ids.len(),
-            }),
-        )
-        .await
-        .map_err(ApiError::internal)?;
-
-        if state.config.ai.is_none() {
-            for release_id in &release_ids {
-                let item = TranslateBatchItem {
-                    id: release_id.to_string(),
-                    lang: "zh-CN".to_owned(),
-                    status: "disabled".to_owned(),
-                    title: None,
-                    summary: None,
-                    error: None,
-                    failure_class: None,
-                };
-                if !send_batch_stream_event(
-                    &tx,
-                    TranslateBatchStreamEvent {
-                        event: "item",
-                        item: Some(item.clone()),
-                        error: None,
-                    },
-                )
-                .await
-                {
-                    return Err(ApiError::internal("stream client disconnected"));
-                }
-
-                accumulate_batch_item_stats(
-                    &item,
-                    &mut ready_count,
-                    &mut disabled_count,
-                    &mut missing_count,
-                    &mut error_count,
-                );
-                jobs::append_task_event(
-                    state.as_ref(),
-                    task_id.as_str(),
-                    "task.progress",
-                    json!({
-                        "task_id": task_id.as_str(),
-                        "stage": "release",
-                        "release_id": item.id,
-                        "item_status": item.status,
-                        "item_error": item.error.clone(),
-                    }),
-                )
-                .await
-                .map_err(ApiError::internal)?;
-            }
-            if !send_batch_stream_event(
-                &tx,
-                TranslateBatchStreamEvent {
-                    event: "done",
-                    item: None,
-                    error: None,
-                },
-            )
-            .await
-            {
-                return Err(ApiError::internal("stream client disconnected"));
-            }
-            return Ok(());
-        }
-
-        let mut prepared = prepare_release_batch(state.as_ref(), &user_id, &release_ids).await?;
-        let detail_pending_ids = prepared
-            .detail_pending_candidates
-            .iter()
-            .map(|candidate| candidate.release_id)
-            .collect::<HashSet<_>>();
-
-        for release_id in &release_ids {
-            if detail_pending_ids.contains(release_id) {
-                continue;
-            }
-            let item = build_release_batch_item(
-                *release_id,
-                &prepared.missing,
-                &prepared.terminal,
-                &prepared.translated,
-            );
-            if !send_batch_stream_event(
-                &tx,
-                TranslateBatchStreamEvent {
-                    event: "item",
-                    item: Some(item.clone()),
-                    error: None,
-                },
-            )
-            .await
-            {
-                return Err(ApiError::internal("stream client disconnected"));
-            }
-
-            accumulate_batch_item_stats(
-                &item,
-                &mut ready_count,
-                &mut disabled_count,
-                &mut missing_count,
-                &mut error_count,
-            );
-            jobs::append_task_event(
-                state.as_ref(),
-                task_id.as_str(),
-                "task.progress",
-                json!({
-                    "task_id": task_id.as_str(),
-                    "stage": "release",
-                    "release_id": item.id,
-                    "item_status": item.status,
-                    "item_error": item.error.clone(),
-                }),
-            )
-            .await
-            .map_err(ApiError::internal)?;
-        }
-
-        if !prepared.detail_pending_candidates.is_empty() {
-            for candidate in &prepared.detail_pending_candidates {
-                if !send_batch_stream_event(
-                    &tx,
-                    TranslateBatchStreamEvent {
-                        event: "item",
-                        item: Some(TranslateBatchItem {
-                            id: candidate.release_id.to_string(),
-                            lang: "zh-CN".to_owned(),
-                            status: "processing".to_owned(),
-                            title: None,
-                            summary: None,
-                            error: None,
-                            failure_class: None,
-                        }),
-                        error: None,
-                    },
-                )
-                .await
-                {
-                    return Err(ApiError::internal("stream client disconnected"));
-                }
-            }
-
-            for item in translate_pending_release_batch_candidates(
-                state.as_ref(),
-                &user_id,
-                &prepared.detail_pending_candidates,
-            )
-            .await?
-            {
-                if let Ok(release_id) = item.id.parse::<i64>() {
-                    match item.status.as_str() {
-                        "ready" => {
-                            prepared
-                                .translated
-                                .insert(release_id, (item.title.clone(), item.summary.clone()));
-                        }
-                        "disabled" | "missing" | "error" => {
-                            prepared.terminal.insert(
-                                release_id,
-                                ReleaseBatchTerminalState {
-                                    status: item.status.clone(),
-                                    error: item.error.clone(),
-                                    failure_class: item.failure_class.clone(),
-                                },
-                            );
-                        }
-                        _ => {}
-                    }
-                }
-                if !send_batch_stream_event(
-                    &tx,
-                    TranslateBatchStreamEvent {
-                        event: "item",
-                        item: Some(item.clone()),
-                        error: None,
-                    },
-                )
-                .await
-                {
-                    return Err(ApiError::internal("stream client disconnected"));
-                }
-                accumulate_batch_item_stats(
-                    &item,
-                    &mut ready_count,
-                    &mut disabled_count,
-                    &mut missing_count,
-                    &mut error_count,
-                );
-                jobs::append_task_event(
-                    state.as_ref(),
-                    task_id.as_str(),
-                    "task.progress",
-                    json!({
-                        "task_id": task_id.as_str(),
-                        "stage": "release",
-                        "release_id": item.id,
-                        "item_status": item.status,
-                        "item_error": item.error.clone(),
-                    }),
-                )
-                .await
-                .map_err(ApiError::internal)?;
-            }
-        }
-
-        Ok::<(), ApiError>(())
-    })
-    .await;
-
-    match result {
-        Ok(()) => {
-            let summary = json!({
-                "total": release_ids.len(),
-                "ready": ready_count,
-                "disabled": disabled_count,
-                "missing": missing_count,
-                "error": error_count,
-            });
-            let finalized = match jobs::complete_task(
-                state.as_ref(),
-                task_id.as_str(),
-                jobs::STATUS_SUCCEEDED,
-                Some(summary.clone()),
-                None,
-            )
-            .await
-            {
-                Ok(finalized) => finalized,
-                Err(error) => {
-                    tracing::warn!(
-                        task_id = task_id.as_str(),
-                        ?error,
-                        "failed to finalize translation stream task"
-                    );
-                    false
-                }
-            };
-            heartbeat.stop().await;
-            if finalized {
-                if let Err(error) = jobs::append_task_event(
-                    state.as_ref(),
-                    task_id.as_str(),
-                    "task.completed",
-                    json!({
-                        "task_id": task_id.as_str(),
-                        "status": jobs::STATUS_SUCCEEDED,
-                        "summary": summary,
-                    }),
-                )
-                .await
-                {
-                    tracing::warn!(
-                        task_id = task_id.as_str(),
-                        ?error,
-                        "failed to append completed translation stream task event"
-                    );
-                }
-                let _ = send_batch_stream_event(
-                    &tx,
-                    TranslateBatchStreamEvent {
-                        event: "done",
-                        item: None,
-                        error: None,
-                    },
-                )
-                .await;
-            } else {
-                let _ = send_batch_stream_event(
-                    &tx,
-                    TranslateBatchStreamEvent {
-                        event: "error",
-                        item: None,
-                        error: Some("translation stream task was not finalized".to_owned()),
-                    },
-                )
-                .await;
-            }
-        }
-        Err(err) => {
-            let error_message = format!("{}: stream worker failed", err.code());
-            let finalized = match jobs::complete_task(
-                state.as_ref(),
-                task_id.as_str(),
-                jobs::STATUS_FAILED,
-                None,
-                Some(error_message.clone()),
-            )
-            .await
-            {
-                Ok(finalized) => finalized,
-                Err(error) => {
-                    tracing::warn!(
-                        task_id = task_id.as_str(),
-                        ?error,
-                        "failed to finalize failed translation stream task"
-                    );
-                    false
-                }
-            };
-            if finalized {
-                let _ = jobs::append_task_event(
-                    state.as_ref(),
-                    task_id.as_str(),
-                    "task.completed",
-                    json!({
-                        "task_id": task_id.as_str(),
-                        "status": jobs::STATUS_FAILED,
-                        "error": error_message,
-                    }),
-                )
-                .await;
-            }
-            heartbeat.stop().await;
-            let _ = send_batch_stream_event(
-                &tx,
-                TranslateBatchStreamEvent {
-                    event: "error",
-                    item: None,
-                    error: Some(error_message),
-                },
-            )
-            .await;
-        }
-    }
-}
-
-#[allow(dead_code)]
 pub async fn translate_releases_batch(
     State(state): State<Arc<AppState>>,
     session: Session,
@@ -26609,72 +25727,60 @@ pub async fn translate_releases_batch(
 ) -> Result<Json<TranslateBatchResponse>, ApiError> {
     let user_id = require_business_user_id(state.as_ref(), &session, &headers).await?;
     let release_ids = parse_unique_release_ids(&req.release_ids, 60)?;
-    let legacy_route = legacy_writer_available(state.as_ref()).await?;
-    if legacy_route.is_none() {
-        let mut items = Vec::with_capacity(release_ids.len());
-        let mut conflicts = Vec::new();
-        let mut first_conflict = None;
-        for release_id in release_ids {
-            let input = global_release_request_item(
-                state.as_ref(),
-                &user_id,
-                release_id,
-                "release_summary",
-                "api.translate_releases_batch",
-            )
-            .await?;
-            let (status, response) =
-                content_processing::submit_item(state.as_ref(), &user_id, "async", &input).await?;
-            if status == StatusCode::CONFLICT {
-                let (item, details, code, message) = global_batch_conflict_item(&input, response);
-                if first_conflict.is_none() {
-                    first_conflict = Some((code, message));
-                }
-                conflicts.push(json!({"item": item.clone(), "details": details}));
-                items.push(item);
-                continue;
+    let mut items = Vec::with_capacity(release_ids.len());
+    let mut conflicts = Vec::new();
+    let mut first_conflict = None;
+    for release_id in release_ids {
+        let input = global_release_request_item(
+            state.as_ref(),
+            &user_id,
+            release_id,
+            "release_summary",
+            "api.translate_releases_batch",
+        )
+        .await?;
+        let (status, response) =
+            content_processing::submit_item(state.as_ref(), &user_id, "async", &input).await?;
+        if status == StatusCode::CONFLICT {
+            let (item, details, code, message) = global_batch_conflict_item(&input, response);
+            if first_conflict.is_none() {
+                first_conflict = Some((code, message));
             }
-            let response_status = response.status.clone();
-            let result = response.result;
-            items.push(TranslateBatchItem {
-                id: input.entity_id,
-                lang: input.target_lang,
-                status: if status == StatusCode::CONFLICT {
-                    "processing".to_owned()
-                } else {
-                    response_status
-                },
-                title: result
-                    .get("title_zh")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                summary: result
-                    .get("summary_md")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                error: None,
-                failure_class: None,
-            });
+            conflicts.push(json!({"item": item.clone(), "details": details}));
+            items.push(item);
+            continue;
         }
-        if let Some((code, message)) = first_conflict {
-            return Err(
-                ApiError::new(StatusCode::CONFLICT, code, message).with_details(json!({
-                    "items": items,
-                    "conflicts": conflicts,
-                })),
-            );
-        }
-        return Ok(Json(TranslateBatchResponse { items }));
+        let response_status = response.status.clone();
+        let result = response.result;
+        items.push(TranslateBatchItem {
+            id: input.entity_id,
+            lang: input.target_lang,
+            status: if status == StatusCode::CONFLICT {
+                "processing".to_owned()
+            } else {
+                response_status
+            },
+            title: result
+                .get("title_zh")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            summary: result
+                .get("summary_md")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            error: None,
+            failure_class: None,
+        });
     }
-    let items = run_with_api_llm_context(
-        "api.translate_releases_batch",
-        Some(user_id.clone()),
-        translate_releases_batch_internal(state.as_ref(), user_id.as_str(), &release_ids),
-    )
-    .await?;
-    Ok(Json(TranslateBatchResponse {
-        items: translate_batch_items_for_public(items),
-    }))
+    if let Some((code, message)) = first_conflict {
+        return Err(
+            ApiError::new(StatusCode::CONFLICT, code, message).with_details(json!({
+                "items": items,
+                "conflicts": conflicts,
+            })),
+        );
+    }
+    Ok(Json(TranslateBatchResponse { items }))
 }
 
 #[allow(dead_code)]
@@ -26686,107 +25792,61 @@ pub async fn translate_releases_batch_stream(
 ) -> Result<Response, ApiError> {
     let user_id = require_business_user_id(state.as_ref(), &session, &headers).await?;
     let release_ids = parse_unique_release_ids(&req.release_ids, 60)?;
-    let legacy_route = legacy_writer_available(state.as_ref()).await?;
-    if legacy_route.is_none() {
-        let mut requests = Vec::with_capacity(release_ids.len());
-        let mut items = Vec::with_capacity(release_ids.len());
-        let mut conflicts = Vec::new();
-        let mut first_conflict = None;
-        for release_id in release_ids {
-            let input = global_release_request_item(
-                state.as_ref(),
-                &user_id,
-                release_id,
-                "release_summary",
-                "api.translate_releases_batch_stream",
-            )
-            .await?;
-            let (status, response) =
-                content_processing::submit_item(state.as_ref(), &user_id, "stream", &input).await?;
-            if status == StatusCode::CONFLICT {
-                let (item, details, code, message) = global_batch_conflict_item(&input, response);
-                if first_conflict.is_none() {
-                    first_conflict = Some((code, message));
-                }
-                conflicts.push(json!({"item": item.clone(), "details": details}));
-                items.push(item);
-                continue;
-            }
-            let result = response.result;
-            items.push(TranslateBatchItem {
-                id: input.entity_id,
-                lang: input.target_lang,
-                status: response.status,
-                title: result
-                    .get("title_zh")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                summary: result
-                    .get("summary_md")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                error: None,
-                failure_class: None,
-            });
-            requests.push((release_id, response.request_id));
-        }
-        if let Some((code, message)) = first_conflict {
-            return Err(
-                ApiError::new(StatusCode::CONFLICT, code, message).with_details(json!({
-                    "items": items,
-                    "conflicts": conflicts,
-                })),
-            );
-        }
-        return Ok(stream_global_release_batch_response(
-            state.clone(),
-            user_id,
-            requests,
-        ));
-    }
-    let tracking_task = jobs::start_inline_task(
-        state.as_ref(),
-        jobs::NewTask {
-            task_type: jobs::TASK_TRANSLATE_RELEASE_BATCH.to_owned(),
-            payload: json!({
-                "user_id": user_id.clone(),
-                "release_ids": release_ids.clone(),
-            }),
-            source: "api.translate_releases_batch_stream".to_owned(),
-            requested_by: Some(user_id.clone()),
-            parent_task_id: None,
-        },
-    )
-    .await
-    .map_err(ApiError::internal)?;
-
-    let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(64);
-    let state_cloned = state.clone();
-    let tracking_task_id = tracking_task.task_id;
-
-    tokio::spawn(async move {
-        translate_releases_batch_stream_worker(
-            state_cloned,
-            user_id,
-            release_ids,
-            tracking_task_id,
-            tx,
+    let mut requests = Vec::with_capacity(release_ids.len());
+    let mut items = Vec::with_capacity(release_ids.len());
+    let mut conflicts = Vec::new();
+    let mut first_conflict = None;
+    for release_id in release_ids {
+        let input = global_release_request_item(
+            state.as_ref(),
+            &user_id,
+            release_id,
+            "release_summary",
+            "api.translate_releases_batch_stream",
         )
-        .await;
-    });
-
-    let stream = ReceiverStream::new(rx);
-    let body = Body::from_stream(stream);
-    let mut response = Response::new(body);
-    *response.status_mut() = StatusCode::OK;
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/x-ndjson; charset=utf-8"),
-    );
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    Ok(response)
+        .await?;
+        let (status, response) =
+            content_processing::submit_item(state.as_ref(), &user_id, "stream", &input).await?;
+        if status == StatusCode::CONFLICT {
+            let (item, details, code, message) = global_batch_conflict_item(&input, response);
+            if first_conflict.is_none() {
+                first_conflict = Some((code, message));
+            }
+            conflicts.push(json!({"item": item.clone(), "details": details}));
+            items.push(item);
+            continue;
+        }
+        let result = response.result;
+        items.push(TranslateBatchItem {
+            id: input.entity_id,
+            lang: input.target_lang,
+            status: response.status,
+            title: result
+                .get("title_zh")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            summary: result
+                .get("summary_md")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            error: None,
+            failure_class: None,
+        });
+        requests.push((release_id, response.request_id));
+    }
+    if let Some((code, message)) = first_conflict {
+        return Err(
+            ApiError::new(StatusCode::CONFLICT, code, message).with_details(json!({
+                "items": items,
+                "conflicts": conflicts,
+            })),
+        );
+    }
+    Ok(stream_global_release_batch_response(
+        state.clone(),
+        user_id,
+        requests,
+    ))
 }
 
 pub async fn translate_release_for_user(
@@ -26794,26 +25854,17 @@ pub async fn translate_release_for_user(
     user_id: &str,
     release_id_raw: &str,
 ) -> Result<TranslateResponse, ApiError> {
-    let legacy_route = legacy_writer_available(state).await?;
-    if legacy_route.is_none() {
-        let release_id = parse_release_id_param(release_id_raw)?;
-        let input = global_release_request_item(
-            state,
-            user_id,
-            release_id,
-            "release_summary",
-            "api.translate_release",
-        )
-        .await?;
-        let (_, response) = content_processing::submit_item(state, user_id, "wait", &input).await?;
-        return Ok(global_result_to_translate_response(response.result));
-    }
     let release_id = parse_release_id_param(release_id_raw)?;
-    let mut items = translate_releases_batch_internal(state, user_id, &[release_id]).await?;
-    let Some(item) = items.pop() else {
-        return Err(ApiError::internal("missing translation result"));
-    };
-    translate_response_from_batch_item(item)
+    let input = global_release_request_item(
+        state,
+        user_id,
+        release_id,
+        "release_summary",
+        "api.translate_release",
+    )
+    .await?;
+    let (_, response) = content_processing::submit_item(state, user_id, "wait", &input).await?;
+    Ok(global_result_to_translate_response(response.result))
 }
 
 #[allow(dead_code)]
@@ -26821,47 +25872,17 @@ pub async fn translate_release(
     State(state): State<Arc<AppState>>,
     session: Session,
     headers: HeaderMap,
-    Query(mode_query): Query<ReturnModeQuery>,
+    Query(_mode_query): Query<ReturnModeQuery>,
     Json(req): Json<TranslateReleaseRequest>,
 ) -> Result<Response, ApiError> {
     let user_id = require_business_user_id(state.as_ref(), &session, &headers).await?;
     let release_id = req.release_id.trim().to_owned();
-    let mode = ReturnMode::from_query(&mode_query)?;
-
-    let legacy_route = legacy_writer_available(state.as_ref()).await?;
-    if legacy_route.is_none() {
-        return submit_global_release(
-            state.as_ref(),
-            &user_id,
-            release_id.as_str(),
-            "release_summary",
-            "api.translate_release",
-        )
-        .await;
-    }
-    if matches!(mode, ReturnMode::Sync) {
-        let translated = run_with_api_llm_context(
-            "api.translate_release.sync",
-            Some(user_id.clone()),
-            translate_release_for_user(state.as_ref(), user_id.as_str(), release_id.as_str()),
-        )
-        .await?;
-        return Ok(Json(translated).into_response());
-    }
-
-    enqueue_or_stream_task(
-        state,
-        mode,
-        jobs::NewTask {
-            task_type: jobs::TASK_TRANSLATE_RELEASE.to_owned(),
-            payload: json!({
-                "user_id": user_id.clone(),
-                "release_id": release_id,
-            }),
-            source: "api.translate_release".to_owned(),
-            requested_by: Some(user_id.clone()),
-            parent_task_id: None,
-        },
+    submit_global_release(
+        state.as_ref(),
+        &user_id,
+        release_id.as_str(),
+        "release_summary",
+        "api.translate_release",
     )
     .await
 }
@@ -29174,7 +28195,7 @@ mod tests {
         parse_release_id_param, parse_release_smart_summary_payload,
         parse_repo_full_name_from_release_url, parse_translation_json, parse_unique_release_ids,
         parse_unique_thread_ids, persist_reaction_pat_check_result,
-        persist_release_reaction_counts_after_remote_mutation, prepare_release_batch,
+        persist_release_reaction_counts_after_remote_mutation,
         prepare_repo_scope_public_repo_access, preserve_chunk_edge_newlines,
         public_get_repo_release_detail, public_list_repo_releases, public_list_repo_releases_http,
         publish_repo_public_release, refresh_admin_dashboard_rollups, refresh_feed_reactions,
@@ -29187,7 +28208,7 @@ mod tests {
         should_retry_public_compare_without_auth,
         smart_error_is_retryable, split_markdown_chunks, summarize_release_smart_candidate_with_ai,
         sync_all, sync_notifications, sync_releases, sync_starred, task_events_sse, translate_release,
-        translate_release_detail_for_user, translate_releases_batch, translate_releases_batch_for_user,
+        translate_release_detail_for_user, translate_releases_batch,
         translate_response_from_batch_item, unpublish_repo_public_release, upsert_translation,
     };
     use crate::error::ApiError;
@@ -44977,809 +43998,6 @@ body={}
         assert_eq!(translated.status, "ready");
         assert_eq!(translated.title.as_deref(), Some("版本 v1.2.3"));
         assert_eq!(translated.summary.as_deref(), Some("- 保留 `code`\n"));
-    }
-
-    #[tokio::test]
-    async fn prepare_release_batch_routes_release_to_detail_translation_path() {
-        let pool = setup_pool().await;
-        let user_id = test_user_id(1);
-        seed_repo_release(&pool, 42, 120).await;
-        seed_star(&pool, 42).await;
-        let long_body = "a".repeat(RELEASE_FEED_BODY_MAX_CHARS + 24);
-        sqlx::query(
-            r#"
-            UPDATE repo_releases
-            SET body = ?
-            WHERE release_id = ?
-            "#,
-        )
-        .bind(long_body.as_str())
-        .bind(120_i64)
-        .execute(&pool)
-        .await
-        .expect("update repo release body");
-        let state = setup_state_with_ai(pool);
-
-        let prepared = prepare_release_batch(state.as_ref(), user_id.as_str(), &[120])
-            .await
-            .expect("prepare release batch");
-
-        assert_eq!(
-            prepared
-                .detail_pending_candidates
-                .iter()
-                .map(|candidate| candidate.release_id)
-                .collect::<Vec<_>>(),
-            vec![120]
-        );
-        assert!(prepared.terminal.is_empty());
-    }
-
-    #[tokio::test]
-    async fn translate_releases_batch_for_user_batches_short_release_details() {
-        let pool = setup_pool().await;
-        let user_id = test_user_id(1);
-        seed_repo_release(&pool, 42, 120).await;
-        seed_repo_release(&pool, 42, 121).await;
-        seed_star(&pool, 42).await;
-        sqlx::query(
-            r#"
-            UPDATE repo_releases
-            SET body = CASE release_id
-              WHEN 120 THEN ?
-              WHEN 121 THEN ?
-              ELSE body
-            END,
-                name = CASE release_id
-              WHEN 120 THEN 'Release v1.2.3'
-              WHEN 121 THEN 'Release v1.2.4'
-              ELSE name
-            END,
-                tag_name = CASE release_id
-              WHEN 120 THEN 'v1.2.3'
-              WHEN 121 THEN 'v1.2.4'
-              ELSE tag_name
-            END
-            WHERE release_id IN (120, 121)
-            "#,
-        )
-        .bind("- first item")
-        .bind("- second item")
-        .execute(&pool)
-        .await
-        .expect("update release bodies");
-
-        let call_count = Arc::new(AtomicUsize::new(0));
-        let seen_payloads = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
-        let route_call_count = Arc::clone(&call_count);
-        let route_payloads = Arc::clone(&seen_payloads);
-        let base_url = spawn_test_ai_server(Router::new().route(
-            "/chat/completions",
-            post(move |Json(payload): Json<Value>| {
-                let route_call_count = Arc::clone(&route_call_count);
-                let route_payloads = Arc::clone(&route_payloads);
-                async move {
-                    route_call_count.fetch_add(1, Ordering::SeqCst);
-                    route_payloads.lock().await.push(payload);
-                    let content = serde_json::json!({
-                        "items": [
-                            {
-                                "release_id": 120,
-                                "title_zh": "版本 1.2.3",
-                                "summary_md": "- 第一条"
-                            },
-                            {
-                                "release_id": 121,
-                                "title_zh": "版本 1.2.4",
-                                "summary_md": "- 第二条"
-                            }
-                        ]
-                    })
-                    .to_string();
-                    let response = serde_json::json!({
-                        "choices": [{"message": {"content": content}}],
-                        "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20}
-                    });
-                    (
-                        StatusCode::OK,
-                        [(header::CONTENT_TYPE, "application/json")],
-                        Json(response),
-                    )
-                }
-            }),
-        ))
-        .await;
-        let state = setup_state_with_ai_base_url(pool.clone(), base_url);
-
-        let translated =
-            translate_releases_batch_for_user(state.as_ref(), user_id.as_str(), &[120, 121])
-                .await
-                .expect("translate release batch");
-
-        assert_eq!(translated.items.len(), 2);
-        assert_eq!(translated.items[0].status, "ready");
-        assert_eq!(translated.items[0].title.as_deref(), Some("版本 1.2.3"));
-        assert_eq!(translated.items[0].summary.as_deref(), Some("- 第一条"));
-        assert_eq!(translated.items[1].status, "ready");
-        assert_eq!(translated.items[1].title.as_deref(), Some("版本 1.2.4"));
-        assert_eq!(translated.items[1].summary.as_deref(), Some("- 第二条"));
-        assert_eq!(call_count.load(Ordering::SeqCst), 1);
-
-        let payloads = seen_payloads.lock().await;
-        let prompt = payloads[0]["messages"][1]["content"]
-            .as_str()
-            .expect("user prompt should be present");
-        assert!(prompt.contains("release_id: 120"));
-        assert!(prompt.contains("release_id: 121"));
-    }
-
-    #[tokio::test]
-    async fn translate_releases_batch_for_user_splits_truncated_batch_before_single_fallback() {
-        let pool = setup_pool().await;
-        let user_id = test_user_id(1);
-        for release_id in 120..126 {
-            seed_repo_release(&pool, 42, release_id).await;
-        }
-        seed_star(&pool, 42).await;
-        for release_id in 120..126 {
-            sqlx::query(
-                r#"
-                UPDATE repo_releases
-                SET body = ?, name = ?, tag_name = ?
-                WHERE release_id = ?
-                "#,
-            )
-            .bind(format!("- item {release_id}"))
-            .bind(format!("Release v{release_id}"))
-            .bind(format!("v{release_id}"))
-            .bind(i64::from(release_id))
-            .execute(&pool)
-            .await
-            .expect("update release body");
-        }
-
-        let batch_calls = Arc::new(AtomicUsize::new(0));
-        let title_calls = Arc::new(AtomicUsize::new(0));
-        let chunk_calls = Arc::new(AtomicUsize::new(0));
-        let seen_batch_sizes = Arc::new(tokio::sync::Mutex::new(Vec::<usize>::new()));
-        let route_batch_calls = Arc::clone(&batch_calls);
-        let route_title_calls = Arc::clone(&title_calls);
-        let route_chunk_calls = Arc::clone(&chunk_calls);
-        let route_seen_batch_sizes = Arc::clone(&seen_batch_sizes);
-        let base_url = spawn_test_ai_server(Router::new().route(
-            "/chat/completions",
-            post(move |Json(payload): Json<Value>| {
-                let route_batch_calls = Arc::clone(&route_batch_calls);
-                let route_title_calls = Arc::clone(&route_title_calls);
-                let route_chunk_calls = Arc::clone(&route_chunk_calls);
-                let route_seen_batch_sizes = Arc::clone(&route_seen_batch_sizes);
-                async move {
-                    let system_prompt = payload["messages"][0]["content"]
-                        .as_str()
-                        .unwrap_or_default();
-                    let user_prompt = payload["messages"][1]["content"]
-                        .as_str()
-                        .unwrap_or_default();
-                    let content = if system_prompt.contains("批量翻译助手") {
-                        route_batch_calls.fetch_add(1, Ordering::SeqCst);
-                        let release_ids = (120..126)
-                            .filter(|release_id| {
-                                user_prompt.contains(&format!("release_id: {release_id}"))
-                            })
-                            .collect::<Vec<_>>();
-                        route_seen_batch_sizes.lock().await.push(release_ids.len());
-                        if release_ids.len() > 3 {
-                            r#"{"items":[{"release_id":120,"title_zh":"截断标题","summary_md":"#
-                                .to_owned()
-                        } else {
-                            serde_json::json!({
-                                "items": release_ids
-                                    .iter()
-                                    .map(|release_id| {
-                                        serde_json::json!({
-                                            "release_id": release_id,
-                                            "title_zh": format!("版本 {release_id}"),
-                                            "summary_md": format!("- 条目 {release_id}")
-                                        })
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
-                            .to_string()
-                        }
-                    } else if system_prompt.contains("只把 GitHub Release 标题翻译成自然中文")
-                    {
-                        route_title_calls.fetch_add(1, Ordering::SeqCst);
-                        "unexpected title fallback".to_owned()
-                    } else {
-                        route_chunk_calls.fetch_add(1, Ordering::SeqCst);
-                        "unexpected chunk fallback".to_owned()
-                    };
-                    let response = serde_json::json!({
-                        "choices": [{"message": {"content": content}}],
-                        "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20}
-                    });
-                    (
-                        StatusCode::OK,
-                        [(header::CONTENT_TYPE, "application/json")],
-                        Json(response),
-                    )
-                }
-            }),
-        ))
-        .await;
-        let state = setup_state_with_ai_base_url(pool.clone(), base_url);
-
-        let release_ids = (120..126).map(i64::from).collect::<Vec<_>>();
-        let translated =
-            translate_releases_batch_for_user(state.as_ref(), user_id.as_str(), &release_ids)
-                .await
-                .expect("translate release batch");
-
-        assert_eq!(translated.items.len(), 6);
-        assert!(translated.items.iter().all(|item| item.status == "ready"));
-        assert_eq!(batch_calls.load(Ordering::SeqCst), 3);
-        assert_eq!(title_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(chunk_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(seen_batch_sizes.lock().await.as_slice(), &[6, 3, 3]);
-    }
-
-    #[tokio::test]
-    async fn translate_releases_batch_for_user_groups_by_estimated_output_budget() {
-        let pool = setup_pool().await;
-        let user_id = test_user_id(1);
-        for release_id in 120..126 {
-            seed_repo_release(&pool, 42, release_id).await;
-        }
-        seed_star(&pool, 42).await;
-        let large_body = "- item\n".repeat(8_000);
-        for release_id in 120..126 {
-            sqlx::query(
-                r#"
-                UPDATE repo_releases
-                SET body = ?, name = ?, tag_name = ?
-                WHERE release_id = ?
-                "#,
-            )
-            .bind(large_body.as_str())
-            .bind(format!("Release v{release_id}"))
-            .bind(format!("v{release_id}"))
-            .bind(i64::from(release_id))
-            .execute(&pool)
-            .await
-            .expect("update release body");
-        }
-
-        let batch_calls = Arc::new(AtomicUsize::new(0));
-        let seen_batch_sizes = Arc::new(tokio::sync::Mutex::new(Vec::<usize>::new()));
-        let seen_max_tokens = Arc::new(tokio::sync::Mutex::new(Vec::<u32>::new()));
-        let response_body = Arc::new(large_body.clone());
-        let route_batch_calls = Arc::clone(&batch_calls);
-        let route_seen_batch_sizes = Arc::clone(&seen_batch_sizes);
-        let route_seen_max_tokens = Arc::clone(&seen_max_tokens);
-        let route_response_body = Arc::clone(&response_body);
-        let base_url = spawn_test_ai_server(Router::new().route(
-            "/chat/completions",
-            post(move |Json(payload): Json<Value>| {
-                let route_batch_calls = Arc::clone(&route_batch_calls);
-                let route_seen_batch_sizes = Arc::clone(&route_seen_batch_sizes);
-                let route_seen_max_tokens = Arc::clone(&route_seen_max_tokens);
-                let route_response_body = Arc::clone(&route_response_body);
-                async move {
-                    let user_prompt = payload["messages"][1]["content"]
-                        .as_str()
-                        .unwrap_or_default();
-                    let release_ids = (120..126)
-                        .filter(|release_id| {
-                            user_prompt.contains(&format!("release_id: {release_id}"))
-                        })
-                        .collect::<Vec<_>>();
-                    route_batch_calls.fetch_add(1, Ordering::SeqCst);
-                    route_seen_batch_sizes.lock().await.push(release_ids.len());
-                    route_seen_max_tokens.lock().await.push(
-                        payload["max_tokens"]
-                            .as_u64()
-                            .and_then(|value| u32::try_from(value).ok())
-                            .expect("max_tokens should be set"),
-                    );
-                    let content = serde_json::json!({
-                        "items": release_ids
-                            .iter()
-                            .map(|release_id| {
-                                serde_json::json!({
-                                    "release_id": release_id,
-                                    "title_zh": format!("版本 {release_id}"),
-                                    "summary_md": route_response_body.as_str()
-                                })
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .to_string();
-                    let response = serde_json::json!({
-                        "choices": [{"message": {"content": content}}],
-                        "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20}
-                    });
-                    (
-                        StatusCode::OK,
-                        [(header::CONTENT_TYPE, "application/json")],
-                        Json(response),
-                    )
-                }
-            }),
-        ))
-        .await;
-        let state = setup_state_with_ai_base_url(pool.clone(), base_url);
-
-        let release_ids = (120..126).map(i64::from).collect::<Vec<_>>();
-        let translated =
-            translate_releases_batch_for_user(state.as_ref(), user_id.as_str(), &release_ids)
-                .await
-                .expect("translate release batch");
-
-        assert_eq!(translated.items.len(), 6);
-        assert!(translated.items.iter().all(|item| item.status == "ready"));
-        assert!(batch_calls.load(Ordering::SeqCst) > 1);
-        assert!(
-            seen_batch_sizes
-                .lock()
-                .await
-                .iter()
-                .all(|batch_size| *batch_size < 6)
-        );
-        assert!(
-            seen_max_tokens
-                .lock()
-                .await
-                .iter()
-                .all(
-                    |max_tokens| *max_tokens > crate::api::RELEASE_BATCH_MIN_OUTPUT_TOKENS
-                        && *max_tokens <= crate::api::RELEASE_BATCH_MAX_OUTPUT_TOKENS
-                )
-        );
-    }
-
-    #[tokio::test]
-    async fn translate_releases_batch_for_user_falls_back_when_batched_markdown_is_invalid() {
-        let pool = setup_pool().await;
-        let user_id = test_user_id(1);
-        seed_repo_release(&pool, 42, 120).await;
-        seed_star(&pool, 42).await;
-        sqlx::query(
-            r#"
-            UPDATE repo_releases
-            SET body = ?, name = 'Release v1.2.3', tag_name = 'v1.2.3'
-            WHERE release_id = ?
-            "#,
-        )
-        .bind("## Heading\n- item")
-        .bind(120_i64)
-        .execute(&pool)
-        .await
-        .expect("update release body");
-
-        let batch_calls = Arc::new(AtomicUsize::new(0));
-        let detail_chunk_calls = Arc::new(AtomicUsize::new(0));
-        let title_calls = Arc::new(AtomicUsize::new(0));
-        let route_batch_calls = Arc::clone(&batch_calls);
-        let route_detail_chunk_calls = Arc::clone(&detail_chunk_calls);
-        let route_title_calls = Arc::clone(&title_calls);
-        let base_url = spawn_test_ai_server(Router::new().route(
-            "/chat/completions",
-            post(move |Json(payload): Json<Value>| {
-                let route_batch_calls = Arc::clone(&route_batch_calls);
-                let route_detail_chunk_calls = Arc::clone(&route_detail_chunk_calls);
-                let route_title_calls = Arc::clone(&route_title_calls);
-                async move {
-                    let system_prompt = payload["messages"][0]["content"]
-                        .as_str()
-                        .unwrap_or_default();
-                    let content = if system_prompt.contains("批量翻译助手") {
-                        route_batch_calls.fetch_add(1, Ordering::SeqCst);
-                        serde_json::json!({
-                            "items": [
-                                {
-                                    "release_id": 120,
-                                    "title_zh": "批量标题",
-                                    "summary_md": "Heading item"
-                                }
-                            ]
-                        })
-                        .to_string()
-                    } else if system_prompt.contains("只把 GitHub Release 标题翻译成自然中文")
-                    {
-                        route_title_calls.fetch_add(1, Ordering::SeqCst);
-                        "版本 v1.2.3".to_owned()
-                    } else {
-                        route_detail_chunk_calls.fetch_add(1, Ordering::SeqCst);
-                        "## 标题\n- 条目".to_owned()
-                    };
-                    let response = serde_json::json!({
-                        "choices": [{"message": {"content": content}}],
-                        "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20}
-                    });
-                    (
-                        StatusCode::OK,
-                        [(header::CONTENT_TYPE, "application/json")],
-                        Json(response),
-                    )
-                }
-            }),
-        ))
-        .await;
-        let state = setup_state_with_ai_base_url(pool.clone(), base_url);
-
-        let translated =
-            translate_releases_batch_for_user(state.as_ref(), user_id.as_str(), &[120])
-                .await
-                .expect("translate release batch");
-
-        assert_eq!(translated.items.len(), 1);
-        assert_eq!(translated.items[0].status, "ready");
-        assert_eq!(translated.items[0].title.as_deref(), Some("版本 v1.2.3"));
-        assert_eq!(
-            translated.items[0].summary.as_deref(),
-            Some("## 标题\n- 条目")
-        );
-        assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
-        assert!(detail_chunk_calls.load(Ordering::SeqCst) >= 1);
-        assert_eq!(title_calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn translate_releases_batch_for_user_reuses_cached_release_detail_for_truncated_release()
-    {
-        let pool = setup_pool().await;
-        let user_id = test_user_id(1);
-        seed_repo_release(&pool, 42, 120).await;
-        seed_star(&pool, 42).await;
-        let long_body = "a".repeat(RELEASE_FEED_BODY_MAX_CHARS + 24);
-        sqlx::query(
-            r#"
-            UPDATE repo_releases
-            SET body = ?
-            WHERE release_id = ?
-            "#,
-        )
-        .bind(long_body.as_str())
-        .bind(120_i64)
-        .execute(&pool)
-        .await
-        .expect("update repo release body");
-        let state = setup_state_with_ai(pool.clone());
-        let source_hash =
-            release_detail_source_hash("openai/codex", "Release v1.2.3", long_body.as_str());
-        seed_release_detail_translation(
-            &pool,
-            user_id.as_str(),
-            "120",
-            source_hash.as_str(),
-            Some("版本 v1.2.3"),
-            Some(
-                "- 第一段
-- 第二段",
-            ),
-        )
-        .await;
-
-        let translated =
-            translate_releases_batch_for_user(state.as_ref(), user_id.as_str(), &[120])
-                .await
-                .expect("translate cached long release batch");
-
-        assert_eq!(translated.items.len(), 1);
-        let item = &translated.items[0];
-        assert_eq!(item.id, "120");
-        assert_eq!(item.status, "ready");
-        assert_eq!(item.title.as_deref(), Some("版本 v1.2.3"));
-        assert_eq!(
-            item.summary.as_deref(),
-            Some(
-                "- 第一段
-- 第二段"
-            )
-        );
-
-        let release_cache_count = sqlx::query_scalar::<_, i64>(
-            r#"
-            SELECT COUNT(*)
-            FROM ai_translations
-            WHERE user_id = ?
-              AND entity_type = 'release'
-              AND entity_id = '120'
-            "#,
-        )
-        .bind(user_id.as_str())
-        .fetch_one(&pool)
-        .await
-        .expect("count release feed cache entries");
-        assert_eq!(release_cache_count, 0);
-    }
-
-    #[tokio::test]
-    async fn translate_releases_batch_for_user_reuses_legacy_release_cache_for_short_release() {
-        let pool = setup_pool().await;
-        let user_id = test_user_id(1);
-        seed_repo_release(&pool, 42, 120).await;
-        seed_star(&pool, 42).await;
-
-        let legacy_body = release_feed_body(Some("- item")).expect("legacy feed body");
-        let legacy_hash = crate::content_source_identity::release_feed_translation_source_hash(
-            "openai/codex",
-            "Release v1.2.3",
-            Some(&legacy_body),
-        );
-        seed_release_translation(
-            &pool,
-            user_id.as_str(),
-            "120",
-            legacy_hash.as_str(),
-            Some("版本 v1.2.3"),
-            Some("- 已缓存条目"),
-        )
-        .await;
-
-        let batch_calls = Arc::new(AtomicUsize::new(0));
-        let detail_chunk_calls = Arc::new(AtomicUsize::new(0));
-        let title_calls = Arc::new(AtomicUsize::new(0));
-        let route_batch_calls = Arc::clone(&batch_calls);
-        let route_detail_chunk_calls = Arc::clone(&detail_chunk_calls);
-        let route_title_calls = Arc::clone(&title_calls);
-        let base_url = spawn_test_ai_server(Router::new().route(
-            "/chat/completions",
-            post(move |_payload: Json<Value>| {
-                let route_batch_calls = Arc::clone(&route_batch_calls);
-                let route_detail_chunk_calls = Arc::clone(&route_detail_chunk_calls);
-                let route_title_calls = Arc::clone(&route_title_calls);
-                async move {
-                    route_batch_calls.fetch_add(1, Ordering::SeqCst);
-                    route_detail_chunk_calls.fetch_add(1, Ordering::SeqCst);
-                    route_title_calls.fetch_add(1, Ordering::SeqCst);
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        [(header::CONTENT_TYPE, "application/json")],
-                        Json(json!({"error": "legacy cache should avoid upstream calls"})),
-                    )
-                }
-            }),
-        ))
-        .await;
-        let state = setup_state_with_ai_base_url(pool, base_url);
-
-        let translated =
-            translate_releases_batch_for_user(state.as_ref(), user_id.as_str(), &[120])
-                .await
-                .expect("reuse legacy short release cache");
-
-        assert_eq!(translated.items.len(), 1);
-        let item = &translated.items[0];
-        assert_eq!(item.id, "120");
-        assert_eq!(item.status, "ready");
-        assert_eq!(item.title.as_deref(), Some("版本 v1.2.3"));
-        assert_eq!(item.summary.as_deref(), Some("- 已缓存条目"));
-        assert_eq!(batch_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(detail_chunk_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(title_calls.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn translate_releases_batch_for_user_skips_batch_calls_that_exceed_batch_budget() {
-        let pool = setup_pool().await;
-        let user_id = test_user_id(1);
-        seed_repo_release(&pool, 42, 120).await;
-        seed_star(&pool, 42).await;
-        sqlx::query(
-            r#"
-            INSERT INTO admin_runtime_settings (
-              id,
-              llm_max_concurrency,
-              ai_model_context_limit,
-              translation_general_worker_concurrency,
-              translation_dedicated_worker_concurrency,
-              created_at,
-              updated_at
-            )
-            VALUES (1, 1, 2048, 3, 1, '2026-03-28T11:00:00Z', '2026-03-28T11:00:00Z')
-            "#,
-        )
-        .execute(&pool)
-        .await
-        .expect("insert runtime settings");
-        sqlx::query(
-            r#"
-            UPDATE repo_releases
-            SET body = ?
-            WHERE release_id = ?
-            "#,
-        )
-        .bind("a".repeat(1_200))
-        .bind(120_i64)
-        .execute(&pool)
-        .await
-        .expect("update release body");
-
-        let batch_calls = Arc::new(AtomicUsize::new(0));
-        let detail_chunk_calls = Arc::new(AtomicUsize::new(0));
-        let title_calls = Arc::new(AtomicUsize::new(0));
-        let route_batch_calls = Arc::clone(&batch_calls);
-        let route_detail_chunk_calls = Arc::clone(&detail_chunk_calls);
-        let route_title_calls = Arc::clone(&title_calls);
-        let base_url = spawn_test_ai_server(Router::new().route(
-            "/chat/completions",
-            post(move |Json(payload): Json<Value>| {
-                let route_batch_calls = Arc::clone(&route_batch_calls);
-                let route_detail_chunk_calls = Arc::clone(&route_detail_chunk_calls);
-                let route_title_calls = Arc::clone(&route_title_calls);
-                async move {
-                    let system_prompt = payload["messages"][0]["content"]
-                        .as_str()
-                        .unwrap_or_default();
-                    let user_prompt = payload["messages"][1]["content"]
-                        .as_str()
-                        .unwrap_or_default();
-                    let content = if system_prompt.contains("批量翻译助手")
-                        && user_prompt.contains("release_id:")
-                    {
-                        route_batch_calls.fetch_add(1, Ordering::SeqCst);
-                        return (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            [(header::CONTENT_TYPE, "application/json")],
-                            Json(json!({"error": "batch should not be used"})),
-                        );
-                    } else if user_prompt.contains("请把下面多个 Markdown chunk 翻译为中文")
-                    {
-                        route_detail_chunk_calls.fetch_add(1, Ordering::SeqCst);
-                        let items = user_prompt
-                            .split("chunk_markdown:\n")
-                            .skip(1)
-                            .enumerate()
-                            .map(|(index, rest)| {
-                                let chunk = rest
-                                    .split("\n---\n")
-                                    .next()
-                                    .unwrap_or_default()
-                                    .trim_end_matches('\n');
-                                json!({"chunk_index": index + 1, "summary_md": chunk})
-                            })
-                            .collect::<Vec<_>>();
-                        json!({"items": items}).to_string()
-                    } else if system_prompt.contains("只把 GitHub Release 标题翻译成自然中文")
-                    {
-                        route_title_calls.fetch_add(1, Ordering::SeqCst);
-                        "版本 v1.2.3".to_owned()
-                    } else {
-                        route_detail_chunk_calls.fetch_add(1, Ordering::SeqCst);
-                        user_prompt
-                            .split("Release notes chunk (Markdown):\n")
-                            .nth(1)
-                            .and_then(|rest| rest.split("\n\n请把这段 GitHub Release notes").next())
-                            .unwrap_or_default()
-                            .to_owned()
-                    };
-                    let response = serde_json::json!({
-                        "choices": [{"message": {"content": content}}],
-                        "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20}
-                    });
-                    (
-                        StatusCode::OK,
-                        [(header::CONTENT_TYPE, "application/json")],
-                        Json(response),
-                    )
-                }
-            }),
-        ))
-        .await;
-        let state = setup_state_with_ai_base_url(pool.clone(), base_url);
-
-        let translated =
-            translate_releases_batch_for_user(state.as_ref(), user_id.as_str(), &[120])
-                .await
-                .expect("translate release batch");
-
-        let expected_body = "a".repeat(1_200);
-        assert_eq!(translated.items.len(), 1);
-        assert_eq!(translated.items[0].status, "ready");
-        assert_eq!(translated.items[0].title.as_deref(), Some("版本 v1.2.3"));
-        assert_eq!(
-            translated.items[0].summary.as_deref(),
-            Some(expected_body.as_str())
-        );
-        assert_eq!(batch_calls.load(Ordering::SeqCst), 0);
-        assert!(detail_chunk_calls.load(Ordering::SeqCst) >= 1);
-        assert_eq!(title_calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn translate_releases_batch_for_user_skips_per_release_retry_after_non_retryable_batch_error()
-     {
-        let pool = setup_pool().await;
-        let user_id = test_user_id(1);
-        seed_repo_release(&pool, 42, 120).await;
-        seed_star(&pool, 42).await;
-        sqlx::query(
-            r#"
-            UPDATE repo_releases
-            SET body = ?, name = 'Release v1.2.3', tag_name = 'v1.2.3'
-            WHERE release_id = ?
-            "#,
-        )
-        .bind("- item")
-        .bind(120_i64)
-        .execute(&pool)
-        .await
-        .expect("update release body");
-
-        let batch_calls = Arc::new(AtomicUsize::new(0));
-        let fallback_calls = Arc::new(AtomicUsize::new(0));
-        let route_batch_calls = Arc::clone(&batch_calls);
-        let route_fallback_calls = Arc::clone(&fallback_calls);
-        let base_url = spawn_test_ai_server(Router::new().route(
-            "/chat/completions",
-            post(move |Json(payload): Json<Value>| {
-                let route_batch_calls = Arc::clone(&route_batch_calls);
-                let route_fallback_calls = Arc::clone(&route_fallback_calls);
-                async move {
-                    let system_prompt = payload["messages"][0]["content"]
-                        .as_str()
-                        .unwrap_or_default();
-                    if system_prompt.contains("批量翻译助手") {
-                        route_batch_calls.fetch_add(1, Ordering::SeqCst);
-                        return (
-                            StatusCode::UNAUTHORIZED,
-                            [(header::CONTENT_TYPE, "application/json")],
-                            Json(json!({"error": {"message": "bad key"}})),
-                        );
-                    }
-                    route_fallback_calls.fetch_add(1, Ordering::SeqCst);
-                    let response = serde_json::json!({
-                        "choices": [{"message": {"content": "should not be called"}}],
-                        "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20}
-                    });
-                    (
-                        StatusCode::OK,
-                        [(header::CONTENT_TYPE, "application/json")],
-                        Json(response),
-                    )
-                }
-            }),
-        ))
-        .await;
-        let state = setup_state_with_ai_base_url(pool.clone(), base_url);
-
-        let translated =
-            translate_releases_batch_for_user(state.as_ref(), user_id.as_str(), &[120])
-                .await
-                .expect("translate release batch");
-        let replay = translate_releases_batch_for_user(state.as_ref(), user_id.as_str(), &[120])
-            .await
-            .expect("translate cached release batch failure");
-
-        assert_eq!(translated.items.len(), 1);
-        assert_eq!(translated.items[0].status, "error");
-        assert_eq!(replay.items.len(), 1);
-        assert_eq!(replay.items[0].status, "error");
-        assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
-
-        let row = sqlx::query(
-            r#"
-            SELECT status, error_text
-            FROM ai_translations
-            WHERE user_id = ?
-              AND entity_type = 'release_detail'
-              AND entity_id = ?
-              AND lang = 'zh-CN'
-            LIMIT 1
-            "#,
-        )
-        .bind(user_id.as_str())
-        .bind("120")
-        .fetch_one(&pool)
-        .await
-        .expect("load persisted terminal detail translation");
-        assert_eq!(row.get::<String, _>("status"), "error");
-        assert_eq!(
-            row.get::<Option<String>, _>("error_text").as_deref(),
-            Some("LLM configuration or request rejected")
-        );
     }
 
     #[tokio::test]
