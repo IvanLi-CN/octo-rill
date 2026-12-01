@@ -7599,10 +7599,6 @@ export function JobManagement({
 													次
 												</p>
 												<p className="text-muted-foreground mt-1 text-xs">
-													10 分钟相关失败{" "}
-													{formatCount(modelStatus.relevant_failure_count)} 次
-												</p>
-												<p className="text-muted-foreground mt-1 text-xs">
 													输入上限{" "}
 													{formatCount(modelStatus.effective_input_limit)}{" "}
 													tokens（

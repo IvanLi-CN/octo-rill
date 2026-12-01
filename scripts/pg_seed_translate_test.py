@@ -414,20 +414,22 @@ def main():
             # `empty_content` classification below stays reachable.
             assert sql(
                 "SELECT COALESCE(last_failure_class, '') || ':' || "
-                "CASE WHEN cooldown_until > now() THEN 'backoff' ELSE 'clear' END "
+                "CASE WHEN cooldown_until > now() THEN 'backoff' ELSE 'clear' END || ':' || "
+                "CASE WHEN cooldown_until <= now() + interval '10 seconds' THEN 'fast' ELSE 'slow' END || ':' || "
+                "relevant_failure_count "
                 "FROM public.llm_model_health WHERE model = 'stub-model'",
                 url,
-            ) == 'configuration:backoff'
+            ) == 'configuration:backoff:fast:1'
             code, body = patch_json(
                 '/api/admin/jobs/llm/runtime-config',
                 {'max_concurrency': 1, 'llm_models': ['stub-model']},
             )
             assert code == 200, body
             assert sql(
-                "SELECT COALESCE(cooldown_until::text, 'cleared') "
+                "SELECT COALESCE(cooldown_until::text, 'cleared') || ':' || relevant_failure_count "
                 "FROM public.llm_model_health WHERE model = 'stub-model'",
                 url,
-            ) == 'cleared'
+            ) == 'cleared:0'
 
             # Empty model output is classified as empty_content.
             status, body = post_json('/api/translate/release', {'release_id': '4'})
@@ -436,15 +438,22 @@ def main():
             # notification scenarios, which must reach the provider again.
             assert sql(
                 "SELECT last_failure_class || ':' || "
-                "CASE WHEN cooldown_until > now() THEN 'backoff' ELSE 'clear' END "
+                "CASE WHEN cooldown_until > now() THEN 'backoff' ELSE 'clear' END || ':' || "
+                "CASE WHEN cooldown_until <= now() + interval '10 seconds' THEN 'fast' ELSE 'slow' END || ':' || "
+                "relevant_failure_count "
                 "FROM public.llm_model_health WHERE model = 'stub-model'",
                 url,
-            ) == 'empty_content:backoff'
+            ) == 'empty_content:backoff:fast:1'
             code, body = patch_json(
                 '/api/admin/jobs/llm/runtime-config',
                 {'max_concurrency': 1, 'llm_models': ['stub-model']},
             )
             assert code == 200, body
+            assert sql(
+                "SELECT COALESCE(cooldown_until::text, 'cleared') || ':' || relevant_failure_count "
+                "FROM public.llm_model_health WHERE model = 'stub-model'",
+                url,
+            ) == 'cleared:0'
 
             # Notifications.
             status, body = post_json('/api/translate/notification', {'thread_id': 't1'})

@@ -75,6 +75,14 @@ fn llm_model_backoff_delay(consecutive_failures: u32) -> Duration {
         .min(LLM_MODEL_BACKOFF_MAX.as_secs());
     Duration::from_secs(seconds)
 }
+
+/// Old releases wrote a 24-hour credential park. Clamp any future cooldown to
+/// the current policy cap when health is loaded, so an upgrade cannot keep a
+/// model out of routing for a day.
+fn clamp_model_cooldown(until: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
+    let cap_seconds = i64::try_from(LLM_MODEL_BACKOFF_MAX.as_secs()).unwrap_or(i64::MAX);
+    until.min(now + chrono::Duration::seconds(cap_seconds))
+}
 const AI_RESPONSE_MISSING_CONTENT_ERROR: &str =
     crate::llm_contract::AI_RESPONSE_MISSING_CONTENT_ERROR;
 
@@ -282,6 +290,7 @@ impl LlmScheduler {
 
     pub async fn set_model_health(&self, health: Vec<admin_runtime::LlmModelHealth>) {
         let mut routing = self.routing.write().await;
+        let now = Utc::now();
         for item in health {
             let model = normalize_model_name(item.model.as_str());
             if model.is_empty() {
@@ -301,7 +310,7 @@ impl LlmScheduler {
                         .cooldown_until
                         .as_deref()
                         .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-                        .map(|value| value.with_timezone(&Utc)),
+                        .map(|value| clamp_model_cooldown(value.with_timezone(&Utc), now)),
                     last_failure_class: item.last_failure_class,
                     last_failure_at: item
                         .last_failure_at
@@ -414,19 +423,30 @@ impl LlmScheduler {
         cooldowns.into_iter().min().map(|until| until.to_rfc3339())
     }
 
-    pub async fn record_model_success(&self, model: &str) {
+    pub async fn record_model_success(&self, model: &str) -> Option<admin_runtime::LlmModelHealth> {
         let normalized = normalize_model_name(model);
         if normalized.is_empty() {
-            return;
+            return None;
         }
         let mut routing = self.routing.write().await;
-        let entry = routing
-            .health
-            .entry(normalized)
-            .or_insert_with(ModelRouteHealthState::default);
+        let entry = routing.health.get_mut(&normalized)?;
+        if entry.relevant_failure_count == 0
+            && entry.window_started_at.is_none()
+            && entry.cooldown_until.is_none()
+        {
+            return None;
+        }
         entry.relevant_failure_count = 0;
         entry.window_started_at = None;
         entry.cooldown_until = None;
+        Some(admin_runtime::LlmModelHealth {
+            model: normalized,
+            relevant_failure_count: 0,
+            window_started_at: None,
+            cooldown_until: None,
+            last_failure_class: entry.last_failure_class.clone(),
+            last_failure_at: entry.last_failure_at.map(|value| value.to_rfc3339()),
+        })
     }
 
     pub async fn record_model_final_failure(
@@ -2476,6 +2496,24 @@ async fn persist_model_failure_health(
     persist_model_health(state, model, failure_class, health).await;
 }
 
+async fn persist_model_success_health(state: &AppState, model: &str) {
+    let Some(health) = state.llm_scheduler.record_model_success(model).await else {
+        return;
+    };
+    if let Err(err) =
+        admin_runtime::upsert_llm_model_health(&state.pool, &state.sqlite_writer, &health).await
+    {
+        tracing::warn!(
+            event = "sqlite.write",
+            operation = "ai.llm_model_health_success_upsert",
+            model = model,
+            error_kind = "persist_failed",
+            error_chain = %observability::error_chain_summary(err.as_ref()),
+            "llm model success health persistence failed"
+        );
+    }
+}
+
 async fn persist_model_health(
     state: &AppState,
     model: &str,
@@ -3313,10 +3351,7 @@ pub async fn chat_completion_with_diagnostics_for_config_and_route_with_admissio
         let attempt_result = chat_completion_once(state, &ai, system, user, max_tokens).await;
         match attempt_result {
             Ok(output) => {
-                state
-                    .llm_scheduler
-                    .record_model_success(model_for_call.as_str())
-                    .await;
+                persist_model_success_health(state, model_for_call.as_str()).await;
                 let diagnostic_response_text = redact_llm_diagnostic_text(output.content.as_str());
                 let diagnostic_output_messages_json =
                     redact_llm_diagnostic_text(output.output_messages_json.as_str());
@@ -8136,7 +8171,7 @@ mod tests {
         assert_eq!(model_a.status, "cooldown");
         assert_eq!(model_a.relevant_failure_count, 2);
 
-        scheduler.record_model_success("model-a").await;
+        assert!(scheduler.record_model_success("model-a").await.is_some());
         assert_eq!(
             scheduler.route_candidates(None).await,
             vec!["model-a".to_owned(), "model-b".to_owned()],
@@ -8272,6 +8307,16 @@ mod tests {
             .find(|item| item.model == "model-a")
             .expect("model-a status");
         assert_eq!(model_a.status, "cooldown");
+        let loaded_cooldown = model_a
+            .cooldown_until
+            .as_deref()
+            .expect("persisted cooldown");
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(loaded_cooldown)
+                .expect("parse loaded cooldown")
+                .with_timezone(&Utc)
+                <= Utc::now() + chrono::Duration::seconds(30 * 60)
+        );
 
         scheduler
             .set_model_health(vec![admin_runtime::LlmModelHealth {

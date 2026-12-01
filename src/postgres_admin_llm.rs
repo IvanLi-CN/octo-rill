@@ -253,7 +253,7 @@ pub(super) async fn status(State(state): State<PostgresServerState>, session: Se
         let mut selected=None;let mut statuses=Vec::new();
         for (i,model) in models.iter().enumerate(){
             let h=health.iter().find(|h|h["model"]==*model).or_else(||health.iter().find(|h|h["model"].as_str().is_some_and(|v|v==model.trim().to_ascii_lowercase())));
-            let cooldown=h.and_then(|h|h["cooldown_until"].as_str()).and_then(|v|chrono::DateTime::parse_from_rfc3339(v).ok());
+            let cooldown=h.and_then(|h|h["cooldown_until"].as_str()).and_then(|v|chrono::DateTime::parse_from_rfc3339(v).ok()).map(|v|crate::postgres_translate::clamp_model_cooldown(v.with_timezone(&Utc),Utc::now()));
             let cooling=cooldown.is_some_and(|v|v>Utc::now());
             if !cooling&&selected.is_none(){selected=Some(model.clone());}
             let (limit,source)=context.map(|n|(n.max(1) as u32,"admin_override")).unwrap_or_else(||crate::llm_contract::resolve_model_input_limit_for_model(model));

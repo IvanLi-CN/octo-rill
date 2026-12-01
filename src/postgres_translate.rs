@@ -2905,6 +2905,13 @@ fn model_backoff_seconds(consecutive_failures: i64) -> i64 {
         .min(MODEL_BACKOFF_MAX_SECONDS)
 }
 
+/// Old releases wrote a 24-hour credential park. Clamp any future cooldown to
+/// the current policy cap when health is loaded, so an upgrade cannot keep a
+/// model out of routing for a day.
+pub(crate) fn clamp_model_cooldown(until: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
+    until.min(now + chrono::Duration::seconds(MODEL_BACKOFF_MAX_SECONDS))
+}
+
 #[derive(Debug, Clone, Default)]
 struct ModelRouteHealth {
     cooldown_until: Option<DateTime<Utc>>,
@@ -2965,6 +2972,7 @@ async fn load_route_health(pool: &PgPool) -> Result<HashMap<String, ModelRouteHe
                 tracing::warn!(%error, "failed to decode PostgreSQL LLM model health");
                 LlmFailure::transient()
             })?;
+        let cooldown_until = cooldown_until.map(|until| clamp_model_cooldown(until, Utc::now()));
         health.insert(model, ModelRouteHealth { cooldown_until });
     }
     Ok(health)
@@ -3088,7 +3096,7 @@ async fn record_model_health(
         .execute(&mut *tx)
         .await?;
         let row = sqlx::query(
-            "SELECT relevant_failure_count FROM public.llm_model_health WHERE model = $1 FOR UPDATE",
+            "SELECT relevant_failure_count::bigint FROM public.llm_model_health WHERE model = $1 FOR UPDATE",
         )
         .bind(model)
         .fetch_one(&mut *tx)
@@ -4235,7 +4243,7 @@ mod tests {
                 INSERT INTO public.content_identity_upgrade_control(id, status, phase) VALUES (1, 'completed', 'complete');
                 CREATE TABLE public.admin_runtime_settings(id integer PRIMARY KEY, llm_models_json text NOT NULL);
                 INSERT INTO public.admin_runtime_settings(id, llm_models_json) VALUES (1, '["m1"]');
-                CREATE TABLE public.llm_model_health(model text PRIMARY KEY, relevant_failure_count bigint NOT NULL DEFAULT 0, window_started_at timestamptz, cooldown_until timestamptz, last_failure_class text, last_failure_at timestamptz, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL);
+                CREATE TABLE public.llm_model_health(model text PRIMARY KEY, relevant_failure_count integer NOT NULL DEFAULT 0, window_started_at timestamptz, cooldown_until timestamptz, last_failure_class text, last_failure_at timestamptz, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL);
                 CREATE TABLE public.translation_work_items(id text PRIMARY KEY, dedupe_key text UNIQUE NOT NULL, scope_user_id text NOT NULL, kind text NOT NULL, variant text NOT NULL, entity_id text NOT NULL, target_lang text NOT NULL, protocol_version text NOT NULL, model_profile text NOT NULL, source_hash text NOT NULL, source_blocks_json text NOT NULL, target_slots_json text NOT NULL, token_estimate integer NOT NULL, deadline_at text NOT NULL, status text NOT NULL, result_status text, error_text text, created_at text NOT NULL, finished_at text, updated_at text NOT NULL);
                 CREATE TABLE public.translation_requests(id text PRIMARY KEY, mode text NOT NULL, source text NOT NULL, request_origin text NOT NULL, requested_by text, scope_user_id text NOT NULL, producer_ref text NOT NULL, kind text NOT NULL, variant text NOT NULL, entity_id text NOT NULL, target_lang text NOT NULL, max_wait_ms integer NOT NULL, source_hash text NOT NULL, source_blocks_json text NOT NULL, target_slots_json text NOT NULL, work_item_id text, status text NOT NULL, result_status text, error_text text, created_at text NOT NULL, started_at text, finished_at text, updated_at text NOT NULL);
                 CREATE TABLE public.job_tasks(id text PRIMARY KEY, task_type text NOT NULL, status text NOT NULL, source text NOT NULL, requested_by text, payload_json text NOT NULL, created_at text NOT NULL, updated_at text NOT NULL);
@@ -4587,6 +4595,17 @@ mod tests {
     }
 
     #[test]
+    fn clamp_model_cooldown_caps_legacy_park() {
+        let now = chrono::Utc::now();
+        assert_eq!(
+            super::clamp_model_cooldown(now + chrono::Duration::hours(24), now),
+            now + chrono::Duration::seconds(1_800)
+        );
+        let short = now + chrono::Duration::minutes(5);
+        assert_eq!(super::clamp_model_cooldown(short, now), short);
+    }
+
+    #[test]
     fn route_candidates_excludes_models_in_backoff() {
         let now = chrono::Utc::now();
         let models = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
@@ -4711,7 +4730,7 @@ mod tests {
         let result = async {
             sqlx::raw_sql(
                 r#"
-                CREATE TABLE public.llm_model_health(model text PRIMARY KEY, relevant_failure_count bigint NOT NULL DEFAULT 0, window_started_at timestamptz, cooldown_until timestamptz, last_failure_class text, last_failure_at timestamptz, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL);
+                CREATE TABLE public.llm_model_health(model text PRIMARY KEY, relevant_failure_count integer NOT NULL DEFAULT 0, window_started_at timestamptz, cooldown_until timestamptz, last_failure_class text, last_failure_at timestamptz, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL);
                 "#,
             )
             .execute(&pool)
@@ -4981,7 +5000,7 @@ mod tests {
                 r#"
                 CREATE TABLE public.admin_runtime_settings(id integer PRIMARY KEY, llm_models_json text NOT NULL);
                 INSERT INTO public.admin_runtime_settings(id, llm_models_json) VALUES (1, '["model-a", "model-b"]');
-                CREATE TABLE public.llm_model_health(model text PRIMARY KEY, relevant_failure_count bigint NOT NULL DEFAULT 0, window_started_at timestamptz, cooldown_until timestamptz, last_failure_class text, last_failure_at timestamptz, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL);
+                CREATE TABLE public.llm_model_health(model text PRIMARY KEY, relevant_failure_count integer NOT NULL DEFAULT 0, window_started_at timestamptz, cooldown_until timestamptz, last_failure_class text, last_failure_at timestamptz, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL);
                 CREATE TABLE public.llm_calls(id text PRIMARY KEY, status text NOT NULL, source text NOT NULL, model text NOT NULL, requested_by text NOT NULL, parent_task_id text, parent_task_type text, max_tokens bigint, attempt_count bigint, scheduler_wait_ms bigint, prompt_text text, input_messages_json text, created_at text NOT NULL, updated_at text NOT NULL, started_at text, final_model text, provider_request_id text, provider_http_status bigint, input_tokens bigint, output_tokens bigint, total_tokens bigint, finish_reason text, failure_class text, error_text text, response_text text, duration_ms bigint, fallback_count bigint, recovery_attempt_count bigint, finished_at text, runtime_owner_id text, lease_heartbeat_at text);
                 CREATE TABLE public.llm_call_events(id text PRIMARY KEY, call_id text NOT NULL, event_type text NOT NULL, status text NOT NULL, source text NOT NULL, requested_by text NOT NULL, parent_task_id text, failure_class text, model text NOT NULL, attempt bigint NOT NULL, payload_json text NOT NULL, created_at text NOT NULL);
                 CREATE TABLE public.translation_attempt_llm_calls(id text PRIMARY KEY, work_item_id text NOT NULL, attempt_no bigint NOT NULL, llm_call_id text NOT NULL, stage text NOT NULL, ordinal bigint NOT NULL, relation_role text NOT NULL, evidence_availability text NOT NULL, created_at timestamptz NOT NULL);
