@@ -17,7 +17,7 @@ GET /api/public/metrics/v1/octo-rill
 
 ## 响应
 
-> 当前值与 `freshness` 已按刷新池与逐仓同步账本输出；`trend` 仍为空数组（尚未写入小时样本），`ETag`/`304`、5 分钟后台刷新、每 IP 120 次限流、`HEAD` 405 与独立 CORS allowlist 尚未启用。
+> 本文描述的行为均已启用：当前值与 `freshness` 按刷新池与逐仓同步账本输出，小时趋势、5 分钟缓存、`ETag`/`304`、每 IP 120 次限流、`HEAD` 405 与独立 CORS allowlist 均生效。唯一无法预置的是趋势历史：新部署只返回真实产生的小时样本，不会补零或插值。
 
 ```json
 {
