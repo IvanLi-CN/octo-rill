@@ -113,6 +113,7 @@ PostgreSQL 是 OctoRill 的唯一运行时权威（ADR 0023）。仓库刷新由
 ### REQ-RRG-006 明细读契约
 
 - `GET /api/admin/repos` MUST 支持 `page`、`page_size`、`query`（仓库全名子串，忽略大小写）与 `aging`（`all` / `stale` / `missing`），并返回 `items`、`total`、`page`、`page_size`。
+- `page` MUST 默认 1 且不得小于 1；`page_size` MUST 默认 100，并限制在 1–500；越界值 MUST 被夹到边界而不是报错。
 - `items` MUST 包含 `repo_id`、`repo_full_name`、`watcher_user_count`、`watcher_repo_total_sum`、`cached_stargazer_count`、`priority_rank`、`age_minutes`、`age_bucket`、`last_success_at`、`last_attempt_at`、`last_attempt_status`、`last_attempt_error`；无 `last_success_at` 时 `age_minutes` MUST 为 `null`。
 - `total` MUST 是满足筛选条件的全量计数，与当前页记录数无关。
 - 默认顺序 MUST 为 `missing` 优先，其后 `age_minutes DESC`，再 `priority_rank ASC`。
