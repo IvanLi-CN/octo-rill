@@ -3,9 +3,9 @@
 ## 当前状态
 
 - Lifecycle: active
-- Implementation: 账本、读模型、页面、暂停恢复语义、管理员筛选与运行时设置 PATCH 已落地；Dashboard 自适应窗口、预算字段移除与退役表删除待补
+- Implementation: 账本、读模型、页面、暂停恢复语义、管理员筛选、运行时设置 PATCH 与 Dashboard 自适应新鲜度审计已落地；预算字段移除与退役表删除待补
 - Created: 2026-06-29
-- Last: 2026-11-30
+- Last: 2026-12-01
 - Spec: [SPEC.md](./SPEC.md)
 - History: [HISTORY.md](./HISTORY.md)
 
@@ -28,7 +28,7 @@
 | REQ-RRG-007 | `/admin/repos` 页面 | implemented；三卡、账号同步说明、活动图与明细 |
 | REQ-RRG-008 | 暂停账号维护与 `/account/paused` 恢复 | implemented；维护任务、恢复接口与 enabled/paused/disabled 筛选均已实现，恢复先提交再入队，入队失败返回 `access_sync_enqueue_failed` 且不撤销恢复 |
 | REQ-RRG-009 | 读路径不触碰上游、账本缺行为 `missing` | implemented；只读本地表，无账本行即 `missing` |
-| REQ-RRG-010 | Dashboard 自适应新鲜度审计 | partial；新鲜度审计读接口与 `status_counts` 已在 PostgreSQL，账号级同步不写 watcher，1–30 分钟自适应窗口策略未实现 |
+| REQ-RRG-010 | Dashboard 自适应新鲜度审计 | implemented；`POST /api/sync/all?return_mode=task_id` 创建带标记的 `sync.access_refresh`；Release 阶段冻结时刻、有效仓库数、Release 队列、并发、活跃 Dashboard 任务与策略档位，按固定矩阵逐仓计算 1–30 分钟窗口并只由压力放宽；`postgres_release_freshness` 写 pending/终态 watcher 与共享 work item 槽位，任务结果与 `release_freshness_assessed` 事件携带审计摘要；管理员明细接口的 `items`、`status_counts` 与 `pending/succeeded/failed/deferred` 白名单读取这些行；延后仓库仍只记延后，不写账本 |
 
 ## 当前已知缺陷
 
@@ -46,5 +46,5 @@
 
 ## Remaining Gaps
 
-- Dashboard 1–30 分钟自适应窗口与任务级新鲜度审计仍待实现；`/api/admin/users` 状态筛选与 `POST /api/me/resume` 的回滚语义缺口见覆盖表。
 - 退役表的删除随 `sqlite-runtime-retirement` 的删除批次执行。
+- 自适应审计的逐仓明细接口仍只服务于 `sync.access_refresh`；`sync.all` 的非 Dashboard 任务保留共享 30 分钟缓存语义，不写 watcher。
