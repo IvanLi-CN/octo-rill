@@ -129,21 +129,30 @@ def main():
             request = urllib.request.Request(base + '/api/admin/jobs/content-processing/identity-upgrade', headers={'Cookie': cookie.read_text().strip()})
             with urllib.request.urlopen(request, timeout=5) as response:
                 assert json.load(response)['waiting_blocked_config_identities'] == 0
-            sql("ALTER TABLE public.admin_runtime_settings ADD COLUMN sync_auto_fetch_interval_minutes bigint DEFAULT 60,ADD COLUMN sync_auto_fetch_effective_at text,ADD COLUMN star_sync_delta_interval_minutes bigint DEFAULT 30,ADD COLUMN star_sync_full_sweep_interval_minutes bigint DEFAULT 1440,ADD COLUMN retry_recent_failures_interval_minutes bigint DEFAULT 10,ADD COLUMN repo_release_worker_concurrency bigint DEFAULT 5,ADD COLUMN repo_refresh_system_budget_per_window bigint DEFAULT 1000,ADD COLUMN dashboard_release_freshness_profile text DEFAULT 'balanced'; DROP TABLE IF EXISTS public.star_sync_epochs CASCADE; CREATE TABLE public.star_sync_epochs(github_connection_id text,processed_pages bigint,processed_items bigint,total_count_at_start bigint,next_slice_not_before text,status text,created_at text,id text,completed_at text)", url)
+            sql("ALTER TABLE public.admin_runtime_settings ADD COLUMN sync_auto_fetch_interval_minutes bigint DEFAULT 60,ADD COLUMN sync_auto_fetch_effective_at text,ADD COLUMN star_sync_delta_interval_minutes bigint DEFAULT 30,ADD COLUMN star_sync_full_sweep_interval_minutes bigint DEFAULT 1440,ADD COLUMN retry_recent_failures_interval_minutes bigint DEFAULT 10,ADD COLUMN repo_release_worker_concurrency bigint DEFAULT 5,ADD COLUMN dashboard_release_freshness_profile text DEFAULT 'balanced'; DROP TABLE IF EXISTS public.star_sync_epochs CASCADE; CREATE TABLE public.star_sync_epochs(github_connection_id text,processed_pages bigint,processed_items bigint,total_count_at_start bigint,next_slice_not_before text,status text,created_at text,id text,completed_at text)", url)
             request = urllib.request.Request(base + '/api/admin/jobs/sync/runtime-config', headers={'Cookie': cookie.read_text().strip()})
             with urllib.request.urlopen(request, timeout=5) as response:
                 body = json.load(response)
                 assert body['sync_auto_fetch_interval_minutes'] == 60 and body['star_sync']['active_epochs'] == []
-            sql("DROP TABLE IF EXISTS public.repo_refresh_governance_snapshots CASCADE; CREATE TABLE public.repo_refresh_governance_snapshots(repo_id bigint,repo_full_name text,watcher_user_count bigint,watcher_repo_total_sum bigint,cached_stargazer_count bigint,priority_rank bigint,target_window bigint,target_interval_minutes bigint,urgency_score float8,urgency_bucket text,system_last_selected_at text,system_last_success_at text,system_last_attempt_at text,system_last_attempt_status text,system_last_attempt_error text,actual_last_success_at text,actual_last_success_source text); INSERT INTO public.repo_refresh_governance_snapshots VALUES(1,'seed/repo',1,1,1,1,2,60,1.5,'warm',NULL,NULL,NULL,NULL,NULL,NULL,NULL)", url)
-            request = urllib.request.Request(base + '/api/admin/repos?aging=missing&target_windows=2', headers={'Cookie': cookie.read_text().strip()})
+            sql("INSERT INTO public.user_release_visible_repos VALUES('seed-user',1); INSERT INTO public.starred_repos(id,user_id,repo_id,full_name,owner_login,name,html_url,updated_at,repo_stargazer_count) VALUES('seed-star','seed-user',1,'seed/repo','seed','repo','https://github.com/seed/repo','2026-01-01T00:00:00Z',100); INSERT INTO public.repo_release_sync_state(repo_id,last_success_at,last_attempt_at,last_error_text,updated_at) VALUES(1,NULL,'2026-01-02T00:00:00Z','validation failure','2026-01-02T00:00:00Z')", url)
+            retired_keys = {'cycle', 'budget', 'target_window', 'urgency', 'band_label'}
+            request = urllib.request.Request(base + '/api/admin/repos?aging=missing', headers={'Cookie': cookie.read_text().strip()})
             with urllib.request.urlopen(request, timeout=5) as response:
                 body = json.load(response)
                 assert body['total'] == 1 and body['items'][0]['repo_id'] == 1
-            sql("DROP TABLE IF EXISTS public.repo_refresh_governance_cycles CASCADE; CREATE TABLE public.repo_refresh_governance_cycles(id text,status text,started_at text,completed_at text,updated_at text,frozen_repo_count bigint,completed_repo_count bigint,window_minutes bigint,window_budget bigint,last_selection_window_index bigint)", url)
+                assert body['items'][0]['age_bucket'] == 'missing' and body['items'][0]['age_minutes'] is None
+                assert body['items'][0]['last_attempt_status'] == 'failed'
+                assert retired_keys.isdisjoint(body) and retired_keys.isdisjoint(body['items'][0])
             request = urllib.request.Request(base + '/api/admin/repos/overview', headers={'Cookie': cookie.read_text().strip()})
             with urllib.request.urlopen(request, timeout=5) as response:
                 body = json.load(response)
-                assert body['summary']['dedup_repo_count'] == 1 and len(body['grid_cells']) == 1
+                assert body['summary']['dedup_repo_count'] == 1 and body['summary']['last_account_sync_at'] is None
+                assert body['account_sync']['interval_minutes'] == 60
+                assert body['account_sync']['active_users'] == 1 and body['account_sync']['running'] == 0
+                assert body['account_sync']['coverage_ratio'] == 0
+                assert len(body['grid_cells']) == 1
+                assert retired_keys.isdisjoint(body) and retired_keys.isdisjoint(body['summary'])
+                assert retired_keys.isdisjoint(body['account_sync']) and retired_keys.isdisjoint(body['grid_cells'][0])
             request = urllib.request.Request(base + '/api/admin/jobs/translations/batches/seed-batch', headers={'Cookie': cookie.read_text().strip()})
             with urllib.request.urlopen(request, timeout=5) as response:
                 body = json.load(response)

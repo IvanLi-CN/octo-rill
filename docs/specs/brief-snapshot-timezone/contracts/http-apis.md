@@ -63,7 +63,6 @@ Dashboard 启动字段改为读取当前用户已保存的日报偏好：
   "sync_auto_fetch_interval_minutes": 10,
   "retry_recent_failures_interval_minutes": 10,
   "repo_release_worker_concurrency": 8,
-  "repo_refresh_system_budget_per_window": 1000,
   "daily_brief_schedule_local_time": "06:00",
   "recent_sync_tasks": []
 }

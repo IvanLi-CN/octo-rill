@@ -97,6 +97,7 @@
 
 - **R4 已完成部分**：`server.rs` 的 SPA 回退拆成 `static_site` 后，4 个模块彻底不可达并删除（−12,170 行）：`server`、`admin_ai_records`、`auth`、`public_metrics`。剩余 25 个 `allow(dead_code)` 模块需要按上面的实测结论手工分片。
 - **R5 schema 收敛**：`migrations_pg/0023_public_schema_convergence.sql` 已落地并通过迁移器验证。它按序迁移 `_sqlx_migrations`、`tower_sessions`、`migration_manifests`，重建两个绑定 `octo_rill` 的 `search_vector` 生成列，将 `pg_trgm` 与文本搜索配置迁到 `public`，再 `DROP SCHEMA octo_rill`。`session_store` 与 `postgres_runtime` 已改读 `public.tower_sessions`。
+- **REQ-RTR-011 治理账本退役**：`migrations_pg/0025_drop_repo_refresh_governance.sql` 删除四张 `repo_refresh_governance_*` 表与 `admin_runtime_settings.repo_refresh_system_budget_per_window`；管理端同步设置、Admin Jobs 页面、demo 夹具与 seed 套件已不再引用退役键，治理读模型继续读取 `repo_release_sync_state`。
 
 ## 已完成（PR #420，合并于 `6a9f8735`）
 

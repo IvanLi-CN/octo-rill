@@ -2307,7 +2307,6 @@ function buildAdminJobs(): DemoJobsModel {
 			},
 			retry_recent_failures_interval_minutes: 30,
 			repo_release_worker_concurrency: 6,
-			repo_refresh_system_budget_per_window: 800,
 			daily_brief_schedule_local_time: "06:00",
 			recent_sync_tasks: [
 				{

@@ -4567,7 +4567,7 @@ async fn pg_sync_runtime_config(
     state: &PostgresServerState,
 ) -> Result<serde_json::Value, sqlx::Error> {
     use sqlx::Row;
-    let settings=sqlx::query_scalar::<_,serde_json::Value>("SELECT jsonb_build_object('sync_auto_fetch_interval_minutes',sync_auto_fetch_interval_minutes,'sync_auto_fetch_effective_at',sync_auto_fetch_effective_at,'star_sync_delta_interval_minutes',star_sync_delta_interval_minutes,'star_sync_full_sweep_interval_minutes',star_sync_full_sweep_interval_minutes,'retry_recent_failures_interval_minutes',retry_recent_failures_interval_minutes,'repo_release_worker_concurrency',repo_release_worker_concurrency,'repo_refresh_system_budget_per_window',repo_refresh_system_budget_per_window,'dashboard_release_freshness_profile',dashboard_release_freshness_profile,'daily_brief_schedule_local_time',daily_brief_schedule_local_time) FROM public.admin_runtime_settings WHERE id=1").fetch_one(&state.runtime.pool).await?;
+    let settings=sqlx::query_scalar::<_,serde_json::Value>("SELECT jsonb_build_object('sync_auto_fetch_interval_minutes',sync_auto_fetch_interval_minutes,'sync_auto_fetch_effective_at',sync_auto_fetch_effective_at,'star_sync_delta_interval_minutes',star_sync_delta_interval_minutes,'star_sync_full_sweep_interval_minutes',star_sync_full_sweep_interval_minutes,'retry_recent_failures_interval_minutes',retry_recent_failures_interval_minutes,'repo_release_worker_concurrency',repo_release_worker_concurrency,'dashboard_release_freshness_profile',dashboard_release_freshness_profile,'daily_brief_schedule_local_time',daily_brief_schedule_local_time) FROM public.admin_runtime_settings WHERE id=1").fetch_one(&state.runtime.pool).await?;
     let sync_task_types = crate::admin_job_groups::scheduled_group_task_types("sync");
     let delta = sqlx::query_scalar::<_, Option<String>>(
         "SELECT MAX(finished_at)::text
@@ -4663,7 +4663,6 @@ struct PgSyncRuntimePatch {
     star_sync_full_sweep_interval_minutes: Option<i64>,
     retry_recent_failures_interval_minutes: Option<i64>,
     repo_release_worker_concurrency: Option<i64>,
-    repo_refresh_system_budget_per_window: Option<i64>,
     dashboard_release_freshness_profile: Option<String>,
     daily_brief_schedule_local_time: Option<String>,
 }
@@ -4681,7 +4680,6 @@ async fn admin_patch_sync_runtime_config(
         && patch.star_sync_full_sweep_interval_minutes.is_none()
         && patch.retry_recent_failures_interval_minutes.is_none()
         && patch.repo_release_worker_concurrency.is_none()
-        && patch.repo_refresh_system_budget_per_window.is_none()
         && patch.dashboard_release_freshness_profile.is_none()
         && patch.daily_brief_schedule_local_time.is_none()
     {
@@ -4710,9 +4708,6 @@ async fn admin_patch_sync_runtime_config(
         i64::try_from(crate::admin_runtime::normalize_repo_release_worker_concurrency(value))
             .unwrap_or(1)
     });
-    let budget = patch
-        .repo_refresh_system_budget_per_window
-        .map(crate::admin_runtime::normalize_repo_refresh_system_budget_per_window);
     let profile = match patch.dashboard_release_freshness_profile.as_deref() {
         None => None,
         Some(value @ ("latest" | "balanced" | "capacity")) => Some(value.to_owned()),
@@ -4746,10 +4741,9 @@ async fn admin_patch_sync_runtime_config(
             star_sync_full_sweep_interval_minutes = COALESCE($4, star_sync_full_sweep_interval_minutes),
             retry_recent_failures_interval_minutes = COALESCE($5, retry_recent_failures_interval_minutes),
             repo_release_worker_concurrency = COALESCE($6, repo_release_worker_concurrency),
-            repo_refresh_system_budget_per_window = COALESCE($7, repo_refresh_system_budget_per_window),
-            dashboard_release_freshness_profile = COALESCE($8::text, dashboard_release_freshness_profile),
-            daily_brief_schedule_local_time = COALESCE($9::text, daily_brief_schedule_local_time),
-            updated_at = $10
+            dashboard_release_freshness_profile = COALESCE($7::text, dashboard_release_freshness_profile),
+            daily_brief_schedule_local_time = COALESCE($8::text, daily_brief_schedule_local_time),
+            updated_at = $9
         WHERE id = (SELECT id FROM public.admin_runtime_settings ORDER BY id LIMIT 1)
         "#,
     )
@@ -4759,7 +4753,6 @@ async fn admin_patch_sync_runtime_config(
     .bind(star_sweep)
     .bind(retry)
     .bind(worker)
-    .bind(budget)
     .bind(profile.as_deref())
     .bind(local_time.as_deref())
     .bind(Utc::now().to_rfc3339())

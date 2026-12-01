@@ -3,17 +3,16 @@
 ## 当前状态
 
 - Lifecycle: active
-- Implementation: 账本、读模型、页面、暂停恢复语义、管理员筛选与运行时设置 PATCH 已落地；Dashboard 自适应窗口、预算字段移除与退役表删除待补
+- Implementation: 账本、读模型、页面、暂停恢复语义、管理员筛选与运行时设置 PATCH 已落地；退役表与预算字段已删除，Dashboard 自适应窗口待补
 - Created: 2026-06-29
-- Last: 2026-11-30
+- Last: 2026-12-01
 - Spec: [SPEC.md](./SPEC.md)
 - History: [HISTORY.md](./HISTORY.md)
 
 ## 运行时归属
 
 - 运行时权威存储是 PostgreSQL（ADR 0023）；本主题的读面只能读取 `public` schema 下的池表、逐仓账本、`admin_runtime_settings` 与 `job_tasks`。
-- `repo_refresh_governance_snapshots`、`repo_refresh_governance_cycles`、`repo_refresh_governance_cycle_members`、`repo_refresh_governance_retention_state` 在 PostgreSQL 运行时没有写入者，属于退役对象。
-- `repo_refresh_system_budget_per_window` 在 PostgreSQL 运行时没有调度消费者；退役的治理概览仍把它当作压力分母，随页面读模型切换删除。
+- `repo_refresh_governance_snapshots`、`repo_refresh_governance_cycles`、`repo_refresh_governance_cycle_members`、`repo_refresh_governance_retention_state` 与 `admin_runtime_settings.repo_refresh_system_budget_per_window` 已由 `migrations_pg/0025_drop_repo_refresh_governance.sql` 删除；读模型与页面 MUST NOT 再引用退役键。
 
 ## 覆盖表
 
@@ -32,8 +31,6 @@
 
 ## 当前已知缺陷
 
-- 退役表仍在数据库中（无写入方、无读方）；删除随 `sqlite-runtime-retirement` 的 forward migration 执行。
-- `repo_refresh_system_budget_per_window` 仍保留在运行时设置读写与 Admin Jobs 设置页；随退役删除，当前无调度消费者。
 - 页面每次请求会加载整张刷新池（当前约 850 行）在内存中排序与分页；池规模显著增长前可接受，但需重新评估。
 
 ## 验证命令
@@ -47,4 +44,3 @@
 ## Remaining Gaps
 
 - Dashboard 1–30 分钟自适应窗口与任务级新鲜度审计仍待实现；`/api/admin/users` 状态筛选与 `POST /api/me/resume` 的回滚语义缺口见覆盖表。
-- 退役表的删除随 `sqlite-runtime-retirement` 的删除批次执行。

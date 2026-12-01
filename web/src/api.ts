@@ -526,7 +526,6 @@ export type AdminSyncRuntimeConfigResponse = {
 	};
 	retry_recent_failures_interval_minutes: number;
 	repo_release_worker_concurrency: number;
-	repo_refresh_system_budget_per_window: number;
 	dashboard_release_freshness_profile?: "latest" | "balanced" | "capacity";
 	daily_brief_schedule_local_time: string;
 	recent_sync_tasks: SyncAutoFetchTaskItem[];
@@ -645,7 +644,6 @@ export type AdminSyncRuntimeConfigUpdateRequest = {
 	star_sync_full_sweep_interval_minutes?: number;
 	retry_recent_failures_interval_minutes?: number;
 	repo_release_worker_concurrency?: number;
-	repo_refresh_system_budget_per_window?: number;
 	dashboard_release_freshness_profile?: "latest" | "balanced" | "capacity";
 	daily_brief_schedule_local_time?: string;
 };

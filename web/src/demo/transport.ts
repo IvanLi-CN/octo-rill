@@ -3737,10 +3737,6 @@ export const demoHandlers = [
 					repo_release_worker_concurrency:
 						payload.repo_release_worker_concurrency ??
 						model.adminJobs.syncRuntimeConfig.repo_release_worker_concurrency,
-					repo_refresh_system_budget_per_window:
-						payload.repo_refresh_system_budget_per_window ??
-						model.adminJobs.syncRuntimeConfig
-							.repo_refresh_system_budget_per_window,
 					daily_brief_schedule_local_time:
 						payload.daily_brief_schedule_local_time ??
 						model.adminJobs.syncRuntimeConfig.daily_brief_schedule_local_time,
