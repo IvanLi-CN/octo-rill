@@ -3,7 +3,7 @@
 ## 当前状态
 
 - Lifecycle: active
-- Implementation: 账本写入、池派生读模型与页面语义已落地；Dashboard 自适应窗口、管理员状态筛选与退役表删除待补
+- Implementation: 账本、读模型、页面、暂停恢复语义、管理员筛选与运行时设置 PATCH 已落地；Dashboard 自适应窗口、预算字段移除与退役表删除待补
 - Created: 2026-06-29
 - Last: 2026-11-30
 - Spec: [SPEC.md](./SPEC.md)
@@ -26,14 +26,14 @@
 | REQ-RRG-005 | `GET /api/admin/repos/overview` | implemented；summary / account_sync / grid_cells |
 | REQ-RRG-006 | `GET /api/admin/repos` | implemented；query + aging，缺失优先排序 |
 | REQ-RRG-007 | `/admin/repos` 页面 | implemented；三卡、账号同步说明、活动图与明细 |
-| REQ-RRG-008 | 暂停账号维护与 `/account/paused` 恢复 | partial；每日 03:15 维护与暂停访问拦截已实现，但 PostgreSQL `POST /api/me/resume` 在同一事务内写恢复与入队，入队失败会回滚恢复并返回 500，未满足“入队失败 MUST NOT 回滚恢复状态”；`/api/admin/users` 的 enabled/paused/disabled 状态筛选尚未实现 |
+| REQ-RRG-008 | 暂停账号维护与 `/account/paused` 恢复 | implemented；维护任务、恢复接口与 enabled/paused/disabled 筛选均已实现，恢复先提交再入队，入队失败返回 `access_sync_enqueue_failed` 且不撤销恢复 |
 | REQ-RRG-009 | 读路径不触碰上游、账本缺行为 `missing` | implemented；只读本地表，无账本行即 `missing` |
 | REQ-RRG-010 | Dashboard 自适应新鲜度审计 | partial；新鲜度审计读接口与 `status_counts` 已在 PostgreSQL，账号级同步不写 watcher，1–30 分钟自适应窗口策略未实现 |
 
 ## 当前已知缺陷
 
 - 退役表仍在数据库中（无写入方、无读方）；删除随 `sqlite-runtime-retirement` 的 forward migration 执行。
-- `PATCH /api/admin/jobs/sync/runtime-config` 在 PostgreSQL 路由中缺失，任务中心的“订阅同步设置”保存路径不完整。
+- `repo_refresh_system_budget_per_window` 仍保留在运行时设置读写与 Admin Jobs 设置页；随退役删除，当前无调度消费者。
 - 页面每次请求会加载整张刷新池（当前约 850 行）在内存中排序与分页；池规模显著增长前可接受，但需重新评估。
 
 ## 验证命令

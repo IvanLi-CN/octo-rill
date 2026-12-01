@@ -66,7 +66,7 @@ Notes:
 
 ## `PATCH /api/admin/jobs/sync/runtime-config`
 
-Status: the PostgreSQL runtime only registers `GET` for this path; the PATCH shape and write semantics below are the target contract, not a served route yet. The `repo_refresh_system_budget_per_window` field is retired and must not be reintroduced when the route lands.
+Status: the PostgreSQL runtime serves both `GET` and `PATCH` for this path; `PATCH` writes the submitted settings in one `UPDATE` and returns the same shape as `GET`. `repo_refresh_system_budget_per_window` is still accepted for compatibility but has no scheduling consumer and is removed with the retirement batch.
 
 Request shape:
 
