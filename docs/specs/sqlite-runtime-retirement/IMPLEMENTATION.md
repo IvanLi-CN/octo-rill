@@ -136,3 +136,4 @@ bash scripts/check-spec-lifecycle.sh                                            
 - `migrations/` 仍存在，删除后门禁尚未生效。
 - 功能门禁（PGCP 翻译等价）未完成，PR 4 不可先合并。
 - 在线迁移 operator 与 `/api/admin/jobs/migrations` 在 PG 运行时无写入者；PR 5 删除接口与控件，不保留只读假象。
+- `repo_refresh_system_budget_per_window` 与 `repo_refresh_governance_*` 仅剩退役模块（`src/api.rs`、`src/sync.rs`、`src/admin_runtime.rs`）内的死引用；PG 运行时已无读写方，这些命中随第 2 项模块删除批次消失，`VER-RTR-GOVERNANCE-LEDGER` 的零命中按删除后的终态验收。

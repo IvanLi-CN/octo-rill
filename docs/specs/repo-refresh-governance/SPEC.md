@@ -199,7 +199,7 @@ PostgreSQL 是 OctoRill 的唯一运行时权威（ADR 0023）。仓库刷新由
 
 - Method: 组合 `query`、`aging`、`page`、`page_size` 请求明细接口。
 - covers: `REQ-RRG-006`
-- Pass condition: `total` 与筛选条件的全量匹配数一致；分页无重复无遗漏；`aging=stale` 只返回超 24 小时行，`aging=missing` 只返回无成功行；响应无窗口选项。
+- Pass condition: `total` 与筛选条件的全量匹配数一致；分页无重复无遗漏；`page`/`page_size` 缺省值与越界夹取符合 REQ-RRG-006；`aging=stale` 只返回超 24 小时行，`aging=missing` 只返回无成功行；响应无窗口选项。
 
 ### VER-RRG-007
 
