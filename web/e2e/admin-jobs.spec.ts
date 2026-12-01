@@ -618,7 +618,6 @@ async function installAdminJobsMocks(
 		sync_auto_fetch_interval_minutes: 10,
 		retry_recent_failures_interval_minutes: 10,
 		repo_release_worker_concurrency: 5,
-		repo_refresh_system_budget_per_window: 1000,
 		dashboard_release_freshness_profile: "balanced",
 		daily_brief_schedule_local_time: "06:00",
 		recent_sync_tasks: [
@@ -2302,7 +2301,6 @@ async function installAdminJobsMocks(
 				sync_auto_fetch_interval_minutes?: number;
 				retry_recent_failures_interval_minutes?: number;
 				repo_release_worker_concurrency?: number;
-				repo_refresh_system_budget_per_window?: number;
 				dashboard_release_freshness_profile?: string;
 				daily_brief_schedule_local_time?: string;
 			};
@@ -2319,10 +2317,6 @@ async function installAdminJobsMocks(
 				repo_release_worker_concurrency: Number(
 					body.repo_release_worker_concurrency ??
 						syncRuntimeConfig.repo_release_worker_concurrency,
-				),
-				repo_refresh_system_budget_per_window: Number(
-					body.repo_refresh_system_budget_per_window ??
-						syncRuntimeConfig.repo_refresh_system_budget_per_window,
 				),
 				dashboard_release_freshness_profile:
 					body.dashboard_release_freshness_profile ??
@@ -3107,14 +3101,12 @@ test("admin subscription number drafts recover from invalid values", async ({
 	const concurrencyInput = dialog.locator(
 		"#repo-release-worker-concurrency-input",
 	);
-	const budgetInput = dialog.locator("#repo-refresh-budget-worker-input");
 	await expect(concurrencyInput).toHaveValue("5");
-	await expect(budgetInput).toHaveValue("1000");
 
-	await budgetInput.fill("");
+	await concurrencyInput.fill("");
 	await dialog.getByRole("button", { name: "取消" }).click();
 	await settingsButton.click();
-	await expect(budgetInput).toHaveValue("1000");
+	await expect(concurrencyInput).toHaveValue("5");
 	const syncTaskButton = dialog
 		.getByRole("button", { name: /查看定时拉取任务/ })
 		.first();
@@ -3122,14 +3114,9 @@ test("admin subscription number drafts recover from invalid values", async ({
 	await expect(dialog.getByText("sync.subscriptions")).toHaveCount(0);
 
 	await concurrencyInput.fill("");
-	await budgetInput.fill("");
 	await dialog.getByRole("button", { name: "保存设置" }).click();
 	await expect(dialog.getByText("请输入 1 到 32 之间的整数。")).toBeVisible();
-	await expect(
-		dialog.getByText("请输入 1 到 20,000 之间的整数。"),
-	).toBeVisible();
 	await expect(concurrencyInput).toHaveAttribute("aria-invalid", "true");
-	await expect(budgetInput).toHaveAttribute("aria-invalid", "true");
 	await expect(syncPatches).toHaveLength(0);
 
 	await dialog
@@ -3137,13 +3124,11 @@ test("admin subscription number drafts recover from invalid values", async ({
 		.click();
 	await expect(concurrencyInput).toHaveValue("10");
 	await expect(concurrencyInput).toHaveAttribute("aria-invalid", "false");
-	await budgetInput.fill("1500");
 	await dialog.getByRole("button", { name: "保存设置" }).click();
 	await expect(dialog).toHaveCount(0);
 	await expect.poll(() => syncPatches.length).toBe(1);
 	await expect(syncPatches[0]).toMatchObject({
 		repo_release_worker_concurrency: 10,
-		repo_refresh_system_budget_per_window: 1500,
 	});
 });
 

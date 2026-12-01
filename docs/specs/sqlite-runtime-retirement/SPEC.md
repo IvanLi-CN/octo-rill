@@ -112,7 +112,7 @@
 - VER-RTR-FUNCTIONAL-GATE: covers: `REQ-RTR-008`, `REQ-PGCP-006`. 翻译全局通路等价结果已发布；按用户端点 wire shape 快照不变；旧事实行未被改写。
 - VER-RTR-OPERATOR: covers: `REQ-RTR-009`. 退役后迁移管理接口与其控件不存在；不得只读展示陈旧运行。
 - VER-RTR-LIFECYCLE: covers: `REQ-RTR-010`. `scripts/check-spec-lifecycle.sh` 绿；superseded 行均有后继；词表无 `legacy` 裸用。
-- VER-RTR-GOVERNANCE-LEDGER: covers: `REQ-RTR-011`. `grep -rn "repo_refresh_governance\|repo_refresh_system_budget" src/ web/src/ scripts/` 零命中（含 seed fixture），且删表迁移后 `/admin/repos` 两个读接口仍返回池与新鲜度。
+- VER-RTR-GOVERNANCE-LEDGER: covers: `REQ-RTR-011`. `grep -rn "repo_refresh_governance\|repo_refresh_system_budget" src/ web/src/ web/e2e/ scripts/` 零命中（含 e2e mock 与 seed fixture），且删表迁移后 `/admin/repos` 两个读接口仍返回池与新鲜度。
 
 ## Interfaces & Contracts
 
