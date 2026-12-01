@@ -621,7 +621,15 @@ impl RepoReleaseRefreshExecutor {
                 payload.repo_full_name
             ));
         }
-        mark_watchers(&mut transaction, &lease.id, "succeeded", None, &now).await?;
+        mark_watchers(
+            &mut transaction,
+            &lease.id,
+            &lease.task_id,
+            "succeeded",
+            None,
+            &now,
+        )
+        .await?;
         record_sync_success(&mut transaction, payload.repo_id, &fetch, &stats, &now).await?;
         if public_usage.exists {
             mark_public_usage_ready(&mut *transaction, payload.repo_id, &now)
@@ -701,6 +709,7 @@ impl RepoReleaseRefreshExecutor {
             mark_watchers(
                 &mut transaction,
                 &lease.id,
+                &lease.task_id,
                 "deferred",
                 Some(error_text.as_str()),
                 &now,
@@ -782,6 +791,7 @@ impl RepoReleaseRefreshExecutor {
             mark_watchers(
                 &mut transaction,
                 &lease.id,
+                &lease.task_id,
                 "failed",
                 Some(error_text.as_str()),
                 &now_text,
@@ -882,17 +892,19 @@ async fn ensure_lease_held(
 async fn mark_watchers(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     work_item_id: &str,
+    task_id: &str,
     status: &str,
     error_text: Option<&str>,
     now: &str,
 ) -> Result<()> {
     sqlx::query(
-        "UPDATE public.repo_release_watchers SET status = $2, error_text = $3, updated_at = $4 WHERE work_item_id = $1 AND status = 'pending'",
+        "UPDATE public.repo_release_watchers SET status = $2, error_text = $3, updated_at = $4 WHERE work_item_id = $1 AND task_id = $5 AND status = 'pending'",
     )
     .bind(work_item_id)
     .bind(status)
     .bind(error_text)
     .bind(now)
+    .bind(task_id)
     .execute(&mut **transaction)
     .await
     .context("update repo release watchers")?;

@@ -3,7 +3,7 @@
 //! Each executor owns one business vertical's upstream calls and PostgreSQL
 //! writes. Durable claim/finalize semantics remain in `postgres_worker`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -1287,7 +1287,7 @@ impl TaskExecutor for CompositeSyncExecutor {
             })
             .await
             .and_then(|value| serde_json::from_str(&value).context("decode starred sync result"))?;
-        let releases: Value = self
+        let mut releases: Value = self
             .releases
             .execute(&ClaimedTask {
                 task_type: "sync.releases".to_owned(),
@@ -1295,6 +1295,12 @@ impl TaskExecutor for CompositeSyncExecutor {
             })
             .await
             .and_then(|value| serde_json::from_str(&value).context("decode release sync result"))?;
+        // The adaptive assessment belongs to the task, not to the Releases
+        // section: SQLite wrote it at the top level of an access refresh, and
+        // the admin detail reads it from there (REQ-RRG-010).
+        let release_freshness_assessment = releases
+            .as_object_mut()
+            .and_then(|object| object.remove("release_freshness_assessment"));
         let notifications: Value = self
             .notifications
             .execute(&ClaimedTask {
@@ -1305,10 +1311,15 @@ impl TaskExecutor for CompositeSyncExecutor {
             .and_then(|value| {
                 serde_json::from_str(&value).context("decode notification sync result")
             })?;
-        Ok(
-            json!({"starred": starred, "releases": releases, "notifications": notifications})
-                .to_string(),
-        )
+        let mut result = json!({
+            "starred": starred,
+            "releases": releases,
+            "notifications": notifications,
+        });
+        if let Some(assessment) = release_freshness_assessment {
+            result["release_freshness_assessment"] = assessment;
+        }
+        Ok(result.to_string())
     }
 }
 
@@ -1420,8 +1431,94 @@ impl TaskExecutor for ReleasesExecutor {
         // requests here; without it a 9k-repository account would serialize a
         // full cycle past the 10-minute refresh interval.
         let concurrency = load_repo_release_concurrency(&self.pool).await;
-        let mut pending = Vec::with_capacity(repos.len());
-        for repo in &repos {
+        // Only `POST /api/sync/all?return_mode=task_id` marks its access
+        // refresh: the shared 30 minute cache keeps governing every other
+        // `sync.access_refresh` task.
+        let adaptive = payload
+            .get("dashboard_adaptive_release_freshness")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut fetch_repos: Vec<&StarredRepoRow> = Vec::with_capacity(repos.len());
+        let mut freshness = None;
+        let mut watcher_work_items: HashMap<i64, String> = HashMap::new();
+        let mut reused_fresh_count = 0usize;
+        let mut reused_running_count = 0usize;
+        let mut cached_release_total = 0usize;
+        if adaptive {
+            let profile = crate::postgres_release_freshness::load_profile(&self.pool).await;
+            let mut policy = crate::postgres_release_freshness::freeze(
+                &self.pool,
+                profile.as_str(),
+                repos.len(),
+            )
+            .await
+            .context("freeze dashboard release freshness policy")?;
+            let watcher_counts =
+                crate::postgres_release_freshness::load_watcher_user_counts(&self.pool)
+                    .await
+                    .context("load repo watcher counts for dashboard release freshness")?;
+            let repo_ids: Vec<i64> = repos.iter().map(|repo| repo.repo_id).collect();
+            let signals =
+                crate::postgres_release_freshness::load_repo_signals(&self.pool, &repo_ids)
+                    .await
+                    .context("load repository signals for dashboard release freshness")?;
+            let mut intents = Vec::with_capacity(repos.len());
+            for repo in &repos {
+                let signal = signals.get(&repo.repo_id);
+                let assessment = policy.assess_repo(
+                    repo.repo_id,
+                    repo.full_name.as_str(),
+                    watcher_counts.get(&repo.repo_id).copied(),
+                    signal.and_then(|signal| signal.last_success_at.as_deref()),
+                    signal.and_then(|signal| signal.last_error_text.as_deref()),
+                    signal.is_some_and(|signal| signal.running),
+                );
+                policy.record_decision(&assessment);
+                let last_success_at = signal.and_then(|signal| signal.last_success_at.clone());
+                let last_release_count = signal
+                    .map(|signal| signal.last_release_count)
+                    .unwrap_or_default();
+                match assessment.decision.as_str() {
+                    "reused_fresh" => {
+                        reused_fresh_count += 1;
+                        cached_release_total +=
+                            usize::try_from(last_release_count).unwrap_or_default();
+                    }
+                    "reused_running" => reused_running_count += 1,
+                    _ => fetch_repos.push(repo),
+                }
+                intents.push(
+                    crate::postgres_release_freshness::AuditIntent::from_assessment(
+                        assessment,
+                        last_success_at,
+                        last_release_count,
+                    ),
+                );
+            }
+            crate::postgres_release_freshness::append_assessed_event(
+                &self.pool,
+                &task.id,
+                &policy.snapshot(),
+                Utc::now(),
+            )
+            .await
+            .context("record release freshness assessed event")?;
+            watcher_work_items = crate::postgres_release_freshness::declare_watchers(
+                &self.pool,
+                &task.id,
+                &user_id,
+                "access_refresh",
+                now.as_str(),
+                &intents,
+            )
+            .await
+            .context("record dashboard release freshness watchers")?;
+            freshness = Some(policy);
+        } else {
+            fetch_repos.extend(repos.iter());
+        }
+        let mut pending = Vec::with_capacity(fetch_repos.len());
+        for repo in fetch_repos {
             let credentials = &credentials;
             let now = now.as_str();
             let user_id = user_id.as_str();
@@ -1441,6 +1538,7 @@ impl TaskExecutor for ReleasesExecutor {
         let mut failed_reason_codes = Vec::new();
         let mut deferred = Vec::new();
         let mut new_release_ids = Vec::new();
+        let mut finished_watchers = Vec::new();
         for outcome in outcomes {
             if let Some(deferral) = outcome.deferred {
                 deferred.push(json!({
@@ -1449,6 +1547,9 @@ impl TaskExecutor for ReleasesExecutor {
                     "reason_code": "deferred_budget",
                     "anonymous_budget_remaining": deferral.remaining,
                 }));
+                if adaptive && let Some(work_item_id) = watcher_work_items.get(&outcome.repo_id) {
+                    finished_watchers.push((work_item_id.clone(), "deferred".to_owned(), None));
+                }
                 continue;
             }
             if let Some(failure) = outcome.failure {
@@ -1458,11 +1559,21 @@ impl TaskExecutor for ReleasesExecutor {
                     "repo_full_name": outcome.repo_full_name,
                     "reason_code": failure.reason_code,
                 }));
+                if adaptive && let Some(work_item_id) = watcher_work_items.get(&outcome.repo_id) {
+                    finished_watchers.push((
+                        work_item_id.clone(),
+                        "failed".to_owned(),
+                        Some(failure.summary()),
+                    ));
+                }
                 continue;
             }
             repositories += 1;
             total += outcome.fetched;
             new_release_ids.extend(outcome.new_release_ids);
+            if adaptive && let Some(work_item_id) = watcher_work_items.get(&outcome.repo_id) {
+                finished_watchers.push((work_item_id.clone(), "succeeded".to_owned(), None));
+            }
         }
         let summary = summarize_release_run(repositories, failed_reason_codes, deferred.len());
         if summary.failed_count > 0 {
@@ -1478,7 +1589,17 @@ impl TaskExecutor for ReleasesExecutor {
                 "account release sync finished with repository failures"
             );
         }
-        if summary.all_failed {
+        if adaptive && !finished_watchers.is_empty() {
+            crate::postgres_release_freshness::finish_watchers(
+                &self.pool,
+                &task.id,
+                &finished_watchers,
+                Utc::now().to_rfc3339().as_str(),
+            )
+            .await
+            .context("finish dashboard release freshness watchers")?;
+        }
+        if summary.all_failed && repositories + reused_fresh_count + reused_running_count == 0 {
             bail!(
                 "every repository whose read was attempted failed: {} failed ({}), {} deferred",
                 summary.failed_count,
@@ -1487,8 +1608,17 @@ impl TaskExecutor for ReleasesExecutor {
             );
         }
         let translations_enqueued = self.admit_release_translations(&new_release_ids).await;
-        Ok(json!({
-            "releases": total,
+        let release_freshness_assessment = freshness
+            .map(|policy| policy.snapshot())
+            .map(serde_json::to_value)
+            .transpose()?;
+        let releases_total = if adaptive {
+            total + cached_release_total
+        } else {
+            total
+        };
+        let mut result = json!({
+            "releases": releases_total,
             "repositories": repositories,
             "user_id": user_id,
             "failed_repositories": failed,
@@ -1499,8 +1629,14 @@ impl TaskExecutor for ReleasesExecutor {
             "failure_ratio": summary.failure_ratio,
             "failure_reasons": summary.failure_reasons,
             "degraded": summary.degraded,
-        })
-        .to_string())
+        });
+        if let Some(assessment) = release_freshness_assessment {
+            result["current_run_releases"] = json!(total);
+            result["reused_fresh_count"] = json!(reused_fresh_count);
+            result["reused_running_count"] = json!(reused_running_count);
+            result["release_freshness_assessment"] = assessment;
+        }
+        Ok(result.to_string())
     }
 }
 
@@ -1816,7 +1952,7 @@ async fn fetch_one_account_repo(
     }
 }
 
-async fn load_repo_release_concurrency(pool: &PgPool) -> usize {
+pub(crate) async fn load_repo_release_concurrency(pool: &PgPool) -> usize {
     let configured = sqlx::query_scalar::<_, Option<i64>>(
         "SELECT repo_release_worker_concurrency FROM public.admin_runtime_settings LIMIT 1",
     )

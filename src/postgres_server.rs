@@ -2937,6 +2937,16 @@ async fn enqueue_sync_task(
     task_type: &str,
     source: &str,
 ) -> axum::response::Response {
+    enqueue_sync_task_with_payload(state, session, task_type, source, json!({})).await
+}
+
+async fn enqueue_sync_task_with_payload(
+    state: &PostgresServerState,
+    session: &Session,
+    task_type: &str,
+    source: &str,
+    extra: Value,
+) -> axum::response::Response {
     let Some(user_id) = session
         .get::<String>(SESSION_KEY_USER_ID)
         .await
@@ -2951,7 +2961,10 @@ async fn enqueue_sync_task(
     };
     let task_id = local_id::generate_local_id();
     let now = Utc::now();
-    let payload = json!({"user_id": user_id});
+    let mut payload = json!({"user_id": user_id});
+    if let (Value::Object(payload), Value::Object(extra)) = (&mut payload, extra) {
+        payload.extend(extra);
+    }
     match sqlx::query(
         "INSERT INTO public.job_tasks (id, task_type, status, source, requested_by, payload_json, created_at, updated_at) VALUES ($1, $2, 'queued', $3, $4, $5, $6, $6)",
     )
@@ -3689,8 +3702,31 @@ async fn sync_starred(
     enqueue_sync_task(&state, &session, "sync.starred", "api.sync.starred").await
 }
 
-async fn sync_all(State(state): State<PostgresServerState>, session: Session) -> impl IntoResponse {
-    enqueue_sync_task(&state, &session, "sync.all", "api.sync.all").await
+#[derive(Debug, Deserialize)]
+struct SyncAllQuery {
+    return_mode: Option<String>,
+}
+
+async fn sync_all(
+    State(state): State<PostgresServerState>,
+    session: Session,
+    Query(query): Query<SyncAllQuery>,
+) -> impl IntoResponse {
+    // Only the Dashboard's task-id mode opts into the adaptive Release
+    // freshness policy. Any other access refresh keeps the shared 30 minute
+    // cache window (REQ-RRG-010).
+    if query.return_mode.as_deref().map(str::trim) == Some("task_id") {
+        enqueue_sync_task_with_payload(
+            &state,
+            &session,
+            "sync.access_refresh",
+            "api.sync_all",
+            json!({"dashboard_adaptive_release_freshness": true}),
+        )
+        .await
+    } else {
+        enqueue_sync_task(&state, &session, "sync.all", "api.sync_all").await
+    }
 }
 
 async fn sync_releases(
