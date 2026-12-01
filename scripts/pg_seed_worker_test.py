@@ -64,12 +64,12 @@ def main():
                 request = urllib.request.Request(base + path, headers={'Cookie': cookie.read_text().strip()})
                 with urllib.request.urlopen(request, timeout=5) as response:
                     assert json.load(response)['daily_brief_schedule_local_time'] == '07:30'
-            sql("DROP VIEW IF EXISTS public.user_release_visible_repos CASCADE; CREATE TABLE public.user_release_visible_repos(user_id text,repo_id bigint); INSERT INTO public.user_release_visible_repos VALUES('seed-user',1)", url)
-            sql("INSERT INTO public.search_documents(id,repo_id,resource_type,resource_id,title,created_at,updated_at) VALUES('seed-document',1,'release','1','release fixture','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')", url)
+            sql("DROP VIEW IF EXISTS public.user_release_visible_repos CASCADE; CREATE TABLE public.user_release_visible_repos(user_id text,repo_id bigint,full_name text); INSERT INTO public.user_release_visible_repos VALUES('seed-user',1,'seed/repo'),('seed-user',2,'search/repo')", url)
+            sql("INSERT INTO public.search_documents(id,repo_id,resource_type,resource_id,title,created_at,updated_at) VALUES('seed-document',2,'release','2','release fixture','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')", url)
             request = urllib.request.Request(base + '/api/search?q=release', headers={'Cookie': cookie.read_text().strip()})
             with urllib.request.urlopen(request, timeout=5) as response:
                 assert len(json.load(response)['items']) == 1
-            sql("DELETE FROM public.user_release_visible_repos", url)
+            sql("DELETE FROM public.user_release_visible_repos WHERE repo_id = 2", url)
             with urllib.request.urlopen(request, timeout=5) as response:
                 assert json.load(response)['items'] == []
             sql("DROP TABLE IF EXISTS public.owned_repo_star_baselines CASCADE; CREATE TABLE public.owned_repo_star_baselines(user_id text,repo_id bigint,repo_full_name text,updated_at text,owner_avatar_url text,open_graph_image_url text,uses_custom_open_graph_image bigint); DROP TABLE IF EXISTS public.repo_releases CASCADE; CREATE TABLE public.repo_releases(repo_id bigint,is_draft bigint,release_id bigint); INSERT INTO public.owned_repo_star_baselines VALUES('seed-user',1,'seed/repo','2026-01-01T00:00:00Z',NULL,NULL,0); INSERT INTO public.repo_releases VALUES(1,0,1),(1,0,2),(1,1,3)", url)
@@ -134,7 +134,7 @@ def main():
             with urllib.request.urlopen(request, timeout=5) as response:
                 body = json.load(response)
                 assert body['sync_auto_fetch_interval_minutes'] == 60 and body['star_sync']['active_epochs'] == []
-            sql("INSERT INTO public.user_release_visible_repos VALUES('seed-user',1); INSERT INTO public.starred_repos(id,user_id,repo_id,full_name,owner_login,name,html_url,updated_at,repo_stargazer_count) VALUES('seed-star','seed-user',1,'seed/repo','seed','repo','https://github.com/seed/repo','2026-01-01T00:00:00Z',100); INSERT INTO public.repo_release_sync_state(repo_id,last_success_at,last_attempt_at,last_error_text,updated_at) VALUES(1,NULL,'2026-01-02T00:00:00Z','validation failure','2026-01-02T00:00:00Z')", url)
+            sql("INSERT INTO public.starred_repos(id,user_id,repo_id,full_name,owner_login,name,html_url,updated_at,repo_stargazer_count) VALUES('seed-star','seed-user',1,'seed/repo','seed','repo','https://github.com/seed/repo','2026-01-01T00:00:00Z',100); INSERT INTO public.repo_release_sync_state(repo_id,last_success_at,last_attempt_at,last_error_text,updated_at) VALUES(1,NULL,'2026-01-02T00:00:00Z','validation failure','2026-01-02T00:00:00Z')", url)
             retired_keys = {'cycle', 'budget', 'target_window', 'urgency', 'band_label'}
             request = urllib.request.Request(base + '/api/admin/repos?aging=missing', headers={'Cookie': cookie.read_text().strip()})
             with urllib.request.urlopen(request, timeout=5) as response:
