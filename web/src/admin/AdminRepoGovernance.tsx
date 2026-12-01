@@ -1,10 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, Settings2 } from "lucide-react";
 
-import {
-	ADMIN_JOBS_SUBSCRIPTIONS_PATH,
-	ADMIN_SUBSCRIPTION_SETTINGS_AUTO_OPEN_SESSION_KEY,
-} from "@/admin/jobsRouteState";
 import {
 	ListBlockingErrorState,
 	ListEmptyState,
@@ -26,12 +21,6 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useListSurfaceState } from "@/hooks/useListSurfaceState";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import {
-	Popover,
-	PopoverContent,
-	PopoverTrigger,
-} from "@/components/ui/popover";
 import {
 	Select,
 	SelectContent,
@@ -39,7 +28,6 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "@/components/ui/select";
-import { InternalLink } from "@/lib/internalNavigation";
 import { useOptionalTheme } from "@/theme/ThemeProvider";
 
 const DATETIME_FORMATTER = new Intl.DateTimeFormat(undefined, {
@@ -70,14 +58,11 @@ const GRID_LEGEND_SKELETON_IDS = [
 ] as const;
 const REPO_ROW_SKELETON_IDS = ["one", "two", "three", "four"] as const;
 const LIST_FILTER_DEBOUNCE_MS = 300;
-const URGENCY_RANGE_MIN = 0;
-const URGENCY_RANGE_MAX = 4;
-const URGENCY_RANGE_STEP = 0.1;
 
 const AGE_BUCKET_LABELS = {
-	fresh: "4 小时内",
-	warm: "4-12 小时",
-	aging: "12-24 小时",
+	fresh: "30 分钟内",
+	warm: "30 分钟-6 小时",
+	aging: "6-24 小时",
 	stale: "超过 24 小时",
 	missing: "暂无成功记录",
 } as const;
@@ -92,36 +77,15 @@ const AGING_FILTER_LABELS: Record<AgingFilter, string> = {
 type RepoListFilters = {
 	query: string;
 	aging: AgingFilter;
-	targetWindows: number[];
-	urgencyMin: number;
-	urgencyMax: number;
 };
 
-function normalizeTargetWindows(values: number[]) {
-	return Array.from(
-		new Set(values.filter((value) => Number.isInteger(value) && value > 0)),
-	).sort((a, b) => a - b);
-}
-
 function filtersEqual(left: RepoListFilters, right: RepoListFilters) {
-	return (
-		left.query.trim() === right.query.trim() &&
-		left.aging === right.aging &&
-		left.urgencyMin === right.urgencyMin &&
-		left.urgencyMax === right.urgencyMax &&
-		left.targetWindows.length === right.targetWindows.length &&
-		left.targetWindows.every(
-			(value, index) => value === right.targetWindows[index],
-		)
-	);
+	return left.query.trim() === right.query.trim() && left.aging === right.aging;
 }
 
 const DEFAULT_LIST_FILTERS: RepoListFilters = {
 	query: "",
 	aging: "all",
-	targetWindows: [],
-	urgencyMin: URGENCY_RANGE_MIN,
-	urgencyMax: URGENCY_RANGE_MAX,
 };
 
 function buildRepoListParams(filters: RepoListFilters, page: number) {
@@ -133,15 +97,6 @@ function buildRepoListParams(filters: RepoListFilters, page: number) {
 	}
 	if (filters.aging !== "all") {
 		params.set("aging", filters.aging);
-	}
-	if (filters.targetWindows.length > 0) {
-		params.set("target_windows", filters.targetWindows.join(","));
-	}
-	if (filters.urgencyMin > URGENCY_RANGE_MIN) {
-		params.set("urgency_min", filters.urgencyMin.toFixed(1));
-	}
-	if (filters.urgencyMax < URGENCY_RANGE_MAX) {
-		params.set("urgency_max", filters.urgencyMax.toFixed(1));
 	}
 	return params;
 }
@@ -162,53 +117,25 @@ function normalizeError(err: unknown) {
 	return err instanceof Error ? err.message : String(err);
 }
 
-function urgencyTone(bucket: string) {
-	switch (bucket) {
-		case "critical":
-			return "border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-400/40 dark:bg-rose-500/15 dark:text-rose-100";
-		case "due":
-			return "border-amber-300 bg-amber-50 text-amber-700 dark:border-amber-400/40 dark:bg-amber-500/15 dark:text-amber-100";
-		default:
-			return "border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-400/40 dark:bg-emerald-500/15 dark:text-emerald-100";
-	}
+function formatAge(minutes: number | null) {
+	if (minutes === null) return "未成功";
+	if (minutes < 60) return `${minutes} 分钟`;
+	if (minutes < 1440) return `${Math.floor(minutes / 60)} 小时`;
+	return `${Math.floor(minutes / 1440)} 天`;
 }
 
-function urgencyLabel(bucket: string) {
-	switch (bucket) {
-		case "critical":
-			return "紧急";
-		case "due":
-			return "临期";
-		default:
-			return "健康";
-	}
-}
-
-function sourceLabel(source: string | null | undefined) {
-	switch (source) {
-		case "system":
-			return "系统调度";
-		case "interactive":
-			return "交互刷新";
-		case "manual":
-			return "手动刷新";
-		default:
-			return source ?? "-";
-	}
-}
-
-function systemAttemptLabel(status: string | null | undefined) {
+function attemptLabel(status: string | null | undefined) {
 	switch (status) {
 		case "succeeded":
-			return "系统尝试成功";
+			return "上次尝试成功";
 		case "failed":
-			return "系统尝试失败";
+			return "上次尝试失败";
 		default:
-			return "尚未完成系统尝试";
+			return "尚未尝试";
 	}
 }
 
-function systemAttemptTone(status: string | null | undefined) {
+function attemptTone(status: string | null | undefined) {
 	switch (status) {
 		case "succeeded":
 			return "border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-400/40 dark:bg-emerald-500/15 dark:text-emerald-100";
@@ -407,9 +334,9 @@ function GovernanceGrid(props: {
 				cell,
 				ageBucketColor(cellItem.age_bucket, isDark),
 			);
-			if (cellItem.system_attempt_status === "failed" && cell >= 3) {
+			if (cellItem.last_attempt_status === "failed" && cell >= 3) {
 				context.fillStyle = isDark ? "#fecdd3" : "#be123c";
-				const markerSize = Math.max(1, Math.floor(cell / 3));
+				const markerSize = Math.min(8, Math.max(1, Math.floor(cell / 3)));
 				context.fillRect(x + cell - markerSize, y, markerSize, markerSize);
 			}
 		});
@@ -437,14 +364,21 @@ function RepoRow(props: { item: AdminRepoGovernanceListItem }) {
 					<p className="truncate font-medium text-sm text-foreground">
 						{item.repo_full_name}
 					</p>
-					<Badge variant="outline" className={urgencyTone(item.urgency_bucket)}>
-						{urgencyLabel(item.urgency_bucket)}
+					<Badge
+						variant="outline"
+						className={
+							item.age_bucket === "stale" || item.age_bucket === "missing"
+								? "border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-400/40 dark:bg-rose-500/15 dark:text-rose-100"
+								: "border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-400/40 dark:bg-emerald-500/15 dark:text-emerald-100"
+						}
+					>
+						{AGE_BUCKET_LABELS[item.age_bucket]}
 					</Badge>
 					<Badge
 						variant="outline"
-						className={systemAttemptTone(item.system_last_attempt_status)}
+						className={attemptTone(item.last_attempt_status)}
 					>
-						{systemAttemptLabel(item.system_last_attempt_status)}
+						{attemptLabel(item.last_attempt_status)}
 					</Badge>
 				</div>
 				<dl className="grid gap-x-4 gap-y-2 text-sm sm:grid-cols-3">
@@ -455,15 +389,15 @@ function RepoRow(props: { item: AdminRepoGovernanceListItem }) {
 						</dd>
 					</div>
 					<div className="inline-flex items-baseline gap-1.5">
-						<dt className="text-muted-foreground">目标窗口</dt>
+						<dt className="text-muted-foreground">老化</dt>
 						<dd className="font-semibold text-foreground">
-							W{item.target_window} · {item.target_interval_minutes} 分钟
+							{formatAge(item.age_minutes)}
 						</dd>
 					</div>
 					<div className="inline-flex items-baseline gap-1.5">
-						<dt className="text-muted-foreground">迫切值</dt>
+						<dt className="text-muted-foreground">上次成功</dt>
 						<dd className="font-semibold text-foreground">
-							{item.urgency_score.toFixed(2)}
+							{formatDateTime(item.last_success_at)}
 						</dd>
 					</div>
 				</dl>
@@ -475,7 +409,7 @@ function RepoRow(props: { item: AdminRepoGovernanceListItem }) {
 						</dd>
 					</div>
 					<div className="inline-flex items-baseline gap-1.5">
-						<dt className="text-muted-foreground">关注仓库累加</dt>
+						<dt className="text-muted-foreground">关系来源</dt>
 						<dd className="font-medium text-foreground">
 							{item.watcher_repo_total_sum}
 						</dd>
@@ -488,220 +422,13 @@ function RepoRow(props: { item: AdminRepoGovernanceListItem }) {
 					</div>
 				</dl>
 				<p className="text-muted-foreground text-xs">
-					系统选择 {formatDateTime(item.system_last_selected_at)} · 系统尝试{" "}
-					{formatDateTime(item.system_last_attempt_at)} · 系统成功{" "}
-					{formatDateTime(item.system_last_success_at)}
-				</p>
-				<p className="text-muted-foreground text-xs">
-					实际刷新 {formatDateTime(item.actual_last_success_at)} · 最近来源{" "}
-					{sourceLabel(item.actual_last_success_source)}
-					{item.system_last_attempt_error
-						? ` · 失败原因 ${item.system_last_attempt_error}`
+					上次尝试 {formatDateTime(item.last_attempt_at)}
+					{item.last_attempt_error
+						? ` · 失败原因 ${item.last_attempt_error}`
 						: ""}
 				</p>
 			</div>
 		</article>
-	);
-}
-
-function TargetWindowFilter(props: {
-	options: AdminRepoGovernanceListResponse["target_window_options"];
-	selected: number[];
-	disabled?: boolean;
-	onChange: (next: number[]) => void;
-}) {
-	const { options, selected, disabled = false, onChange } = props;
-	const selectedSet = useMemo(() => new Set(selected), [selected]);
-	const selectedLabel =
-		selected.length === 0
-			? "目标窗口"
-			: selected.length <= 2
-				? selected.map((window) => `W${window}`).join("、")
-				: `目标窗口 ${selected.length}`;
-
-	return (
-		<Popover>
-			<PopoverTrigger asChild>
-				<Button
-					type="button"
-					variant="outline"
-					size="sm"
-					disabled={disabled || options.length === 0}
-					className="bg-background"
-					aria-label={`目标窗口筛选，当前${
-						selected.length === 0 ? "不限" : selectedLabel
-					}`}
-				>
-					{selectedLabel}
-					<ChevronDown className="size-4 opacity-50" aria-hidden="true" />
-				</Button>
-			</PopoverTrigger>
-			<PopoverContent align="end" className="w-[min(calc(100vw-2rem),18rem)]">
-				<div className="space-y-3">
-					<div className="flex items-start justify-between gap-3">
-						<div>
-							<p className="font-medium text-sm text-foreground">目标窗口</p>
-							<p className="mt-1 text-muted-foreground text-xs">
-								空选表示不过滤。
-							</p>
-						</div>
-						<Button
-							type="button"
-							variant="ghost"
-							size="sm"
-							disabled={selected.length === 0}
-							onClick={() => onChange([])}
-						>
-							清空
-						</Button>
-					</div>
-					<div className="grid gap-2">
-						{options.map((option) => {
-							const checked = selectedSet.has(option.target_window);
-							return (
-								<label
-									key={option.target_window}
-									className="flex cursor-pointer items-center justify-between gap-3 rounded-md border border-border/70 px-3 py-2 text-sm transition-colors hover:bg-muted/55 has-[:checked]:border-primary/45 has-[:checked]:bg-primary/8"
-								>
-									<span className="inline-flex items-center gap-2">
-										<input
-											type="checkbox"
-											className="size-4 accent-primary"
-											checked={checked}
-											onChange={(event) => {
-												const next = event.target.checked
-													? [...selected, option.target_window]
-													: selected.filter(
-															(window) => window !== option.target_window,
-														);
-												onChange(normalizeTargetWindows(next));
-											}}
-										/>
-										<span className="font-medium">W{option.target_window}</span>
-									</span>
-									<span className="text-muted-foreground text-xs">
-										{option.repo_count} 个
-									</span>
-								</label>
-							);
-						})}
-					</div>
-				</div>
-			</PopoverContent>
-		</Popover>
-	);
-}
-
-function UrgencyRangeFilter(props: {
-	min: number;
-	max: number;
-	disabled?: boolean;
-	onChange: (next: { min: number; max: number }) => void;
-}) {
-	const { min, max, disabled = false, onChange } = props;
-	const hasUrgencyFilter = min > URGENCY_RANGE_MIN || max < URGENCY_RANGE_MAX;
-	const minPercent =
-		((min - URGENCY_RANGE_MIN) / (URGENCY_RANGE_MAX - URGENCY_RANGE_MIN)) * 100;
-	const maxPercent =
-		((max - URGENCY_RANGE_MIN) / (URGENCY_RANGE_MAX - URGENCY_RANGE_MIN)) * 100;
-
-	function updateMin(rawValue: number) {
-		const nextMin = Math.min(rawValue, max);
-		onChange({ min: Number(nextMin.toFixed(1)), max });
-	}
-
-	function updateMax(rawValue: number) {
-		const nextMax = Math.max(rawValue, min);
-		onChange({ min, max: Number(nextMax.toFixed(1)) });
-	}
-
-	return (
-		<Popover>
-			<PopoverTrigger asChild>
-				<Button
-					type="button"
-					variant="outline"
-					size="sm"
-					disabled={disabled}
-					className="bg-background"
-					aria-label={`迫切值范围筛选，当前 ${min.toFixed(1)} 到 ${max.toFixed(1)}`}
-				>
-					迫切值 {min.toFixed(1)}-{max.toFixed(1)}
-					<ChevronDown className="size-4 opacity-50" aria-hidden="true" />
-				</Button>
-			</PopoverTrigger>
-			<PopoverContent align="end" className="w-[min(calc(100vw-2rem),20rem)]">
-				<div className="space-y-4">
-					<div className="flex items-start justify-between gap-3">
-						<div>
-							<p className="font-medium text-sm text-foreground">迫切值范围</p>
-							<p className="mt-1 text-muted-foreground text-xs">
-								拖动后 300ms 自动应用。
-							</p>
-						</div>
-						<Button
-							type="button"
-							variant="ghost"
-							size="sm"
-							disabled={!hasUrgencyFilter}
-							onClick={() =>
-								onChange({ min: URGENCY_RANGE_MIN, max: URGENCY_RANGE_MAX })
-							}
-						>
-							重置
-						</Button>
-					</div>
-					<div className="space-y-3">
-						<div className="flex items-center justify-between gap-3 text-sm">
-							<span className="text-muted-foreground">
-								下限 {min.toFixed(1)}
-							</span>
-							<span className="text-muted-foreground">
-								上限 {max.toFixed(1)}
-							</span>
-						</div>
-						<div className="relative h-8">
-							<div className="absolute top-1/2 right-0 left-0 h-1.5 -translate-y-1/2 rounded-full bg-border" />
-							<div
-								className="absolute top-1/2 h-1.5 -translate-y-1/2 rounded-full bg-primary"
-								style={{
-									left: `${minPercent}%`,
-									right: `${100 - maxPercent}%`,
-								}}
-							/>
-							<Label htmlFor="repo-urgency-min" className="sr-only">
-								迫切值下限
-							</Label>
-							<input
-								id="repo-urgency-min"
-								type="range"
-								min={URGENCY_RANGE_MIN}
-								max={URGENCY_RANGE_MAX}
-								step={URGENCY_RANGE_STEP}
-								value={min}
-								disabled={disabled}
-								onChange={(event) => updateMin(Number(event.target.value))}
-								className="pointer-events-none absolute inset-x-0 top-1/2 z-20 h-8 w-full -translate-y-1/2 appearance-none bg-transparent accent-primary [--thumb-size:1rem] [&::-moz-range-thumb]:pointer-events-auto [&::-moz-range-thumb]:size-[var(--thumb-size)] [&::-moz-range-thumb]:appearance-none [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:border-2 [&::-moz-range-thumb]:border-card [&::-moz-range-thumb]:bg-primary [&::-moz-range-thumb]:shadow-sm [&::-moz-range-track]:appearance-none [&::-moz-range-track]:bg-transparent [&::-webkit-slider-runnable-track]:appearance-none [&::-webkit-slider-runnable-track]:bg-transparent [&::-webkit-slider-thumb]:pointer-events-auto [&::-webkit-slider-thumb]:size-[var(--thumb-size)] [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:border-2 [&::-webkit-slider-thumb]:border-card [&::-webkit-slider-thumb]:bg-primary [&::-webkit-slider-thumb]:shadow-sm"
-							/>
-							<Label htmlFor="repo-urgency-max" className="sr-only">
-								迫切值上限
-							</Label>
-							<input
-								id="repo-urgency-max"
-								type="range"
-								min={URGENCY_RANGE_MIN}
-								max={URGENCY_RANGE_MAX}
-								step={URGENCY_RANGE_STEP}
-								value={max}
-								disabled={disabled}
-								onChange={(event) => updateMax(Number(event.target.value))}
-								className="pointer-events-none absolute inset-x-0 top-1/2 z-10 h-8 w-full -translate-y-1/2 appearance-none bg-transparent accent-primary [--thumb-size:1rem] [&::-moz-range-thumb]:pointer-events-auto [&::-moz-range-thumb]:size-[var(--thumb-size)] [&::-moz-range-thumb]:appearance-none [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:border-2 [&::-moz-range-thumb]:border-card [&::-moz-range-thumb]:bg-primary [&::-moz-range-thumb]:shadow-sm [&::-moz-range-track]:appearance-none [&::-moz-range-track]:bg-transparent [&::-webkit-slider-runnable-track]:appearance-none [&::-webkit-slider-runnable-track]:bg-transparent [&::-webkit-slider-thumb]:pointer-events-auto [&::-webkit-slider-thumb]:size-[var(--thumb-size)] [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:border-2 [&::-webkit-slider-thumb]:border-card [&::-webkit-slider-thumb]:bg-primary [&::-webkit-slider-thumb]:shadow-sm"
-							/>
-						</div>
-					</div>
-				</div>
-			</PopoverContent>
-		</Popover>
 	);
 }
 
@@ -838,7 +565,6 @@ export function AdminRepoGovernance() {
 			setAppliedFilters({
 				...draftFilters,
 				query: draftFilters.query.trim(),
-				targetWindows: normalizeTargetWindows(draftFilters.targetWindows),
 			});
 		}, LIST_FILTER_DEBOUNCE_MS);
 
@@ -889,22 +615,10 @@ export function AdminRepoGovernance() {
 		const nextFilters = {
 			...draftFilters,
 			query: draftFilters.query.trim(),
-			targetWindows: normalizeTargetWindows(draftFilters.targetWindows),
 		};
 		setPage(1);
 		setDraftFilters(nextFilters);
 		setAppliedFilters(nextFilters);
-	}
-
-	function onOpenBudgetSettings() {
-		try {
-			window.sessionStorage.setItem(
-				ADMIN_SUBSCRIPTION_SETTINGS_AUTO_OPEN_SESSION_KEY,
-				"1",
-			);
-		} catch {
-			// ignore storage failures; route jump still works
-		}
 	}
 
 	const listSurface = useListSurfaceState({
@@ -923,35 +637,11 @@ export function AdminRepoGovernance() {
 					<CardTitle>仓库刷新治理</CardTitle>
 				</CardHeader>
 				<CardContent className="space-y-4">
-					<div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
-						<p className="max-w-3xl text-muted-foreground text-sm leading-6">
-							这里展示有效关注池、系统预算、闭环批次和仓库老化。系统窗口是按排序和预算推导的软目标；交互刷新只代表实际新鲜度，系统尝试单独结算闭环。
-						</p>
-						<Button
-							type="button"
-							variant="outline"
-							size="icon"
-							className="border-border/70 bg-background/75 self-start"
-							asChild
-						>
-							<InternalLink
-								href={ADMIN_JOBS_SUBSCRIPTIONS_PATH}
-								to={ADMIN_JOBS_SUBSCRIPTIONS_PATH}
-								onClick={onOpenBudgetSettings}
-								aria-label={`打开订阅同步设置，当前系统预算 ${
-									overview?.settings.repo_refresh_system_budget_per_window ??
-									"-"
-								} / ${overview?.settings.sync_auto_fetch_interval_minutes ?? "-"} 分钟`}
-								title={`系统预算 ${
-									overview?.settings.repo_refresh_system_budget_per_window ??
-									"-"
-								} / ${overview?.settings.sync_auto_fetch_interval_minutes ?? "-"} 分钟`}
-							>
-								<Settings2 />
-								<span className="sr-only">打开订阅同步设置</span>
-							</InternalLink>
-						</Button>
-					</div>
+					<p className="max-w-3xl text-muted-foreground text-sm leading-6">
+						这里展示账号级 Release
+						同步实际刷新的仓库池、老化分布与覆盖率。颜色看每个仓库最近一次成功刷新的时间；上次尝试失败以角标和明细
+						badge 暴露。
+					</p>
 
 					{overviewError ? (
 						<ErrorPanel
@@ -969,7 +659,7 @@ export function AdminRepoGovernance() {
 							loading={overviewLoading && !overview}
 						/>
 						<OverviewMetricCard
-							label="压力值"
+							label="平均压力（老化倍数）"
 							value={
 								overview
 									? formatPressure(overview.summary.pressure_windows)
@@ -978,10 +668,8 @@ export function AdminRepoGovernance() {
 							loading={overviewLoading && !overview}
 						/>
 						<OverviewMetricCard
-							label="上次全量闭环"
-							value={formatDateTime(
-								overview?.summary.last_full_cycle_completed_at,
-							)}
+							label="最近账号同步"
+							value={formatDateTime(overview?.summary.last_account_sync_at)}
 							loading={overviewLoading && !overview}
 						/>
 					</div>
@@ -994,29 +682,18 @@ export function AdminRepoGovernance() {
 									id="repo-governance-grid-summary"
 									className="text-muted-foreground text-xs leading-5"
 								>
-									颜色看实际刷新时间；W* 看系统软目标窗口；系统尝试看本轮 system
-									账本；迫切值大于 1 表示已超出软目标。
+									颜色看每个仓库最近一次成功刷新的时间；角标表示上次尝试失败。方块顺序按治理优先级排列。
 								</p>
 								<p className="sr-only">{gridSummary.sentence}</p>
 							</div>
-							<div className="rounded-xl border border-border/70 bg-background/75 px-3 py-2 text-xs">
-								<p className="text-muted-foreground">
-									当前闭环批次：{overview?.cycle.active_cycle_id ?? "-"}
-								</p>
-								<p className="mt-1 text-muted-foreground">
-									进度 {overview?.cycle.active_cycle_completed_count ?? 0}/
-									{overview?.cycle.active_cycle_repo_count ?? 0} · 开始于{" "}
-									{formatDateTime(overview?.cycle.active_cycle_started_at)}
-								</p>
-								<p className="mt-1 text-muted-foreground">
-									活动窗口 {overview?.cycle.active_cycle_window_minutes ?? "-"}{" "}
-									分钟 · 预算{" "}
-									{overview?.cycle.active_cycle_window_budget ?? "-"} ·
-									当前选择窗口{" "}
-									{overview?.cycle.active_cycle_last_selection_window_index ??
-										"-"}
-								</p>
-							</div>
+							<p className="rounded-xl border border-border/70 bg-background/75 px-3 py-2 text-xs text-muted-foreground">
+								账号同步周期 {overview?.account_sync.interval_minutes ?? "-"}{" "}
+								分钟 · 活跃用户 {overview?.account_sync.active_users ?? "-"} ·
+								运行中 {overview?.account_sync.running ?? "-"} · 覆盖{" "}
+								{overview
+									? `${Math.round(overview.account_sync.coverage_ratio * 100)}%`
+									: "-"}
+							</p>
 						</div>
 
 						{overviewLoading && !overview ? (
@@ -1097,29 +774,6 @@ export function AdminRepoGovernance() {
 									setDraftFilters((current) => ({ ...current, aging }))
 								}
 							/>
-							<TargetWindowFilter
-								options={list?.target_window_options ?? []}
-								selected={draftFilters.targetWindows}
-								disabled={listLoading && !list}
-								onChange={(targetWindows) =>
-									setDraftFilters((current) => ({
-										...current,
-										targetWindows,
-									}))
-								}
-							/>
-							<UrgencyRangeFilter
-								min={draftFilters.urgencyMin}
-								max={draftFilters.urgencyMax}
-								disabled={listLoading && !list}
-								onChange={(range) =>
-									setDraftFilters((current) => ({
-										...current,
-										urgencyMin: range.min,
-										urgencyMax: range.max,
-									}))
-								}
-							/>
 						</div>
 					</div>
 					<ListSurfaceShell
@@ -1129,7 +783,7 @@ export function AdminRepoGovernance() {
 					>
 						<div className="flex flex-wrap items-center justify-between gap-2 text-xs">
 							<p className="text-muted-foreground">
-								先看排序、目标窗口和迫切值，再补充实际刷新时间。
+								先看老化与上次尝试结果，再回到活动图确认分布。
 							</p>
 							{listSurface.showRefreshing ? (
 								<ListRefreshingNotice label="仓库明细更新中..." />

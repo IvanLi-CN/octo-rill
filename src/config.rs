@@ -6,10 +6,63 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use axum::http::HeaderValue;
 use url::Url;
 
 use crate::crypto::EncryptionKey;
 use crate::observability::LoggingThresholds;
+
+/// Default browser origins allowed to read the anonymous metrics endpoint.
+const DEFAULT_PUBLIC_METRICS_CORS_ORIGINS: &[&str] =
+    &["https://ivanli.cc", "http://127.0.0.1:12620"];
+
+/// Origins from `OCTORILL_PUBLIC_METRICS_CORS_ORIGINS`.
+///
+/// The public metrics route keeps its own allowlist because it must never
+/// inherit the credential CORS policy of the authenticated API.
+pub(crate) fn public_metrics_cors_origins_from_env() -> Result<Vec<HeaderValue>> {
+    let raw = env::var("OCTORILL_PUBLIC_METRICS_CORS_ORIGINS").ok();
+    parse_public_metrics_cors_origins(raw.as_deref())
+}
+
+fn parse_public_metrics_cors_origins(raw: Option<&str>) -> Result<Vec<HeaderValue>> {
+    let configured = raw.map(str::trim).filter(|value| !value.is_empty());
+    let entries: Vec<String> = match configured {
+        Some(value) => value
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        None => DEFAULT_PUBLIC_METRICS_CORS_ORIGINS
+            .iter()
+            .map(|origin| (*origin).to_owned())
+            .collect(),
+    };
+
+    entries
+        .into_iter()
+        .map(|entry| {
+            let url = Url::parse(&entry).with_context(|| {
+                format!("invalid OCTORILL_PUBLIC_METRICS_CORS_ORIGINS entry '{entry}'")
+            })?;
+            let bare_origin = matches!(url.scheme(), "http" | "https")
+                && !url.cannot_be_a_base()
+                && (url.path().is_empty() || url.path() == "/")
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && url.username().is_empty()
+                && url.password().is_none();
+            if !bare_origin {
+                anyhow::bail!(
+                    "invalid OCTORILL_PUBLIC_METRICS_CORS_ORIGINS entry '{entry}': expected a bare http(s) origin"
+                );
+            }
+            HeaderValue::from_str(&url.origin().ascii_serialization())
+                .with_context(|| format!("invalid CORS origin '{entry}'"))
+        })
+        .collect()
+}
 
 fn ensure_trailing_slash(mut url: Url) -> Url {
     if !url.path().ends_with('/') {
@@ -475,6 +528,48 @@ mod tests {
         let config = AppConfig::from_env().expect("build config");
 
         assert_eq!(config.ai_max_concurrency, 1);
+    }
+
+    #[test]
+    fn public_metrics_cors_origins_default_to_the_documented_pair() {
+        let origins = parse_public_metrics_cors_origins(None).expect("default origins");
+        let origins: Vec<&str> = origins
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect();
+        assert_eq!(origins, vec!["https://ivanli.cc", "http://127.0.0.1:12620"]);
+    }
+
+    #[test]
+    fn public_metrics_cors_origins_accept_a_comma_separated_allowlist() {
+        let origins = parse_public_metrics_cors_origins(Some(
+            " https://app.example.com , http://127.0.0.1:12620 ",
+        ))
+        .expect("parsed origins");
+        let origins: Vec<&str> = origins
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect();
+        assert_eq!(
+            origins,
+            vec!["https://app.example.com", "http://127.0.0.1:12620"]
+        );
+    }
+
+    #[test]
+    fn public_metrics_cors_origins_reject_paths_credentials_and_wildcards() {
+        for raw in [
+            "https://app.example.com/path",
+            "https://app.example.com?query=1",
+            "https://user:secret@app.example.com",
+            "*",
+            "ftp://app.example.com",
+        ] {
+            assert!(
+                parse_public_metrics_cors_origins(Some(raw)).is_err(),
+                "{raw} must be rejected"
+            );
+        }
     }
 
     #[test]

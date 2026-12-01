@@ -1,72 +1,46 @@
-# 实现状态（仓库刷新治理页与预算调度收敛）
+# 实现状态（仓库治理页与账号级同步观测）
 
 ## 当前状态
 
 - Lifecycle: active
-- Implementation: 已交付
+- Implementation: 账本、读模型、页面、暂停恢复语义、管理员筛选、运行时设置 PATCH 与 Dashboard 自适应新鲜度审计均已落地；退役表与预算字段已由 `0025` 删除
 - Created: 2026-06-29
-- Last: 2026-08-10
-- Summary: 已交付；effective repo pool、按订阅同步间隔冻结的 budgeted governance snapshots、attempt-based system cycle ledger、chunked governance rebuild、`/admin/repos` 独立治理页、闲置账号暂停与自助恢复、Dashboard Release 自适应新鲜度与任务审计、预算编辑收口到订阅同步设置弹窗、仓库明细目标窗口/迫切值筛选、带主题模式切换的暂停恢复页、策略帮助与移动弹窗适配、Storybook 和 build validation 已完成
+- Last: 2026-12-01
 - Spec: [SPEC.md](./SPEC.md)
 - History: [HISTORY.md](./HISTORY.md)
 
-## Active initiative
+## 运行时归属
 
-- Integration branch: `prd/repo-refresh-governance`
-- Account suspension: `users.paused_at`、03:15 时区维护与 missed-run recovery 已交付；暂停会话通过 `GET /api/me` 读取状态并从 `/account/paused` 自助恢复，业务 API、API key、后台候选池和有效关注池均排除暂停账号。
-- Governance retention: active-cycle reconciliation excludes completed history; completed member rows are pruned in best-effort 500-row transactions under a SQLite-persisted, shared 50000-row-per-minute budget while cycle summaries remain queryable.
-- Existing production databases require a separately approved maintenance window before converting to incremental auto-vacuum with a full `VACUUM`.
-- Migration `0076_subscription_governance_window.sql` adds `window_minutes`, `last_selection_window_index`, and `sync_auto_fetch_effective_at`; existing cycles backfill `window_minutes=10` and preserve their prior selection index, while tasks, members, and watchers remain untouched.
+- 运行时权威存储是 PostgreSQL（ADR 0023）；本主题的读面只能读取 `public` schema 下的池表、逐仓账本、`repo_release_watchers`、`admin_runtime_settings` 与 `job_tasks`。
+- `repo_refresh_governance_snapshots`、`repo_refresh_governance_cycles`、`repo_refresh_governance_cycle_members`、`repo_refresh_governance_retention_state` 与 `admin_runtime_settings.repo_refresh_system_budget_per_window` 已由 `migrations_pg/0025_drop_repo_refresh_governance.sql` 删除；读模型与页面 MUST NOT 再引用退役键。
 
-## 实现里程碑
+## 覆盖表
 
-- [x] M1: schema / runtime config / governance snapshot tables
-- [x] M2: system budgeted repo selection and cycle tracking
-- [x] M3: `/api/admin/repos/overview` and `/api/admin/repos`
-- [x] M4: `/api/admin/users` `repo_total` effective-pool semantics
-- [x] M5: `/admin/repos` route, nav entry, budget entry hint, summary, activity grid, detail list
-- [x] M6: Storybook fallback and owner-facing visual evidence
-- [x] M7: final frontend build / storybook / e2e validation sweep
-- [x] M8: system attempt ledger, failure recording, and active cycle reconciliation
-- [x] M9: governance rebuild 分阶段 chunked writer，避免大候选池与 cycle member reconciliation 长时间占用 SQLite writer。
-- [x] M10: completed-cycle member retention uses active-only queries, short best-effort deletes, and a restart-safe shared budget; new databases configure incremental auto-vacuum without scheduling a production full `VACUUM`.
-- [x] M11: inactive account suspension: schema、daily maintenance、paused access guards、self-service resume、eligible-pool exclusions、admin filters、stable UI demo、浅色/深色 Storybook states and approved visual evidence.
-- [x] M12: Dashboard 手动全量同步在 Release 阶段冻结 `latest / balanced / capacity` 新鲜度策略，按有效仓库规模、共享快照与实时压力逐仓决定抓取或复用；审计结果写入 watcher、任务结果与 progress event，并由管理员详情摘要与分页接口展示。
+| Requirement | Intended implementation surface | Status |
+| --- | --- | --- |
+| REQ-RRG-001 | 刷新池派生查询（`user_release_visible_repos`，排除 disabled/paused） | implemented；`postgres_repo_governance::load_pool` |
+| REQ-RRG-002 | 治理优先级窗口函数 | implemented；同一条 CTE 的 `ROW_NUMBER()` |
+| REQ-RRG-003 | `ReleasesExecutor` 与 `RepoReleaseRefreshExecutor` 共用 `repo_release_sync_state` upsert | implemented；`postgres_repo_sync_ledger` 为唯一写入方 |
+| REQ-RRG-004 | 老化分桶、压力与覆盖率派生 | implemented；`postgres_repo_governance::{govern,stats}` + 单元测试 |
+| REQ-RRG-005 | `GET /api/admin/repos/overview` | implemented；summary / account_sync / grid_cells |
+| REQ-RRG-006 | `GET /api/admin/repos` | implemented；query + aging，缺失优先排序 |
+| REQ-RRG-007 | `/admin/repos` 页面 | partial；三卡、账号同步说明、活动图与明细已实现，新读面的 1440x900 与窄视口视觉证据待补 |
+| REQ-RRG-008 | 暂停账号维护与 `/account/paused` 恢复 | implemented；维护任务、恢复接口与 enabled/paused/disabled 筛选均已实现，恢复先提交再入队，入队失败返回 `access_sync_enqueue_failed` 且不撤销恢复 |
+| REQ-RRG-009 | 读路径不触碰上游、账本缺行为 `missing` | implemented；只读本地表，无账本行即 `missing` |
+| REQ-RRG-010 | Dashboard 自适应新鲜度审计 | implemented；`POST /api/sync/all?return_mode=task_id` 创建带标记的 `sync.access_refresh`；Release 阶段冻结时刻、有效仓库数、Release 队列、并发、活跃 Dashboard 任务与策略档位，按固定矩阵逐仓计算 1–30 分钟窗口并只由压力放宽；`postgres_release_freshness` 写 pending/终态 watcher 与共享 work item 槽位，任务结果与 `release_freshness_assessed` 事件携带审计摘要；管理员明细接口的 `items`、`status_counts` 与 `pending/succeeded/failed/deferred` 白名单读取这些行；延后仓库仍只记延后，不写账本 |
 
-## 本轮收口
+## 当前已知缺陷
 
-- `/admin/repos` 补齐概览/明细分离的 loading 与 error 状态，避免单一请求失败污染整页反馈。
-- 活动图新增屏幕阅读器等价摘要与颜色图例，同时把页面与格子颜色迁回 token / dark-mode-safe 语义色。
-- 预算入口从静态提示改为真实 CTA：跳转到任务中心订阅同步页签并自动展开“订阅同步设置”弹窗。
-- “订阅同步设置”弹窗统一系统预算术语，将标题、Dashboard 新鲜度与链路用时帮助按钮收紧为 32px 可访问点击区；新鲜度提示以高层文案说明三档策略、1–30 分钟边界与压力约束，移动端以视口高度上限和内部滚动保留完整弹窗入口。
-- 治理页文案收口到中文优先表达，补充“颜色 / 目标窗口 / 迫切值”解码说明，并把仓库明细改成以排序、目标窗口与迫切值为先的比较型信息结构。
+- 页面每次请求会加载整张刷新池（当前约 850 行）在内存中排序与分页；池规模显著增长前可接受，但需重新评估。
 
-## Attempt 账本收口
+## 验证命令
 
-- `repo_refresh_governance_snapshots` 记录 `system_last_attempt_at/status/error`，用于区分 system 最近尝试、system 最近成功与实际刷新新鲜度。
-- `repo_refresh_governance_cycle_members` 记录 `attempt_status/error`，cycle member 在本轮 system 选中后只要对应 release work item 到达 `succeeded` 或 `failed` 终态即完成；成功才更新 `system_last_success_at`。
-- release work item 成功、失败、deadline/recovery 失败都会调用同一 governance attempt 记录路径；interactive demand 复用或提升 system 已选中的 work item 时，不会吞掉 system selection credit。
-- 治理快照重建会 reconciliation 历史 active cycle：只补结算 system 选中时间之后的终态 work item，避免选中前的旧成功误完成当前轮。
-- 治理快照重建分为 stale cleanup、snapshot upsert chunks、member reconciliation chunks、snapshot completion 与 cycle reconciliation 阶段；snapshot/member chunk size 固定为 500，并在 tracing 中记录 chunk count 与最大 chunk elapsed。
-- `/api/admin/repos` 与 `/admin/repos` 返回并展示 system attempt 状态；活动图保留实际新鲜度颜色，同时用失败角标和明细 badge 解释 system 尝试结果。
+- `cargo test --locked --bin octo-rill postgres_tasks`
+- `TEST_PG_TASKS_URL=… cargo test --locked --bin octo-rill postgres_tasks -- --ignored`
+- `bash scripts/pg_seed_suite.sh`（含 `pg_seed_admin_governance_test.py`；需要可用的 PostgreSQL）
+- `cd web && bun run lint && bun run build`
+- `bun --no-install "$LOOMHELM_TOOLKIT_ROOT/skills/bin/spec_contract_check.ts" --path docs/specs/repo-refresh-governance/SPEC.md`（需先把 `LOOMHELM_TOOLKIT_ROOT` 指向 skill 工具根；本仓库不含该脚本）
 
-## 闲置账号暂停收口
+## Remaining Gaps
 
-- `users.paused_at` 记录暂停时刻；每日 03:15 使用应用默认时区幂等标记连续 30 天未活动账号，并在重启后补跑当天遗漏轮次。
-- 认证层保留暂停会话；`GET /api/me` 直接返回有效账号状态和 `paused_at`，不触发访问同步、业务副作用或活动时间写入。业务 API 与 API key 一律返回 `account_paused`。
-- `/account/paused` 通过 `POST /api/me/resume` 自助恢复，展示恢复、排队、SSE 同步、完成和入队失败重试状态；页面复用应用画布并保留浅色、深色、跟随系统主题控件。恢复写入先于同步入队，入队失败不会回滚账号恢复。
-- 有效关注池、订阅同步、发布候选、brief backfill、AI 历史与翻译重试候选，以及用户任务执行入口均排除暂停账号；翻译批次的新认领、旧批次回收和执行前检查同样排除暂停账号，暂停前已排队的暂停项会重新等待恢复而不阻塞同批活跃项。管理员可按 enabled、paused、disabled 查看有效状态。
-
-## 明细筛选收口
-
-- 仓库明细列表新增服务端全量筛选：`target_windows` 多选、`urgency_min` / `urgency_max` 范围、真实目标窗口 options；前端搜索、老化、窗口与迫切值筛选统一 300ms 防抖自动应用，并将 `全部 / 仅超 24 小时 / 仅未成功` 三个互斥状态收口为单个下拉选择。
-- 目标窗口与迫切值保留各自的筛选面板，并在触发按钮右侧展示下拉箭头，和状态下拉形成一致的筛选控件 affordance。
-
-## Dashboard Release 新鲜度收口
-
-- `POST /api/sync/all` 异步任务通过 `dashboard_adaptive_release_freshness` payload 标记启用动态策略；单项同步、系统订阅同步与旧 `sync.access_refresh` 任务保持既有 30 分钟语义。
-- Release 阶段开始时冻结评估时刻、策略档位、有效仓库集合、队列压力和活跃 Dashboard 任务数。窗口严格钳制在 1–30 分钟，压力只放宽窗口，不跳过有效仓库或拒绝同步。
-- `admin_runtime_settings.dashboard_release_freshness_profile` 只接受 `latest / balanced / capacity`，缺省为 `balanced`；共享快照缺失时按 1 人计算并保留 `snapshot_missing`。
-- `repo_release_watchers` 保存逐仓窗口、决策和评估 JSON；`result_json.release_freshness_assessment` 与 `release_freshness_assessed` 事件保存任务级汇总。管理员查询仅限 `sync.access_refresh`，沿用 watcher 生命周期清理。
-- 逐仓明细接口支持 `status` 白名单筛选（`pending` / `succeeded` / `failed` / `deferred`）并返回 `status_counts`；任务详情把 `deferred_repositories` 和延后 watcher 渲染为“已延后 / 预算延后”，并为筛选与渲染补 Storybook 交互与 Playwright E2E 覆盖。
-- `release.releases` 继续表示兼容总量；`current_run_releases`、抓取/写入/分页字段只统计本轮 work item，`reused_fresh_count` 与 `reused_running_count` 单独记录缓存和进行中任务复用。
+- 自适应审计的逐仓明细接口仍只服务于 `sync.access_refresh`；非 Dashboard 的 `sync.all` 任务保留共享 30 分钟缓存语义，不写 watcher。

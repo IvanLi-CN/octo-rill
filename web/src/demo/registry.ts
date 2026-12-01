@@ -286,7 +286,7 @@ export const DEMO_SCENES: DemoScene[] = [
 	{
 		id: "admin-repos-overview",
 		title: "Admin Repos",
-		description: "后台仓库刷新治理、预算和老化列表。",
+		description: "后台仓库刷新治理、账号同步覆盖与老化列表。",
 		path: "/admin/repos",
 		defaultPersona: "admin",
 		personas: ["admin"],

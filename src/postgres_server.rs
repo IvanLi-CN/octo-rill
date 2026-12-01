@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -12,7 +12,7 @@ use axum::{
     },
     routing::get,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures_util::stream;
 use oauth2::{AuthorizationCode, CsrfToken, Scope, TokenResponse};
 use serde::Deserialize;
@@ -63,6 +63,7 @@ pub(super) struct PostgresServerState {
 /// native PG implementation remains registered and fails closed explicitly.
 pub async fn serve_postgres(config: AppConfig) -> Result<()> {
     let metrics_config = crate::metrics::MetricsConfig::from_env()?;
+    let public_metrics_cors_origins = crate::config::public_metrics_cors_origins_from_env()?;
     let metrics = crate::metrics::install_global(Arc::new(crate::metrics::Metrics::new()));
     metrics.set_enabled(metrics_config.enabled);
 
@@ -393,7 +394,7 @@ pub async fn serve_postgres(config: AppConfig) -> Result<()> {
         )
         .route(
             "/api/admin/jobs/sync/runtime-config",
-            get(admin_sync_runtime_config),
+            get(admin_sync_runtime_config).patch(admin_patch_sync_runtime_config),
         )
         .route(
             "/api/admin/jobs/llm/status",
@@ -468,7 +469,6 @@ pub async fn serve_postgres(config: AppConfig) -> Result<()> {
             "/api/admin/jobs/subscriptions/runs",
             get(crate::postgres_admin_jobs::subscription_runs),
         )
-        .route("/api/public/metrics/v1/octo-rill", get(public_metrics))
         .route("/api/reaction-token/status", get(reaction_token_status))
         .route(
             "/api/reaction-token/check",
@@ -719,7 +719,21 @@ pub async fn serve_postgres(config: AppConfig) -> Result<()> {
         .on_request(())
         .on_response(())
         .on_failure(());
-    let app = app.layer(cors).layer(
+    // The anonymous metrics route is merged after the session layer and the
+    // credential CORS layer, so it inherits neither. Its own router supplies a
+    // GET-only CORS allowlist without credentials.
+    let public_metrics_service = Arc::new(
+        crate::postgres_public_metrics::PublicMetricsService::new(runtime.pool.clone()),
+    );
+    let public_metrics_worker =
+        crate::postgres_public_metrics::spawn_refresh_worker(public_metrics_service.clone());
+    let app = app
+        .layer(cors)
+        .merge(crate::postgres_public_metrics::router(
+            public_metrics_service,
+            public_metrics_cors_origins,
+        ));
+    let app = app.layer(
         ServiceBuilder::new()
             .layer(set_request_id)
             .layer(trace_layer)
@@ -784,11 +798,15 @@ pub async fn serve_postgres(config: AppConfig) -> Result<()> {
         }
     });
 
-    let serve_result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("PostgreSQL service exited");
+    let serve_result = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("PostgreSQL service exited");
     let _ = worker_shutdown.send(true);
+    public_metrics_worker.abort();
     heartbeat.abort();
     session_cleanup.abort();
     if let Ok(Err(error)) = worker.await {
@@ -1798,40 +1816,76 @@ async fn me_resume(
             axum::Json(json!({"code": "database_error"})),
         );
     }
+    if let Err(error) = tx.commit().await {
+        warn!(%error, "PostgreSQL account resume commit failed");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"code": "database_error"})),
+        );
+    }
+    // The recovery write is already durable: a failed enqueue must not undo it
+    // (REQ-RRG-008), so the sync request is a separate best-effort step.
+    match enqueue_resume_access_sync(&state.runtime.pool, &user_id, now).await {
+        Ok(task_id) => (
+            StatusCode::OK,
+            axum::Json(json!({
+                "status": "enabled",
+                "access_sync": {"task_id": task_id, "task_type": "sync.access_refresh", "event_path": null, "reason": "account_resumed"},
+                "sync_enqueue_error": null
+            })),
+        ),
+        Err(error) => {
+            warn!(%error, user_id = user_id.as_str(), "account resumed but access sync enqueue failed");
+            (
+                StatusCode::OK,
+                axum::Json(json!({
+                    "status": "enabled",
+                    "access_sync": {"task_id": null, "task_type": null, "event_path": null, "reason": "none"},
+                    "sync_enqueue_error": "access_sync_enqueue_failed"
+                })),
+            )
+        }
+    }
+}
+
+/// Queue one `sync.access_refresh` for a resumed account, reusing an in-flight one.
+///
+/// Runs after the recovery commit and never participates in that transaction, so
+/// an enqueue failure leaves the account enabled and the caller retries the sync.
+async fn enqueue_resume_access_sync(
+    pool: &sqlx::PgPool,
+    user_id: &str,
+    now: DateTime<Utc>,
+) -> sqlx::Result<String> {
+    if let Some(existing) = sqlx::query_scalar::<_, String>(
+        r#"
+        SELECT id
+        FROM public.job_tasks
+        WHERE task_type = 'sync.access_refresh'
+          AND status IN ('queued', 'running')
+          AND pg_input_is_valid(payload_json, 'jsonb')
+          AND payload_json::jsonb ->> 'user_id' = $1
+        ORDER BY created_at ASC, id ASC
+        LIMIT 1
+        "#,
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?
+    {
+        return Ok(existing);
+    }
     let task_id = local_id::generate_local_id();
-    let payload = json!({"user_id": user_id});
-    if let Err(error) = sqlx::query(
+    sqlx::query(
         "INSERT INTO public.job_tasks (id, task_type, status, source, requested_by, payload_json, created_at, updated_at) VALUES ($1, 'sync.access_refresh', 'queued', 'api.me_resume', $2, $3, $4, $4)",
     )
     .bind(&task_id)
-    .bind(&user_id)
-    .bind(payload.to_string())
+    .bind(user_id)
+    .bind(json!({"user_id": user_id}).to_string())
     .bind(now)
-    .execute(&mut *tx)
-    .await
-    {
-        warn!(%error, "PostgreSQL account resume task enqueue failed");
-        let _ = tx.rollback().await;
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(json!({"code": "database_error"})),
-        );
-    }
-    if let Err(error) = tx.commit().await {
-        warn!(%error, "PostgreSQL account resume transaction commit failed");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(json!({"code": "database_error"})),
-        );
-    }
-    (
-        StatusCode::OK,
-        axum::Json(json!({
-            "status": "enabled",
-            "access_sync": {"task_id": task_id, "task_type": "sync.access_refresh", "event_path": null, "reason": "account_resumed"},
-            "sync_enqueue_error": null
-        })),
-    )
+    .execute(pool)
+    .await?;
+    Ok(task_id)
 }
 
 #[derive(Debug, FromRow)]
@@ -2704,31 +2758,6 @@ async fn list_following_repos(
     )
 }
 
-async fn public_metrics(State(state): State<PostgresServerState>) -> impl IntoResponse {
-    let repositories = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(DISTINCT repo_full_name) FROM public.search_documents WHERE repo_full_name IS NOT NULL",
-    )
-    .fetch_one(&state.runtime.pool)
-    .await;
-    match repositories {
-        Ok(value) => (
-            StatusCode::OK,
-            axum::Json(json!({
-                "deduplicatedRepositories": {"value": value, "trend": []},
-                "pressure": {"value": 0.0, "trend": []},
-                "freshness": []
-            })),
-        ),
-        Err(error) => {
-            warn!(%error, "PostgreSQL public metrics query failed");
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                axum::Json(json!({"error": "metrics_unavailable"})),
-            )
-        }
-    }
-}
-
 #[derive(Debug, FromRow)]
 struct PgBriefRow {
     id: String,
@@ -2908,6 +2937,16 @@ async fn enqueue_sync_task(
     task_type: &str,
     source: &str,
 ) -> axum::response::Response {
+    enqueue_sync_task_with_payload(state, session, task_type, source, json!({})).await
+}
+
+async fn enqueue_sync_task_with_payload(
+    state: &PostgresServerState,
+    session: &Session,
+    task_type: &str,
+    source: &str,
+    extra: Value,
+) -> axum::response::Response {
     let Some(user_id) = session
         .get::<String>(SESSION_KEY_USER_ID)
         .await
@@ -2922,7 +2961,10 @@ async fn enqueue_sync_task(
     };
     let task_id = local_id::generate_local_id();
     let now = Utc::now();
-    let payload = json!({"user_id": user_id});
+    let mut payload = json!({"user_id": user_id});
+    if let (Value::Object(payload), Value::Object(extra)) = (&mut payload, extra) {
+        payload.extend(extra);
+    }
     match sqlx::query(
         "INSERT INTO public.job_tasks (id, task_type, status, source, requested_by, payload_json, created_at, updated_at) VALUES ($1, $2, 'queued', $3, $4, $5, $6, $6)",
     )
@@ -3077,6 +3119,9 @@ pub(super) async fn require_admin(
 struct AdminUsersQuery {
     page: Option<u32>,
     page_size: Option<u32>,
+    role: Option<String>,
+    status: Option<String>,
+    query: Option<String>,
 }
 
 async fn admin_users(
@@ -3090,19 +3135,104 @@ async fn admin_users(
     let page_size = query.page_size.unwrap_or(50).clamp(1, 100) as i64;
     let page = query.page.unwrap_or(1).max(1) as i64;
     let offset = (page - 1).saturating_mul(page_size);
-    let total = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM public.users")
+    let role = query.role.unwrap_or_else(|| "all".to_owned());
+    if !matches!(role.as_str(), "all" | "admin" | "user") {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"code": "bad_request", "message": "invalid role filter"})),
+        )
+            .into_response();
+    }
+    let status = query.status.unwrap_or_else(|| "all".to_owned());
+    if !matches!(status.as_str(), "all" | "enabled" | "paused" | "disabled") {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"code": "bad_request", "message": "invalid status filter"})),
+        )
+            .into_response();
+    }
+    let text = query.query.unwrap_or_default().trim().to_lowercase();
+    // Treat the term as a literal substring: `%`, `_` and `\` are escaped so
+    // they cannot widen or break the LIKE pattern.
+    let escaped = text
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let pattern = format!("%{escaped}%");
+    let filter = r#"
+        WHERE ($1 = '' OR lower(users.login) LIKE $2 ESCAPE '\' OR lower(COALESCE(users.name, '')) LIKE $2 ESCAPE '\' OR lower(COALESCE(users.email, '')) LIKE $2 ESCAPE '\')
+          AND ($3 = 'all' OR ($3 = 'admin' AND users.is_admin = 1) OR ($3 = 'user' AND users.is_admin = 0))
+          AND (
+            $4 = 'all'
+            OR ($4 = 'enabled' AND users.is_disabled = 0 AND users.paused_at IS NULL)
+            OR ($4 = 'paused' AND users.is_disabled = 0 AND users.paused_at IS NOT NULL)
+            OR ($4 = 'disabled' AND users.is_disabled = 1)
+          )
+    "#;
+    let total_sql = format!("SELECT COUNT(*)::bigint FROM public.users users {filter}");
+    let items_sql = format!(
+        r#"
+        WITH repo_totals AS (
+          SELECT source.user_id, COUNT(DISTINCT source.repo_id)::bigint AS repo_total
+          FROM (
+            SELECT sr.user_id, sr.repo_id
+            FROM public.starred_repos sr
+            JOIN public.users u ON u.id = sr.user_id
+            WHERE u.is_disabled = 0 AND u.paused_at IS NULL
+            UNION ALL
+            SELECT ob.user_id, ob.repo_id
+            FROM public.owned_repo_star_baselines ob
+            JOIN public.users u ON u.id = ob.user_id
+            WHERE u.is_disabled = 0 AND u.paused_at IS NULL AND u.include_own_releases <> 0
+          ) source
+          GROUP BY source.user_id
+        )
+        SELECT users.id, users.github_user_id, users.login, users.name, users.avatar_url,
+               users.email, users.is_admin, users.is_disabled, users.paused_at,
+               CASE WHEN users.is_disabled <> 0 THEN 'disabled'
+                    WHEN users.paused_at IS NOT NULL THEN 'paused'
+                    ELSE 'enabled' END AS account_status,
+               COALESCE(repo_totals.repo_total, 0)::bigint AS repo_total,
+               users.include_own_releases, users.last_active_at, users.created_at, users.updated_at
+        FROM public.users users
+        LEFT JOIN repo_totals ON repo_totals.user_id = users.id
+        {filter}
+        ORDER BY users.created_at ASC, users.id ASC
+        LIMIT $5 OFFSET $6
+        "#
+    );
+    let result = async {
+        let total = sqlx::query_scalar::<_, i64>(&total_sql)
+            .bind(&text)
+            .bind(&pattern)
+            .bind(&role)
+            .bind(&status)
+            .fetch_one(&state.runtime.pool)
+            .await?;
+        let rows = sqlx::query(&items_sql)
+            .bind(&text)
+            .bind(&pattern)
+            .bind(&role)
+            .bind(&status)
+            .bind(page_size)
+            .bind(offset)
+            .fetch_all(&state.runtime.pool)
+            .await?;
+        let admin_total = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*)::bigint FROM public.users WHERE is_admin = 1",
+        )
         .fetch_one(&state.runtime.pool)
-        .await;
-    let rows = sqlx::query(
-        "SELECT id, github_user_id, login, name, email, is_admin, is_disabled, paused_at, created_at, updated_at \
-         FROM public.users ORDER BY created_at DESC, id DESC LIMIT $1 OFFSET $2",
-    )
-    .bind(page_size)
-    .bind(offset)
-    .fetch_all(&state.runtime.pool)
+        .await?;
+        let active_admin_total = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*)::bigint FROM public.users WHERE is_admin = 1 AND is_disabled = 0 AND paused_at IS NULL",
+        )
+        .fetch_one(&state.runtime.pool)
+        .await?;
+        Ok::<_, sqlx::Error>((total, rows, admin_total, active_admin_total))
+    }
     .await;
-    match (total, rows) {
-        (Ok(total), Ok(rows)) => {
+    match result {
+        Ok((total, rows, admin_total, active_admin_total)) => {
             use sqlx::Row;
             let items = rows
                 .into_iter()
@@ -3112,10 +3242,15 @@ async fn admin_users(
                         "github_user_id": row.get::<Option<i64>, _>("github_user_id"),
                         "login": row.get::<Option<String>, _>("login"),
                         "name": row.get::<Option<String>, _>("name"),
+                        "avatar_url": row.get::<Option<String>, _>("avatar_url"),
                         "email": row.get::<Option<String>, _>("email"),
                         "is_admin": row.get::<i64, _>("is_admin") != 0,
                         "is_disabled": row.get::<i64, _>("is_disabled") != 0,
                         "paused_at": row.get::<Option<String>, _>("paused_at"),
+                        "account_status": row.get::<String, _>("account_status"),
+                        "repo_total": row.get::<i64, _>("repo_total"),
+                        "include_own_releases": row.get::<i64, _>("include_own_releases") != 0,
+                        "last_active_at": row.get::<Option<String>, _>("last_active_at"),
                         "created_at": row.get::<String, _>("created_at"),
                         "updated_at": row.get::<String, _>("updated_at"),
                     })
@@ -3123,13 +3258,17 @@ async fn admin_users(
                 .collect::<Vec<_>>();
             (
                 StatusCode::OK,
-                axum::Json(
-                    json!({"items": items, "page": page, "page_size": page_size, "total": total}),
-                ),
+                axum::Json(json!({
+                    "items": items,
+                    "page": page,
+                    "page_size": page_size,
+                    "total": total,
+                    "guard": {"admin_total": admin_total, "active_admin_total": active_admin_total},
+                })),
             )
                 .into_response()
         }
-        (Err(error), _) | (_, Err(error)) => {
+        Err(error) => {
             warn!(%error, "PostgreSQL admin users query failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -3569,8 +3708,31 @@ async fn sync_starred(
     enqueue_sync_task(&state, &session, "sync.starred", "api.sync.starred").await
 }
 
-async fn sync_all(State(state): State<PostgresServerState>, session: Session) -> impl IntoResponse {
-    enqueue_sync_task(&state, &session, "sync.all", "api.sync.all").await
+#[derive(Debug, Deserialize)]
+struct SyncAllQuery {
+    return_mode: Option<String>,
+}
+
+async fn sync_all(
+    State(state): State<PostgresServerState>,
+    session: Session,
+    Query(query): Query<SyncAllQuery>,
+) -> impl IntoResponse {
+    // Only the Dashboard's task-id mode opts into the adaptive Release
+    // freshness policy. Any other access refresh keeps the shared 30 minute
+    // cache window (REQ-RRG-010).
+    if query.return_mode.as_deref().map(str::trim) == Some("task_id") {
+        enqueue_sync_task_with_payload(
+            &state,
+            &session,
+            "sync.access_refresh",
+            "api.sync_all",
+            json!({"dashboard_adaptive_release_freshness": true}),
+        )
+        .await
+    } else {
+        enqueue_sync_task(&state, &session, "sync.all", "api.sync_all").await
+    }
 }
 
 async fn sync_releases(
@@ -4426,7 +4588,7 @@ async fn pg_sync_runtime_config(
     state: &PostgresServerState,
 ) -> Result<serde_json::Value, sqlx::Error> {
     use sqlx::Row;
-    let settings=sqlx::query_scalar::<_,serde_json::Value>("SELECT jsonb_build_object('sync_auto_fetch_interval_minutes',sync_auto_fetch_interval_minutes,'sync_auto_fetch_effective_at',sync_auto_fetch_effective_at,'star_sync_delta_interval_minutes',star_sync_delta_interval_minutes,'star_sync_full_sweep_interval_minutes',star_sync_full_sweep_interval_minutes,'retry_recent_failures_interval_minutes',retry_recent_failures_interval_minutes,'repo_release_worker_concurrency',repo_release_worker_concurrency,'repo_refresh_system_budget_per_window',repo_refresh_system_budget_per_window,'dashboard_release_freshness_profile',dashboard_release_freshness_profile,'daily_brief_schedule_local_time',daily_brief_schedule_local_time) FROM public.admin_runtime_settings WHERE id=1").fetch_one(&state.runtime.pool).await?;
+    let settings=sqlx::query_scalar::<_,serde_json::Value>("SELECT jsonb_build_object('sync_auto_fetch_interval_minutes',sync_auto_fetch_interval_minutes,'sync_auto_fetch_effective_at',sync_auto_fetch_effective_at,'star_sync_delta_interval_minutes',star_sync_delta_interval_minutes,'star_sync_full_sweep_interval_minutes',star_sync_full_sweep_interval_minutes,'retry_recent_failures_interval_minutes',retry_recent_failures_interval_minutes,'repo_release_worker_concurrency',repo_release_worker_concurrency,'dashboard_release_freshness_profile',dashboard_release_freshness_profile,'daily_brief_schedule_local_time',daily_brief_schedule_local_time) FROM public.admin_runtime_settings WHERE id=1").fetch_one(&state.runtime.pool).await?;
     let sync_task_types = crate::admin_job_groups::scheduled_group_task_types("sync");
     let delta = sqlx::query_scalar::<_, Option<String>>(
         "SELECT MAX(finished_at)::text
@@ -4515,15 +4677,226 @@ async fn admin_sync_runtime_config(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct PgSyncRuntimePatch {
+    sync_auto_fetch_interval_minutes: Option<i64>,
+    star_sync_delta_interval_minutes: Option<i64>,
+    star_sync_full_sweep_interval_minutes: Option<i64>,
+    retry_recent_failures_interval_minutes: Option<i64>,
+    repo_release_worker_concurrency: Option<i64>,
+    dashboard_release_freshness_profile: Option<String>,
+    daily_brief_schedule_local_time: Option<String>,
+}
+
+async fn admin_patch_sync_runtime_config(
+    State(state): State<PostgresServerState>,
+    session: Session,
+    axum::Json(patch): axum::Json<PgSyncRuntimePatch>,
+) -> axum::response::Response {
+    if let Err(status) = require_admin(&state, &session).await {
+        return (status, Json(json!({"code":"admin_required"}))).into_response();
+    }
+    if patch.sync_auto_fetch_interval_minutes.is_none()
+        && patch.star_sync_delta_interval_minutes.is_none()
+        && patch.star_sync_full_sweep_interval_minutes.is_none()
+        && patch.retry_recent_failures_interval_minutes.is_none()
+        && patch.repo_release_worker_concurrency.is_none()
+        && patch.dashboard_release_freshness_profile.is_none()
+        && patch.daily_brief_schedule_local_time.is_none()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"code": "empty_patch"})),
+        )
+            .into_response();
+    }
+    let interval = patch
+        .sync_auto_fetch_interval_minutes
+        .map(crate::admin_runtime::normalize_sync_auto_fetch_interval_minutes);
+    let effective_at = interval.map(|value| {
+        crate::admin_runtime::next_sync_auto_fetch_effective_at(Utc::now(), value).to_rfc3339()
+    });
+    let star_delta = patch
+        .star_sync_delta_interval_minutes
+        .map(crate::admin_runtime::normalize_star_sync_delta_interval_minutes);
+    let star_sweep = patch
+        .star_sync_full_sweep_interval_minutes
+        .map(crate::admin_runtime::normalize_star_sync_full_sweep_interval_minutes);
+    let retry = patch
+        .retry_recent_failures_interval_minutes
+        .map(crate::admin_runtime::normalize_retry_recent_failures_interval_minutes);
+    let worker = patch.repo_release_worker_concurrency.map(|value| {
+        i64::try_from(crate::admin_runtime::normalize_repo_release_worker_concurrency(value))
+            .unwrap_or(1)
+    });
+    let profile = match patch.dashboard_release_freshness_profile.as_deref() {
+        None => None,
+        Some(value @ ("latest" | "balanced" | "capacity")) => Some(value.to_owned()),
+        Some(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"code": "bad_request", "message": "invalid freshness profile"})),
+            )
+                .into_response();
+        }
+    };
+    let local_time = match patch.daily_brief_schedule_local_time.as_deref() {
+        None => None,
+        Some(value) => {
+            if chrono::NaiveTime::parse_from_str(value, "%H:%M").is_err() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"code": "bad_request", "message": "invalid local time"})),
+                )
+                    .into_response();
+            }
+            Some(value.to_owned())
+        }
+    };
+    // Serialization and deadlock failures are retried inside a fresh
+    // transaction; exhausting them maps to the documented 503 contract.
+    let patch = SyncRuntimePatchValues {
+        interval,
+        effective_at: effective_at.as_deref(),
+        star_delta,
+        star_sweep,
+        retry,
+        worker,
+        profile: profile.as_deref(),
+        local_time: local_time.as_deref(),
+    };
+    let mut attempt = 0u8;
+    let settings = loop {
+        attempt += 1;
+        let outcome = apply_sync_runtime_patch(&state, &patch).await;
+        match outcome {
+            Ok(settings) => break settings,
+            Err(error) if attempt < 3 && is_retryable_pg_error(&error) => continue,
+            Err(error) if is_retryable_pg_error(&error) => {
+                warn!(%error, "PostgreSQL sync runtime patch lock contention");
+                let mut response = Json(json!({"code":"database_busy"})).into_response();
+                *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                response.headers_mut().insert(
+                    axum::http::header::RETRY_AFTER,
+                    HeaderValue::from_static("1"),
+                );
+                return response;
+            }
+            Err(error) => {
+                warn!(%error, "PostgreSQL sync runtime patch failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"code":"database_error"})),
+                )
+                    .into_response();
+            }
+        }
+    };
+    match pg_sync_runtime_config(&state).await {
+        Ok(mut body) => {
+            // Echo the settings this transaction wrote, so a concurrent PATCH
+            // cannot mix its values into this response.
+            if let (Some(object), Some(settings)) = (body.as_object_mut(), settings.as_object()) {
+                for (key, value) in settings {
+                    object.insert(key.clone(), value.clone());
+                }
+            }
+            Json(body).into_response()
+        }
+        Err(error) => {
+            warn!(%error, "PostgreSQL sync runtime read after patch failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"code":"database_error"})),
+            )
+                .into_response()
+        }
+    }
+}
+
+fn is_retryable_pg_error(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(|database| database.code())
+        .is_some_and(|code| matches!(code.as_ref(), "40001" | "40P01"))
+}
+
+struct SyncRuntimePatchValues<'a> {
+    interval: Option<i64>,
+    effective_at: Option<&'a str>,
+    star_delta: Option<i64>,
+    star_sweep: Option<i64>,
+    retry: Option<i64>,
+    worker: Option<i64>,
+    profile: Option<&'a str>,
+    local_time: Option<&'a str>,
+}
+
+async fn apply_sync_runtime_patch(
+    state: &PostgresServerState,
+    patch: &SyncRuntimePatchValues<'_>,
+) -> Result<serde_json::Value, sqlx::Error> {
+    use sqlx::Row;
+    let mut transaction = state.runtime.pool.begin().await?;
+    let SyncRuntimePatchValues {
+        interval,
+        effective_at,
+        star_delta,
+        star_sweep,
+        retry,
+        worker,
+        profile,
+        local_time,
+    } = *patch;
+    let row = sqlx::query(
+        r#"
+        UPDATE public.admin_runtime_settings
+        SET sync_auto_fetch_interval_minutes = COALESCE($1, sync_auto_fetch_interval_minutes),
+            sync_auto_fetch_effective_at = COALESCE($2::text, sync_auto_fetch_effective_at),
+            star_sync_delta_interval_minutes = COALESCE($3, star_sync_delta_interval_minutes),
+            star_sync_full_sweep_interval_minutes = COALESCE($4, star_sync_full_sweep_interval_minutes),
+            retry_recent_failures_interval_minutes = COALESCE($5, retry_recent_failures_interval_minutes),
+            repo_release_worker_concurrency = COALESCE($6, repo_release_worker_concurrency),
+            dashboard_release_freshness_profile = COALESCE($7::text, dashboard_release_freshness_profile),
+            daily_brief_schedule_local_time = COALESCE($8::text, daily_brief_schedule_local_time),
+            updated_at = $9
+        WHERE id = (SELECT id FROM public.admin_runtime_settings ORDER BY id LIMIT 1)
+        RETURNING jsonb_build_object(
+          'sync_auto_fetch_interval_minutes', sync_auto_fetch_interval_minutes,
+          'sync_auto_fetch_effective_at', sync_auto_fetch_effective_at,
+          'star_sync_delta_interval_minutes', star_sync_delta_interval_minutes,
+          'star_sync_full_sweep_interval_minutes', star_sync_full_sweep_interval_minutes,
+          'retry_recent_failures_interval_minutes', retry_recent_failures_interval_minutes,
+          'repo_release_worker_concurrency', repo_release_worker_concurrency,
+          'dashboard_release_freshness_profile', dashboard_release_freshness_profile,
+          'daily_brief_schedule_local_time', daily_brief_schedule_local_time
+        ) AS settings
+        "#,
+    )
+    .bind(interval)
+    .bind(effective_at)
+    .bind(star_delta)
+    .bind(star_sweep)
+    .bind(retry)
+    .bind(worker)
+    .bind(profile)
+    .bind(local_time)
+    .bind(Utc::now().to_rfc3339())
+    .fetch_optional(&mut *transaction)
+    .await?;
+    let settings = row
+        .map(|row| row.get::<serde_json::Value, _>("settings"))
+        .unwrap_or(serde_json::Value::Null);
+    transaction.commit().await?;
+    Ok(settings)
+}
+
 #[derive(Deserialize)]
 struct PgGovernanceQuery {
     page: Option<i64>,
     page_size: Option<i64>,
     query: Option<String>,
     aging: Option<String>,
-    target_windows: Option<String>,
-    urgency_min: Option<f64>,
-    urgency_max: Option<f64>,
 }
 async fn admin_repo_governance(
     State(state): State<PostgresServerState>,
@@ -4537,41 +4910,48 @@ async fn admin_repo_governance(
     let size = query.page_size.unwrap_or(100).clamp(1, 500);
     let text = query.query.unwrap_or_default().trim().to_lowercase();
     let aging = query.aging.unwrap_or_else(|| "all".to_owned());
-    let windows = query
-        .target_windows
-        .unwrap_or_default()
-        .split(',')
-        .filter(|v| !v.trim().is_empty())
-        .map(|v| v.trim().parse::<i64>())
-        .collect::<Result<Vec<_>, _>>();
-    let valid = query.urgency_min.is_none_or(|v| v.is_finite() && v >= 0.0)
-        && query.urgency_max.is_none_or(|v| v.is_finite() && v >= 0.0)
-        && !matches!((query.urgency_min,query.urgency_max),(Some(a),Some(b)) if a>b);
-    let windows = match windows {
-        Ok(w)
-            if w.iter().all(|v| *v > 0)
-                && valid
-                && matches!(aging.as_str(), "all" | "stale" | "missing") =>
-        {
-            w
-        }
-        _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"code":"bad_request","message":"invalid governance filter"})),
-            )
-                .into_response();
-        }
-    };
-    let result=async{
-        let filter=" WHERE ($1='' OR lower(repo_full_name) LIKE $2) AND ($3='all' OR ($3='stale' AND actual_last_success_at::timestamptz <= now()-interval '1 day') OR ($3='missing' AND actual_last_success_at IS NULL)) AND (cardinality($4::bigint[])=0 OR target_window=ANY($4)) AND ($5::float8 IS NULL OR urgency_score >= $5) AND ($6::float8 IS NULL OR urgency_score <= $6)";
-        let count=format!("SELECT COUNT(*) FROM public.repo_refresh_governance_snapshots {filter}");let pattern=format!("%{text}%");
-        let total=sqlx::query_scalar::<_,i64>(&count).bind(&text).bind(&pattern).bind(&aging).bind(&windows).bind(query.urgency_min).bind(query.urgency_max).fetch_one(&state.runtime.pool).await?;
-        let sql=format!("SELECT to_jsonb(item) FROM (SELECT repo_id,repo_full_name,watcher_user_count,watcher_repo_total_sum,cached_stargazer_count,priority_rank,target_window,target_interval_minutes,urgency_score,urgency_bucket,system_last_selected_at,system_last_success_at,system_last_attempt_at,system_last_attempt_status,system_last_attempt_error,actual_last_success_at,actual_last_success_source FROM public.repo_refresh_governance_snapshots {filter} ORDER BY urgency_score DESC,priority_rank,repo_id LIMIT $7 OFFSET $8) item");
-        let items=sqlx::query_scalar::<_,serde_json::Value>(&sql).bind(&text).bind(&pattern).bind(&aging).bind(&windows).bind(query.urgency_min).bind(query.urgency_max).bind(size).bind(page.saturating_sub(1).saturating_mul(size)).fetch_all(&state.runtime.pool).await?;
-        let options=sqlx::query_scalar::<_,serde_json::Value>("SELECT jsonb_build_object('target_window',target_window,'repo_count',COUNT(*)) FROM public.repo_refresh_governance_snapshots GROUP BY target_window ORDER BY target_window").fetch_all(&state.runtime.pool).await?;
-        Ok::<_,sqlx::Error>(json!({"items":items,"page":page,"page_size":size,"total":total,"target_window_options":options}))
-    }.await;
+    if !matches!(aging.as_str(), "all" | "stale" | "missing") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"code":"bad_request","message":"invalid governance filter"})),
+        )
+            .into_response();
+    }
+    let result = async {
+        let pool_rows = crate::postgres_repo_governance::load_pool(&state.runtime.pool).await?;
+        let mut repos = crate::postgres_repo_governance::govern(pool_rows, Utc::now());
+        repos.retain(|repo| {
+            (text.is_empty() || repo.repo_full_name.to_lowercase().contains(&text))
+                && match aging.as_str() {
+                    "stale" => repo.age_bucket == "stale",
+                    "missing" => repo.age_bucket == "missing",
+                    _ => true,
+                }
+        });
+        repos.sort_by(|left, right| {
+            left.age_minutes
+                .is_some()
+                .cmp(&right.age_minutes.is_some())
+                .then_with(|| {
+                    right
+                        .age_minutes
+                        .unwrap_or_default()
+                        .cmp(&left.age_minutes.unwrap_or_default())
+                })
+                .then_with(|| left.priority_rank.cmp(&right.priority_rank))
+                .then_with(|| left.repo_id.cmp(&right.repo_id))
+        });
+        let total = repos.len();
+        let offset =
+            usize::try_from(page.saturating_sub(1).saturating_mul(size)).unwrap_or(usize::MAX);
+        let items: Vec<_> = repos
+            .into_iter()
+            .skip(offset)
+            .take(usize::try_from(size).unwrap_or(0))
+            .collect();
+        Ok::<_, sqlx::Error>(json!({"items":items,"page":page,"page_size":size,"total":total}))
+    }
+    .await;
     match result {
         Ok(body) => Json(body).into_response(),
         Err(error) => {
@@ -4589,25 +4969,52 @@ async fn admin_repo_governance_overview(
     State(state): State<PostgresServerState>,
     session: Session,
 ) -> axum::response::Response {
-    use sqlx::Row;
     if let Err(status) = require_admin(&state, &session).await {
         return (status, Json(json!({"code":"admin_required"}))).into_response();
     }
-    let result=async{
-        let settings=pg_sync_runtime_config(&state).await?;
-        let budget=settings["repo_refresh_system_budget_per_window"].as_i64().unwrap_or(1).max(1);
-        let count=sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM public.repo_refresh_governance_snapshots").fetch_one(&state.runtime.pool).await?;
-        let pressure=sqlx::query_scalar::<_,f64>("SELECT COALESCE(SUM(GREATEST(0.0,LEAST(COALESCE(urgency_score,1),4.0)-1.0))/$1::float8,0) FROM public.repo_refresh_governance_snapshots").bind(budget as f64).fetch_one(&state.runtime.pool).await?;
-        let last=sqlx::query_scalar::<_,Option<String>>("SELECT completed_at FROM public.repo_refresh_governance_cycles WHERE status='completed' ORDER BY completed_at DESC,updated_at DESC LIMIT 1").fetch_optional(&state.runtime.pool).await?.flatten();
-        let cycle=sqlx::query_scalar::<_,serde_json::Value>("SELECT jsonb_build_object('active_cycle_id',id,'active_cycle_started_at',started_at,'active_cycle_repo_count',frozen_repo_count,'active_cycle_completed_count',completed_repo_count,'active_cycle_window_minutes',window_minutes,'active_cycle_window_budget',window_budget,'active_cycle_last_selection_window_index',last_selection_window_index) FROM public.repo_refresh_governance_cycles WHERE status='active' ORDER BY started_at DESC LIMIT 1").fetch_optional(&state.runtime.pool).await?.unwrap_or(json!({"active_cycle_id":null,"active_cycle_started_at":null,"active_cycle_repo_count":0,"active_cycle_completed_count":0,"active_cycle_window_minutes":null,"active_cycle_window_budget":null,"active_cycle_last_selection_window_index":null}));
-        let rows=sqlx::query("SELECT repo_id,actual_last_success_at,target_window,target_interval_minutes,urgency_score,system_last_attempt_status FROM public.repo_refresh_governance_snapshots ORDER BY priority_rank,repo_id").fetch_all(&state.runtime.pool).await?;
-        let cells=rows.into_iter().map(|r|{
-            let last:Option<String>=r.get("actual_last_success_at");let age=last.as_deref().and_then(|v|chrono::DateTime::parse_from_rfc3339(v).ok()).map(|t|Utc::now().signed_duration_since(t.with_timezone(&Utc)).num_minutes());
-            let bucket=match age{Some(v) if v<=30=>"fresh",Some(v) if v<=360=>"warm",Some(v) if v<=1440=>"aging",Some(_)=>"stale",None=>"unknown"};
-            json!({"repo_id":r.get::<i64,_>("repo_id"),"age_bucket":bucket,"band_label":format!("W{} · {} 分钟",r.get::<i64,_>("target_window"),r.get::<i64,_>("target_interval_minutes")),"urgency_score":r.get::<f64,_>("urgency_score"),"system_attempt_status":r.get::<Option<String>,_>("system_last_attempt_status")})
-        }).collect::<Vec<_>>();
-        Ok::<_,sqlx::Error>(json!({"summary":{"dedup_repo_count":count,"pressure_windows":pressure,"last_full_cycle_completed_at":last},"cycle":cycle,"settings":settings,"grid_cells":cells}))
-    }.await;
+    let result = async {
+        let interval =
+            crate::postgres_repo_governance::load_interval_minutes(&state.runtime.pool).await;
+        let pool_rows = crate::postgres_repo_governance::load_pool(&state.runtime.pool).await?;
+        let stats = crate::postgres_repo_governance::stats(
+            crate::postgres_repo_governance::govern(pool_rows, Utc::now()),
+            interval,
+        );
+        let active_users =
+            crate::postgres_repo_governance::active_user_count(&state.runtime.pool).await?;
+        let running =
+            crate::postgres_repo_governance::running_account_syncs(&state.runtime.pool).await?;
+        let last =
+            crate::postgres_repo_governance::last_account_sync_at(&state.runtime.pool).await?;
+        let cells = stats
+            .repos
+            .iter()
+            .map(|repo| {
+                json!({
+                    "repo_id":repo.repo_id,
+                    "age_bucket":repo.age_bucket,
+                    "age_minutes":repo.age_minutes,
+                    "last_attempt_status":repo.last_attempt_status,
+                })
+            })
+            .collect::<Vec<_>>();
+        let dedup_repo_count = stats.repos.len();
+        Ok::<_, sqlx::Error>(json!({
+            "summary":{
+                "dedup_repo_count":dedup_repo_count,
+                "pressure_windows":stats.pressure_windows,
+                "last_account_sync_at":last,
+            },
+            "account_sync":{
+                "interval_minutes":stats.interval_minutes,
+                "active_users":active_users,
+                "running":running,
+                "coverage_ratio":stats.coverage_ratio,
+            },
+            "grid_cells":cells,
+        }))
+    }
+    .await;
     match result {
         Ok(body) => Json(body).into_response(),
         Err(error) => {

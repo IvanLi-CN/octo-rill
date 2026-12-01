@@ -98,7 +98,7 @@ Notes:
 - `sync.access_refresh` and `sync.subscriptions` both use watchers to attach Release repo demand to shared work items. Star membership reconciliation is specified in [star-sync-reconciliation](../../star-sync-reconciliation/contracts/db.md).
 - Watchers are marked `succeeded` immediately when an existing fresh cache is reusable.
 
-## Historical tables
+## Live tables
 
 ### `admin_runtime_settings`
 
@@ -111,18 +111,11 @@ Additional global sync runtime setting:
 Notes:
 
 - Valid range is `1-120`.
-- The value controls global `sync.subscriptions` scheduler cadence.
-- The same value is the Release governance window length `N`; saves persist the next strictly-later UTC aligned boundary in `sync_auto_fetch_effective_at`.
+- The value controls the account-level release and notification sync cadence.
+- It is also the aging divisor on `/admin/repos`; saves persist the next strictly-later UTC aligned boundary in `sync_auto_fetch_effective_at`.
 - The setting is not user- or account-scoped. Star runtime settings are independent and live in [star-sync-reconciliation](../../star-sync-reconciliation/contracts/db.md).
 - `repo_release_worker_concurrency` valid range is `1-32`.
 - `repo_release_worker_concurrency` controls active shared repo release worker slots and must not affect scheduler cadence.
-
-### `repo_refresh_governance_cycles`
-
-- `window_minutes INTEGER NOT NULL DEFAULT 10` is the cycle's frozen `N`.
-- `window_budget INTEGER NOT NULL` is the cycle's frozen `B`.
-- `last_selection_window_index INTEGER NULL` is the atomic per-cycle/window selection gate.
-- Migration `0076_subscription_governance_window.sql` backfills existing cycles with `window_minutes=10` and `last_selection_window_index=window_index_started_at` without rewriting tasks, members, or watchers.
 
 ### `repo_release_sync_state`
 
@@ -144,14 +137,8 @@ Notes:
 
 - `etag` / `last_modified` are used for conditional release requests.
 - `304 Not Modified` updates `last_success_at` / `last_not_modified_at` and satisfies waiting watchers.
+- `last_success_at`, `last_attempt_at` and `last_error_text` drive the aging, pressure and coverage read model for `/admin/repos` and the public metrics API; deferrals write nothing here.
 - retryable timeout/network failures may set `backoff_until` so one slow repo does not consume repeated worker slots in the same short window.
-
-### `releases`
-
-Status:
-
-- retained for migration compatibility / historical data
-- no longer part of runtime read or write paths for Release visibility
 
 ### `job_tasks`
 
@@ -171,13 +158,26 @@ Notes:
 - `sync.access_refresh` remains observable through existing `job_tasks` / `job_task_events`.
 - Shared repo release fetching itself is stored in `repo_release_work_items`, not as additional `job_tasks`.
 
+## Retired tables
+
+### `repo_refresh_governance_*`
+
+Retired with [sqlite-runtime-retirement](../../sqlite-runtime-retirement/SPEC.md). `repo_refresh_governance_snapshots`, `repo_refresh_governance_cycles`, `repo_refresh_governance_cycle_members` and `repo_refresh_governance_retention_state` have neither reader nor writer in the PostgreSQL runtime; `migrations_pg/0025_drop_repo_refresh_governance.sql` drops them forward-only, so imported rows are no longer queryable. `/api/admin/repos` and the public metrics API derive the refresh pool and freshness from `user_release_visible_repos` and `repo_release_sync_state` above.
+
+### `releases`
+
+Status:
+
+- retained for migration compatibility / historical data
+- no longer part of runtime read or write paths for Release visibility
+
 ## Existing scheduler tables
 
 ### `scheduled_task_dispatch_state`
 
 Unchanged responsibility:
 
-- scheduler dedupe state for `sync.subscriptions`
+- scheduler dedupe state for the account-level release/notification sync bucket and the other scheduled lanes
 
 ### `sync_subscription_events`
 

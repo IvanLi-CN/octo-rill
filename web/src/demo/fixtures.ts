@@ -2307,7 +2307,6 @@ function buildAdminJobs(): DemoJobsModel {
 			},
 			retry_recent_failures_interval_minutes: 30,
 			repo_release_worker_concurrency: 6,
-			repo_refresh_system_budget_per_window: 800,
 			daily_brief_schedule_local_time: "06:00",
 			recent_sync_tasks: [
 				{
@@ -2466,17 +2465,12 @@ function buildAdminRepoGovernance(
 			watcher_repo_total_sum: 38,
 			cached_stargazer_count: 412,
 			priority_rank: 1,
-			target_window: 1,
-			target_interval_minutes: 10,
-			urgency_score: 2.4,
-			urgency_bucket: "due",
-			system_last_selected_at: NOW,
-			system_last_success_at: "2026-07-08T09:58:00+08:00",
-			system_last_attempt_at: NOW,
-			system_last_attempt_status: "succeeded",
-			system_last_attempt_error: null,
-			actual_last_success_at: "2026-07-08T10:00:00+08:00",
-			actual_last_success_source: "interactive",
+			age_minutes: 4,
+			age_bucket: "fresh",
+			last_success_at: "2026-07-08T10:00:00+08:00",
+			last_attempt_at: NOW,
+			last_attempt_status: "succeeded",
+			last_attempt_error: null,
 		},
 		{
 			repo_id: 2,
@@ -2485,47 +2479,36 @@ function buildAdminRepoGovernance(
 			watcher_repo_total_sum: 17,
 			cached_stargazer_count: 96,
 			priority_rank: 2,
-			target_window: 2,
-			target_interval_minutes: 30,
-			urgency_score: 1.2,
-			urgency_bucket: "warm",
-			system_last_selected_at: "2026-07-08T09:20:00+08:00",
-			system_last_success_at: null,
-			system_last_attempt_at: "2026-07-08T09:20:03+08:00",
-			system_last_attempt_status: "failed",
-			system_last_attempt_error: "upstream timeout",
-			actual_last_success_at: null,
-			actual_last_success_source: null,
+			age_minutes: 120,
+			age_bucket: "warm",
+			last_success_at: "2026-07-08T08:00:00+08:00",
+			last_attempt_at: "2026-07-08T09:20:03+08:00",
+			last_attempt_status: "failed",
+			last_attempt_error: "upstream timeout",
 		},
 	];
 
 	const gridCells: AdminRepoGovernanceOverviewResponse["grid_cells"] =
 		items.map((item) => ({
 			repo_id: item.repo_id,
-			age_bucket: item.repo_id === 1 ? "fresh" : "aging",
-			band_label: item.repo_id === 1 ? "W1 · 10 分钟" : "W2 · 30 分钟",
-			urgency_score: item.urgency_score,
-			system_attempt_status: item.system_last_attempt_status,
+			age_bucket: item.age_bucket,
+			age_minutes: item.age_minutes,
+			last_attempt_status: item.last_attempt_status,
 		}));
 
 	return {
 		overview: {
 			summary: {
 				dedup_repo_count: items.length,
-				pressure_windows: 1.8,
-				last_full_cycle_completed_at: "2026-07-08T09:10:00+08:00",
+				pressure_windows: 1.03,
+				last_account_sync_at: "2026-07-08T09:58:00+08:00",
 			},
-			cycle: {
-				active_cycle_id: "cycle-demo-01",
-				active_cycle_started_at: "2026-07-08T09:20:00+08:00",
-				active_cycle_repo_count: items.length,
-				active_cycle_completed_count: 1,
-				active_cycle_window_minutes: 10,
-				active_cycle_window_budget:
-					settings.repo_refresh_system_budget_per_window,
-				active_cycle_last_selection_window_index: 1,
+			account_sync: {
+				interval_minutes: settings.sync_auto_fetch_interval_minutes,
+				active_users: 2,
+				running: 0,
+				coverage_ratio: 1.0,
 			},
-			settings,
 			grid_cells: gridCells,
 		},
 		list: {
@@ -2533,10 +2516,6 @@ function buildAdminRepoGovernance(
 			page: 1,
 			page_size: 60,
 			total: items.length,
-			target_window_options: [
-				{ target_window: 1, repo_count: 1 },
-				{ target_window: 2, repo_count: 1 },
-			],
 		},
 	};
 }

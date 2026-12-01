@@ -485,7 +485,10 @@ function buildTaskDetailPageModel(
 		case "sync.access_refresh": {
 			const diagnostics = detail.diagnostics?.sync_access_refresh ?? null;
 			const starred = readObject(result, "starred");
-			const release = readObject(result, "release");
+			// The PostgreSQL composite writes the plural `releases` section; the
+			// singular `release` shape only survives in legacy SQLite results.
+			const release =
+				readObject(result, "releases") ?? readObject(result, "release");
 			const social = readObject(result, "social");
 			const notifications = readObject(result, "notifications");
 			return {
@@ -506,8 +509,9 @@ function buildTaskDetailPageModel(
 						"Release 仓库数",
 						diagnostics?.release_repos !== undefined
 							? `${diagnostics.release_repos}`
-							: readNumber(release, "repos") !== null
-								? `${readNumber(release, "repos")}`
+							: (readNumber(release, "repositories") ??
+										readNumber(release, "repos")) !== null
+								? `${readNumber(release, "repositories") ?? readNumber(release, "repos")}`
 								: null,
 					),
 					field(

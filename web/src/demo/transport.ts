@@ -3262,31 +3262,21 @@ export const demoHandlers = [
 		const url = new URL(request.url);
 		const query = (url.searchParams.get("query") ?? "").trim().toLowerCase();
 		const aging = url.searchParams.get("aging");
-		const targetWindows = new Set(
-			(url.searchParams.get("target_windows") ?? "")
-				.split(",")
-				.filter(Boolean)
-				.map((value) => Number(value)),
-		);
-		const urgencyMin = Number(url.searchParams.get("urgency_min") ?? "NaN");
 		const items = model.adminRepoGovernance.list.items.filter((item) => {
 			if (query && !item.repo_full_name.toLowerCase().includes(query))
 				return false;
-			if (targetWindows.size > 0 && !targetWindows.has(item.target_window)) {
-				return false;
-			}
-			if (Number.isFinite(urgencyMin) && item.urgency_score < urgencyMin) {
-				return false;
-			}
-			if (
-				aging === "missing" &&
-				item.system_last_attempt_status === "succeeded"
-			) {
-				return false;
-			}
-			if (aging === "stale" && item.urgency_bucket !== "stale") return false;
+			if (aging === "missing" && item.age_bucket !== "missing") return false;
+			if (aging === "stale" && item.age_bucket !== "stale") return false;
 			return true;
 		});
+		// Mirror the server's missing-first, oldest-first, priority-ascending order.
+		items.sort(
+			(left, right) =>
+				Number(left.age_minutes === null) -
+					Number(right.age_minutes === null) ||
+				(right.age_minutes ?? 0) - (left.age_minutes ?? 0) ||
+				left.priority_rank - right.priority_rank,
+		);
 		return json({
 			...model.adminRepoGovernance.list,
 			items,
@@ -3755,10 +3745,6 @@ export const demoHandlers = [
 					repo_release_worker_concurrency:
 						payload.repo_release_worker_concurrency ??
 						model.adminJobs.syncRuntimeConfig.repo_release_worker_concurrency,
-					repo_refresh_system_budget_per_window:
-						payload.repo_refresh_system_budget_per_window ??
-						model.adminJobs.syncRuntimeConfig
-							.repo_refresh_system_budget_per_window,
 					daily_brief_schedule_local_time:
 						payload.daily_brief_schedule_local_time ??
 						model.adminJobs.syncRuntimeConfig.daily_brief_schedule_local_time,

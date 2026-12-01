@@ -57,7 +57,7 @@ mod tests {
 
     #[test]
     fn postgres_migrator_has_an_independent_baseline() {
-        assert_eq!(MIGRATOR.iter().count(), 24);
+        assert_eq!(MIGRATOR.iter().count(), 25);
         assert_eq!(MIGRATOR.iter().next().expect("baseline").version, 1);
         let content = MIGRATOR
             .iter()
@@ -151,6 +151,43 @@ mod tests {
         assert!(polish_cursor.sql.contains("last_release_id"));
         assert!(polish_cursor.sql.contains("last_run_at"));
         assert!(polish_cursor.sql.contains("ON CONFLICT (id) DO NOTHING"));
+        let governance_retirement = MIGRATOR
+            .iter()
+            .find(|migration| migration.version == 25)
+            .expect("repo refresh governance retirement migration");
+        assert!(
+            governance_retirement
+                .sql
+                .contains("DROP TABLE IF EXISTS public.repo_refresh_governance_snapshots")
+        );
+        assert!(
+            governance_retirement
+                .sql
+                .contains("repo_refresh_system_budget_per_window")
+        );
+        for table in [
+            "repo_refresh_governance_snapshots",
+            "repo_refresh_governance_cycles",
+            "repo_refresh_governance_cycle_members",
+            "repo_refresh_governance_retention_state",
+        ] {
+            assert!(
+                governance_retirement
+                    .sql
+                    .contains(&format!("DROP TABLE IF EXISTS public.{table}")),
+                "missing drop for {table}"
+            );
+        }
+        assert!(
+            governance_retirement
+                .sql
+                .contains("ALTER TABLE public.admin_runtime_settings")
+        );
+        assert!(
+            governance_retirement
+                .sql
+                .contains("DROP COLUMN IF EXISTS repo_refresh_system_budget_per_window")
+        );
         let schema_convergence = MIGRATOR
             .iter()
             .find(|migration| migration.version == 23)

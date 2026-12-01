@@ -56,15 +56,17 @@ Response shape:
 
 Notes:
 
-- `sync_auto_fetch_interval_minutes` is global, admin-only, and clamped by validation to `1-120`, defaulting to `60`; it controls Release subscription/governance only. Star cadence is defined by [star-sync-reconciliation](../../star-sync-reconciliation/contracts/http-apis.md).
+- `sync_auto_fetch_interval_minutes` is global, admin-only, and clamped by validation to `1-120`, defaulting to `60`; it controls the account-level `sync.releases` and `sync.notifications` cadence and is the aging divisor on `/admin/repos`. Star cadence is defined by [star-sync-reconciliation](../../star-sync-reconciliation/contracts/http-apis.md).
 - `sync_auto_fetch_effective_at` is nullable when no pending interval change exists; otherwise it is the next strictly-later UTC epoch-aligned boundary.
 - `retry_recent_failures_interval_minutes` is global, admin-only, and clamped by validation to `1-120`, defaulting to `10`.
 - `repo_release_worker_concurrency` is global, admin-only, clamped by validation to `1-32`, and defaults to `5`.
-- `repo_release_worker_concurrency` controls active shared repo release worker slots only; it does not change `sync.subscriptions` scheduler cadence.
+- `repo_release_worker_concurrency` controls active shared repo release worker slots only; it does not change the account sync cadence.
 - `recent_sync_tasks` returns the newest five tasks in the current sync group (`sync.releases` and `sync.notifications` under the PostgreSQL runtime; `sync.subscriptions` in imported history is excluded). Skipped tasks are included and expose `skipped: true` so the settings list can label them.
 - `duration_ms` is `finished_at - created_at` for each listed task and `null` while the task has no `finished_at`.
 
 ## `PATCH /api/admin/jobs/sync/runtime-config`
+
+Status: the PostgreSQL runtime serves both `GET` and `PATCH` for this path; `PATCH` writes the submitted settings in one `UPDATE` and returns the same shape as `GET`.
 
 Request shape:
 
@@ -76,7 +78,7 @@ Request shape:
 }
 ```
 
-`sync_auto_fetch_interval_minutes` is optional. Omit it when changing retry, daily brief, webhook, worker, budget, or freshness settings so the pending subscription-sync effective time is preserved.
+`sync_auto_fetch_interval_minutes` is optional. Omit it when changing retry, daily brief, webhook, worker, or freshness settings so the pending sync effective time is preserved.
 
 Behavior:
 
@@ -84,9 +86,9 @@ Behavior:
 - When present, `sync_auto_fetch_interval_minutes` becomes effective only at the returned `sync_auto_fetch_effective_at` boundary; the scheduler does not catch up before it.
 - `retry_recent_failures_interval_minutes`, when present, must be between `1` and `120`.
 - `repo_release_worker_concurrency`, when present, must be between `1` and `32`.
-- All fields present in one PATCH are persisted atomically in one foreground SQLite write transaction; omitted fields remain unchanged, and a failed write leaves the entire patch unapplied.
-- The successful response's setting fields are read from that same transaction before commit, so the submitted values and `sync_auto_fetch_effective_at` cannot be replaced by or mixed with a concurrent PATCH.
-- If SQLite `BUSY/LOCKED` remains after writer coordinator retries, the response is HTTP `503` with `error.code = "database_busy"` and `Retry-After: 1`.
+- All fields present in one PATCH must be persisted atomically in one database transaction; omitted fields remain unchanged, and a failed write leaves the entire patch unapplied.
+- The successful response's setting fields are read from that same transaction, so the submitted values and `sync_auto_fetch_effective_at` cannot be mixed with a concurrent PATCH.
+- If lock contention on the settings row stays unresolved after bounded retries, the response is HTTP `503` with `error.code = "database_busy"` and `Retry-After: 1`.
 - The response uses the same shape as `GET /api/admin/jobs/sync/runtime-config`.
 - Task detail links reuse `GET /api/admin/jobs/realtime/{task_id}`.
 - Response shape matches the admin realtime task detail contract used by Admin Jobs.
@@ -125,7 +127,7 @@ Route behavior:
 - Shows one continuous run history from `GET /api/admin/jobs/subscriptions/runs`, including normalized imported `sync.subscriptions` rows.
 - `sync.releases` / `sync.notifications` task rows open the shared task detail drawer (`/admin/jobs/tasks/{task_id}?from=subscriptions`); `sync.subscriptions` task rows open `/admin/jobs/subscriptions/{task_id}`.
 - Shares `GET/PATCH /api/admin/jobs/sync/runtime-config` with the scheduled tab for the settings button.
-- The shared settings dialog makes `sync.subscriptions` interval/budget the only editable subscription controls; the scheduled task dialog shows a read-only summary and link, while `retry.recent_failures` remains separately editable.
+- The shared settings dialog makes the account-level sync interval the only editable subscription control; the scheduled task dialog shows a read-only summary and link, while `retry.recent_failures` remains separately editable.
 
 ## `/admin/jobs/subscriptions/{task_id}`
 

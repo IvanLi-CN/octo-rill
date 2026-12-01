@@ -97,6 +97,7 @@
 
 - **R4 已完成部分**：`server.rs` 的 SPA 回退拆成 `static_site` 后，4 个模块彻底不可达并删除（−12,170 行）：`server`、`admin_ai_records`、`auth`、`public_metrics`。剩余 25 个 `allow(dead_code)` 模块需要按上面的实测结论手工分片。
 - **R5 schema 收敛**：`migrations_pg/0023_public_schema_convergence.sql` 已落地并通过迁移器验证。它按序迁移 `_sqlx_migrations`、`tower_sessions`、`migration_manifests`，重建两个绑定 `octo_rill` 的 `search_vector` 生成列，将 `pg_trgm` 与文本搜索配置迁到 `public`，再 `DROP SCHEMA octo_rill`。`session_store` 与 `postgres_runtime` 已改读 `public.tower_sessions`。
+- **REQ-RTR-011 治理账本退役**：`migrations_pg/0025_drop_repo_refresh_governance.sql` 删除四张 `repo_refresh_governance_*` 表与 `admin_runtime_settings.repo_refresh_system_budget_per_window`；管理端同步设置、Admin Jobs 页面、demo 夹具与 seed 套件已不再引用退役键，治理读模型继续读取 `repo_release_sync_state`。
 
 ## 已完成（PR #420，合并于 `6a9f8735`）
 
@@ -117,7 +118,7 @@ PR 序列 1、2、3 与 5 的 schema 部分已合并：CI PostgreSQL job、43 �
 | 5 | 删除 `migrations/` | Dockerfile 与 `include_str!`/`sqlx::migrate!` 引用全部消失 | 依赖第 2 项（退役模块的测试用 `include_str!` 绑定该目录） |
 | 6 | ~~删除 `/api/admin/jobs/migrations` 三条路由~~ **已完成** | 路由、handler 与测试夹具已删除；三条路径现在断言 404/405 | — |
 
-第 1 项的建议顺序按符号数从少到多：`release_links`(1) → `error`(1) → `session_store`(1) → `translations`(1) → `content_processing`(1) → `api_keys`(6) → `jobs`(2) → `admin_runtime`(3) → `github`(3) → `state`(4) → `metrics`(8) → `briefs`(11)。每步后跑 `bash scripts/pg_seed_suite.sh`，基线为 18/18。
+第 1 项的建议顺序按符号数从少到多：`release_links`(1) → `error`(1) → `session_store`(1) → `translations`(1) → `content_processing`(1) → `api_keys`(6) → `jobs`(2) → `admin_runtime`(3) → `github`(3) → `state`(4) → `metrics`(8) → `briefs`(11)。每步后跑 `bash scripts/pg_seed_suite.sh`，基线为 19/19。
 
 ## 固定门禁
 
@@ -135,3 +136,4 @@ bash scripts/check-spec-lifecycle.sh                                            
 - `migrations/` 仍存在，删除后门禁尚未生效。
 - 功能门禁（PGCP 翻译等价）未完成，PR 4 不可先合并。
 - 在线迁移 operator 与 `/api/admin/jobs/migrations` 在 PG 运行时无写入者；PR 5 删除接口与控件，不保留只读假象。
+- `repo_refresh_system_budget_per_window` 与 `repo_refresh_governance_*` 只剩两类引用：退役模块（`src/api.rs`、`src/sync.rs`、`src/admin_runtime.rs`）内的死引用，随第 2 项模块删除批次消失；以及退役守卫（`src/bin/octo-rill-migrate.rs` 的导入跳过清单、`src/postgres_database_migrations.rs` 的迁移断言），需要永久保留。活路径（`src/postgres_*.rs`、`web/`、`scripts/`）零引用，`VER-RTR-GOVERNANCE-LEDGER` 按该范围验收。

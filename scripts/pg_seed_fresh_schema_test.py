@@ -36,7 +36,16 @@ def migration_objects():
     text = MIGRATION.read_text()
     tables = re.findall(r'^CREATE TABLE IF NOT EXISTS public\.(\w+) \(', text, re.M)
     views = re.findall(r'^CREATE OR REPLACE VIEW public\.(\w+) AS', text, re.M)
-    return tables, views
+    dropped_tables = set()
+    dropped_views = set()
+    for path in sorted(MIGRATION.parent.glob('*.sql')):
+        sql = path.read_text()
+        dropped_tables.update(re.findall(r'^DROP TABLE IF EXISTS public\.(\w+)', sql, re.M))
+        dropped_views.update(re.findall(r'^DROP VIEW IF EXISTS public\.(\w+)', sql, re.M))
+    return (
+        [table for table in tables if table not in dropped_tables],
+        [view for view in views if view not in dropped_views],
+    )
 
 
 def main():

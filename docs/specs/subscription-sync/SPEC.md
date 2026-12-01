@@ -35,7 +35,7 @@ This topic owns the global subscription-sync runtime configuration and Admin Job
   - 挂到共享 repo release queue
   - 等待关联 outcome 并输出 `Release + social + Inbox` 摘要
 - `GET /api/me` 返回 `access_sync` 元信息，前端可直接附着到用户自己的 task SSE。
-- Admin Jobs 允许管理员在“订阅同步设置”中配置 Release 全局自动获取间隔，并展示最近五次同步任务（`sync.releases` / `sync.notifications`）用时；该间隔同时是 Release 治理预算窗口长度。Star cadence 由独立 topic 配置。
+- Admin Jobs 允许管理员在“订阅同步设置”中配置 Release 全局自动获取间隔，并展示最近五次同步任务（`sync.releases` / `sync.notifications`）用时；该间隔同时是仓库老化倍数的分母。Star cadence 由独立 topic 配置。
 - Admin Jobs 提供订阅同步专用视图和详情入口，按 `schedule_key` 展示分组的 `sync.releases` / `sync.notifications` 运行，并规范化导入的 `sync.subscriptions` 记录，不论来自定时、手动还是重试。
 - Release 阶段支持运行时调整共享 repo release worker 数量；该设置只影响吞吐，不降低调度频率。
 - Release 抓取使用 GitHub conditional request 复用 `ETag` / `Last-Modified`，未变化仓库可以快速完成 watcher，而不是下载完整 release 列表。
@@ -43,7 +43,7 @@ This topic owns the global subscription-sync runtime configuration and Admin Job
 
 ### Non-goals
 
-- 不在本 spec 内继续扩展 repo release 管理后台；独立“仓库治理”页与 budget 调度合同已由 [repo-refresh-governance](../repo-refresh-governance/SPEC.md) 接管。
+- 不在本 spec 内继续扩展 repo release 管理后台；独立“仓库治理”页与仓库老化、覆盖率读契约已由 [repo-refresh-governance](../repo-refresh-governance/SPEC.md) 接管。
 - 不引入跨实例分布式锁或 leader election。
 - 不引入 GitHub webhook / upstream push 模式。
 - 不通过降低 `sync.subscriptions` 频率或扩大 freshness window 解决慢同步。
@@ -115,7 +115,7 @@ This topic owns the global subscription-sync runtime configuration and Admin Job
 ### Admin Jobs 全局自动获取控制
 
 - “订阅同步设置”是 `sync_auto_fetch_interval_minutes` 的唯一编辑入口，允许保存 `1-120` 分钟；“任务间隔设置”只读展示当前值、下次生效时间并跳转到该入口。
-- 该配置保存在 `admin_runtime_settings`，仅影响全局 `sync.subscriptions` 定时拉取，不影响账号访问状态。
+- 该配置保存在 `admin_runtime_settings`，控制账号级 `sync.releases` 与 `sync.notifications` 的轮次节奏，并作为 `/admin/repos` 的老化分母；不影响账号访问状态。
 - 保存后持久化 `sync_auto_fetch_effective_at`，取严格大于保存时刻的下一个 UTC epoch 对齐边界；边界前不得入队或补跑，边界后才按新间隔触发。
 - 同一区域展示最近五次同步任务（`sync.releases` / `sync.notifications`）：
   - 来源为 `job_tasks` 中的同步任务类型
@@ -141,7 +141,7 @@ This topic owns the global subscription-sync runtime configuration and Admin Job
 - 轮次中的每个任务可以打开通用任务详情抽屉；不再要求该任务属于 `sync.subscriptions` 类型。
 - `sync.subscriptions` 记录的任务行仍可打开工作流详情页以查看阶段诊断。
 - 列表页和详情页共享设置入口，设置项包括：
-  - 全局自动获取间隔与 Release 治理预算窗口；
+  - 全局自动获取间隔（同时是仓库老化分母）；
   - Release worker 数量。
   - Star delta interval 与 full-sweep completion target；这两项仅控制独立 Star Sync Coordinator，详情见 [star-sync-reconciliation](../star-sync-reconciliation/SPEC.md)。
 - `sync.subscriptions` 记录的详情按工作流阶段展示：
@@ -174,10 +174,11 @@ This topic owns the global subscription-sync runtime configuration and Admin Job
 - social / notifications 阶段遇到 GitHub nullable bool（如 `usesCustomOpenGraphImage = null`、`unread = null`）时，必须按兼容默认值继续同步，而不是把整轮任务降级成 decode_error。
 - social 或 Inbox 若失败，访问刷新任务仍返回成功，并把对应错误附带到阶段事件 / 结果 JSON 中。
 
-### 订阅同步治理周期与管理员重试
+### 导入历史与退役边界
 
-- 每个治理 cycle 冻结启动时的 `N+B`，任务结果、cycle、事件和 diagnostics 保存实际 `N`、`B`、cycle ID 与选择窗口。
-- 管理员重试只复用原任务 `repo_release_watchers` 中失败或未完成的 work item，不重新水合候选仓库、不执行新的预算选择，也不绕过同一 cycle/window 的 `B` 上限。
+- `sync.subscriptions` 只作为导入的历史任务行读取，不再有调度器或执行器。全局预算选仓、`N+B` 冻结周期与选择窗口已退役，见 [ADR 0026](../../adr/0026-account-sync-owns-repo-freshness.md)。
+- 本文件中所有 `sync.subscriptions` 段落只描述导入行的阶段语义与渲染方式，不构成运行时义务；不得据此要求新建 `sync.subscriptions` 任务或恢复该阶段链。
+- 账号级 Release 同步的新鲜度、老化与覆盖率契约由 [repo-refresh-governance](../repo-refresh-governance/SPEC.md) 拥有。
 
 ### 共享 repo release queue
 
@@ -267,7 +268,7 @@ This topic owns the global subscription-sync runtime configuration and Admin Job
 
 ## Requirements
 
-- REQ-SUBSYNC-RUNTIME-CONFIG-ATOMIC: A PATCH to `/api/admin/jobs/sync/runtime-config` MUST persist all submitted settings atomically through the foreground SQLite writer coordinator and return its committed settings snapshot; exhausted `BUSY/LOCKED` contention MUST leave settings unchanged and return HTTP `503` with `database_busy` and `Retry-After: 1`.
+- REQ-SUBSYNC-RUNTIME-CONFIG-ATOMIC: A PATCH to `/api/admin/jobs/sync/runtime-config` MUST persist all submitted settings in one transaction and return that committed snapshot; lock contention that survives bounded retries MUST leave settings unchanged and return HTTP `503` with `database_busy` and `Retry-After: 1`.
 
 ## 验收标准（Acceptance Criteria）
 
@@ -277,7 +278,7 @@ This topic owns the global subscription-sync runtime configuration and Admin Job
 
 - Given 管理员在 Admin Jobs 定时任务页配置 `1-120` 分钟自动获取间隔
   When 保存设置
-  Then 后端持久化全局 `sync_auto_fetch_interval_minutes` 与严格大于保存时刻的 `sync_auto_fetch_effective_at`，后续 scheduler 在边界后按该间隔判断是否触发 `sync.subscriptions`。
+  Then 后端持久化全局 `sync_auto_fetch_interval_minutes` 与严格大于保存时刻的 `sync_auto_fetch_effective_at`，后续 scheduler 在边界后按该间隔判断是否触发账号级 `sync.releases` 与 `sync.notifications` 轮次。
 
 - Given 管理员一次提交多个订阅同步运行时设置
   When 同一 SQLite 数据库仍被其它 writer 占用，或后续字段写入失败
@@ -287,13 +288,9 @@ This topic owns the global subscription-sync runtime configuration and Admin Job
   When 一个 PATCH 已提交而另一个 PATCH 随后提交
   Then 每个成功响应中的设置字段都与各自提交的事务快照一致，且 `sync_auto_fetch_effective_at` 与对应间隔来自同一快照。
 
-- Given 当前存在活动治理 cycle
-  When 管理员保存新的同步间隔或预算
-  Then 当前 cycle 继续使用启动时的 `N+B`，新配置只在下一完整 cycle 采用，历史 diagnostics 不被改写。
-
-- Given 管理员重试已结束的 `sync.subscriptions`
-  When 原任务存在失败或未完成的 `repo_release_watchers`
-  Then 新任务只处理这些 watcher 对应的 work item，不产生新的候选仓库选择。
+- Given 已导入的 `sync.subscriptions` 历史任务
+  When 管理员打开任务详情
+  Then 只展示导入行已有的阶段诊断，不提供重试入口，也不会重新入队或执行候选仓库选择。
 
 - Given 系统已有最近五次同步任务（`sync.releases` / `sync.notifications`）历史
   When 打开 Admin Jobs 定时任务页
@@ -319,9 +316,9 @@ This topic owns the global subscription-sync runtime configuration and Admin Job
   When feed / release detail / brief / translation / reaction 读取 Release
   Then 只依赖“当前用户 star 可见 + 共享 repo release 缓存”，不依赖用户私有 `releases`。
 
-- Given `sync.subscriptions` 被 scheduler 按全局自动获取间隔触发
-  When 本轮 `collect` / Release 摘要已经完成
-  Then 同一 task 还会继续发出 `social_summary` 与 `notifications_summary`，并在 `result_json` 中包含 `collect`、Release、social 与 notifications 四段摘要。
+- Given 账号级 `sync.releases` / `sync.notifications` 轮次按全局自动获取间隔触发
+  When 本轮 Release 或 notifications 摘要已经完成
+  Then 任务在 `result_json` 中直接输出对应摘要，不要求合并已退役的 `sync.subscriptions` 四段结构。
 
 - Given 当前用户尚未建立 social baseline
   When `sync.access_refresh` 或 `sync.subscriptions` 首次成功拿到 followers / repo stargazers snapshot
@@ -657,7 +654,7 @@ sensitive_exclusion=N/A
 submission_gate=approved
 story_id_or_title=Admin Jobs / Subscription Sync Settings
 state=subscription-number-invalid-drafts
-evidence_note=验证 Release 抓取并发与系统预算可清空并保留非法草稿，保存时显示字段级错误，滑块可恢复合法并发值，控件布局稳定。
+evidence_note=验证 Release 抓取并发可清空并保留非法草稿，保存时显示字段级错误，滑块可恢复合法并发值，控件布局稳定。
 
 ![Subscription settings invalid drafts](./assets/admin-jobs-subscription-settings-invalid-draft.png)
 
@@ -702,4 +699,4 @@ evidence_note=验证统一订阅同步运行列表在移动端保持可读的任
 
 ## Verification
 
-- VER-SUBSYNC-RUNTIME-CONFIG-ATOMIC: Regression tests cover writer-lock exhaustion, the exact retryable HTTP response, full rollback after a later field write fails, successful save compatibility, and response settings captured from one committed transaction snapshot; covers: REQ-SUBSYNC-RUNTIME-CONFIG-ATOMIC.
+- VER-SUBSYNC-RUNTIME-CONFIG-ATOMIC: Regression tests cover lock-contention exhaustion, the exact retryable HTTP response, full rollback after a later field write fails, successful save compatibility, and response settings captured from one committed transaction snapshot; covers: REQ-SUBSYNC-RUNTIME-CONFIG-ATOMIC.

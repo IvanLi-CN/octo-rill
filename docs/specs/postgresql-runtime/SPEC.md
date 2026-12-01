@@ -93,6 +93,14 @@
 - Inputs: 持久化模型列表、`llm_model_health`、provider 响应。
 - Outputs: 选中的模型、候选切换与冷却事实、可归因的 LLM 审计行。
 
+### REQ-PGR-011
+
+- 账号级 `sync.releases` 与单仓 `sync.repo_release` 是 `public.repo_release_sync_state` 的唯一写入方；成功、失败与延后不写账本的语义由 [`repo-refresh-governance`](../repo-refresh-governance/SPEC.md) 的“逐仓同步账本”需求拥有，本主题只拥有表归属与写入方。
+- 管理端仓库治理读模型 MUST NOT 以 `repo_refresh_governance_*` 作为数据源；这些表在 PostgreSQL 运行时没有写入者（ADR 0026）。
+- 304 成功 MUST 保留上一次真实读取的 `last_fetched_count` 与 `last_page_count`；账号通道失败 MUST NOT 清除单仓 worker 设置的回退窗口，单仓非重试失败仍可显式清除。
+- Inputs: 单仓读取结果与池表。
+- Outputs: 治理页与公开指标共同读取的新鲜度事实；用户 `repo_total` 仍按 `admin-panel-user-management` 的有效关注池口径计算，不读账本。
+
 ## Verification
 
 ### VER-PGR-001
@@ -154,6 +162,12 @@
 - Method: `route_candidates_*` 单测覆盖 ready-only、单一最早冷却、凭证停放排除、归一化 health key 与清除停放后恢复；`credential_rejection_and_upstream_classes_are_distinct` 覆盖 429/401/500 分类；`postgres_translate_complete_routes_failures_and_audits_switch` 用本地 HTTP provider 验证 429 同模型重试、401/403 停放并继续、400/404/422 不写健康、审计字段、8 次上限与 malformed health fail closed；`postgres_model_health_cools_after_two_failures` 覆盖两次逻辑失败进入冷却、24 小时停放与窗口翻转保留 cooldown；`postgres_route_models_falls_back_only_when_persisted_list_is_empty` 覆盖空列表 fallback、settings 行缺失与读取/解析失败 fail closed；`clear_credential_park_cooldowns_clears_only_configuration_rows` 覆盖保存操作清除凭证停放；`llm_model_health_timestamp_migration_normalizes_imported_text_columns` 覆盖迁移 `0021` 的 all-text、mixed 与二次执行。
 - covers: `REQ-PGR-010`
 - Pass condition: 每个 `complete` 的候选顺序、ready-only/冷却/停放、8 次上限、`model`/`final_model`/`fallback_count` 审计、cooldown 保留、保存清除停放后恢复、迁移转换与 `AI_MODEL` 仅在成功读取的空列表时生效均符合。
+
+### VER-PGR-011
+
+- Method: `TEST_PG_TASKS_URL=… cargo test --locked --bin octo-rill postgres_tasks -- --ignored` 中的 `postgres_repo_sync_ledger_keeps_304_counts_and_durable_backoff` 验证共用的成功/失败/304 upsert 与回退保留；`scripts/pg_seed_admin_governance_test.py` 用真实服务读取同一账本行。
+- covers: `REQ-PGR-011`
+- Pass condition: 账号级与单仓路径写入同一行账本；失败保留 `last_success_at`，304 保留上次真实计数，账号通道不清除 worker 回退，延后不写账本；治理接口在 `repo_refresh_governance_*` 已由 `0025` 删除后仍返回正确池与新鲜度。
 
 ## Related ADRs
 

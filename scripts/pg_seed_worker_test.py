@@ -64,15 +64,15 @@ def main():
                 request = urllib.request.Request(base + path, headers={'Cookie': cookie.read_text().strip()})
                 with urllib.request.urlopen(request, timeout=5) as response:
                     assert json.load(response)['daily_brief_schedule_local_time'] == '07:30'
-            sql("DROP VIEW IF EXISTS public.user_release_visible_repos CASCADE; CREATE TABLE public.user_release_visible_repos(user_id text,repo_id bigint); INSERT INTO public.user_release_visible_repos VALUES('seed-user',1)", url)
-            sql("INSERT INTO public.search_documents(id,repo_id,resource_type,resource_id,title,created_at,updated_at) VALUES('seed-document',1,'release','1','release fixture','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')", url)
+            sql("DROP VIEW IF EXISTS public.user_release_visible_repos CASCADE; CREATE TABLE public.user_release_visible_repos(user_id text,repo_id bigint,full_name text); INSERT INTO public.user_release_visible_repos VALUES('seed-user',1,'seed/repo'),('seed-user',2,'search/repo')", url)
+            sql("INSERT INTO public.search_documents(id,repo_id,resource_type,resource_id,title,created_at,updated_at) VALUES('seed-document',2,'release','2','release fixture','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')", url)
             request = urllib.request.Request(base + '/api/search?q=release', headers={'Cookie': cookie.read_text().strip()})
             with urllib.request.urlopen(request, timeout=5) as response:
                 assert len(json.load(response)['items']) == 1
-            sql("DELETE FROM public.user_release_visible_repos", url)
+            sql("DELETE FROM public.user_release_visible_repos WHERE repo_id = 2", url)
             with urllib.request.urlopen(request, timeout=5) as response:
                 assert json.load(response)['items'] == []
-            sql("DROP TABLE IF EXISTS public.owned_repo_star_baselines CASCADE; CREATE TABLE public.owned_repo_star_baselines(user_id text,repo_id bigint,repo_full_name text,updated_at text,owner_avatar_url text,open_graph_image_url text,uses_custom_open_graph_image bigint); DROP TABLE IF EXISTS public.repo_releases CASCADE; CREATE TABLE public.repo_releases(repo_id bigint,is_draft bigint,release_id bigint); INSERT INTO public.owned_repo_star_baselines VALUES('seed-user',1,'seed/repo','2026-01-01T00:00:00Z',NULL,NULL,0); INSERT INTO public.repo_releases VALUES(1,0,1),(1,0,2),(1,1,3)", url)
+            sql("DROP TABLE IF EXISTS public.owned_repo_star_baselines CASCADE; CREATE TABLE public.owned_repo_star_baselines(user_id text,repo_id bigint,repo_full_name text,updated_at text,owner_avatar_url text,open_graph_image_url text,uses_custom_open_graph_image bigint,repo_stargazer_count bigint); DROP TABLE IF EXISTS public.repo_releases CASCADE; CREATE TABLE public.repo_releases(repo_id bigint,is_draft bigint,release_id bigint); INSERT INTO public.owned_repo_star_baselines VALUES('seed-user',1,'seed/repo','2026-01-01T00:00:00Z',NULL,NULL,0,NULL); INSERT INTO public.repo_releases VALUES(1,0,1),(1,0,2),(1,1,3)", url)
             request = urllib.request.Request(base + '/api/me/personal-repos', headers={'Cookie': cookie.read_text().strip()})
             with urllib.request.urlopen(request, timeout=5) as response:
                 result = json.load(response)
@@ -129,21 +129,40 @@ def main():
             request = urllib.request.Request(base + '/api/admin/jobs/content-processing/identity-upgrade', headers={'Cookie': cookie.read_text().strip()})
             with urllib.request.urlopen(request, timeout=5) as response:
                 assert json.load(response)['waiting_blocked_config_identities'] == 0
-            sql("ALTER TABLE public.admin_runtime_settings ADD COLUMN sync_auto_fetch_interval_minutes bigint DEFAULT 60,ADD COLUMN sync_auto_fetch_effective_at text,ADD COLUMN star_sync_delta_interval_minutes bigint DEFAULT 30,ADD COLUMN star_sync_full_sweep_interval_minutes bigint DEFAULT 1440,ADD COLUMN retry_recent_failures_interval_minutes bigint DEFAULT 10,ADD COLUMN repo_release_worker_concurrency bigint DEFAULT 5,ADD COLUMN repo_refresh_system_budget_per_window bigint DEFAULT 1000,ADD COLUMN dashboard_release_freshness_profile text DEFAULT 'balanced'; DROP TABLE IF EXISTS public.star_sync_epochs CASCADE; CREATE TABLE public.star_sync_epochs(github_connection_id text,processed_pages bigint,processed_items bigint,total_count_at_start bigint,next_slice_not_before text,status text,created_at text,id text,completed_at text)", url)
+            sql("ALTER TABLE public.admin_runtime_settings ADD COLUMN sync_auto_fetch_interval_minutes bigint DEFAULT 60,ADD COLUMN sync_auto_fetch_effective_at text,ADD COLUMN star_sync_delta_interval_minutes bigint DEFAULT 30,ADD COLUMN star_sync_full_sweep_interval_minutes bigint DEFAULT 1440,ADD COLUMN retry_recent_failures_interval_minutes bigint DEFAULT 10,ADD COLUMN repo_release_worker_concurrency bigint DEFAULT 5,ADD COLUMN dashboard_release_freshness_profile text DEFAULT 'balanced'; DROP TABLE IF EXISTS public.star_sync_epochs CASCADE; CREATE TABLE public.star_sync_epochs(github_connection_id text,processed_pages bigint,processed_items bigint,total_count_at_start bigint,next_slice_not_before text,status text,created_at text,id text,completed_at text)", url)
             request = urllib.request.Request(base + '/api/admin/jobs/sync/runtime-config', headers={'Cookie': cookie.read_text().strip()})
             with urllib.request.urlopen(request, timeout=5) as response:
                 body = json.load(response)
                 assert body['sync_auto_fetch_interval_minutes'] == 60 and body['star_sync']['active_epochs'] == []
-            sql("DROP TABLE IF EXISTS public.repo_refresh_governance_snapshots CASCADE; CREATE TABLE public.repo_refresh_governance_snapshots(repo_id bigint,repo_full_name text,watcher_user_count bigint,watcher_repo_total_sum bigint,cached_stargazer_count bigint,priority_rank bigint,target_window bigint,target_interval_minutes bigint,urgency_score float8,urgency_bucket text,system_last_selected_at text,system_last_success_at text,system_last_attempt_at text,system_last_attempt_status text,system_last_attempt_error text,actual_last_success_at text,actual_last_success_source text); INSERT INTO public.repo_refresh_governance_snapshots VALUES(1,'seed/repo',1,1,1,1,2,60,1.5,'warm',NULL,NULL,NULL,NULL,NULL,NULL,NULL)", url)
-            request = urllib.request.Request(base + '/api/admin/repos?aging=missing&target_windows=2', headers={'Cookie': cookie.read_text().strip()})
+            sql("INSERT INTO public.starred_repos(id,user_id,repo_id,full_name,owner_login,name,html_url,updated_at,repo_stargazer_count) VALUES('seed-star','seed-user',1,'seed/repo','seed','repo','https://github.com/seed/repo','2026-01-01T00:00:00Z',100); INSERT INTO public.repo_release_sync_state(repo_id,last_success_at,last_attempt_at,last_error_text,updated_at) VALUES(1,NULL,'2026-01-02T00:00:00Z','validation failure','2026-01-02T00:00:00Z')", url)
+            request = urllib.request.Request(base + '/api/admin/repos?aging=missing', headers={'Cookie': cookie.read_text().strip()})
             with urllib.request.urlopen(request, timeout=5) as response:
                 body = json.load(response)
+                assert set(body) == {'items', 'page', 'page_size', 'total'}
                 assert body['total'] == 1 and body['items'][0]['repo_id'] == 1
-            sql("DROP TABLE IF EXISTS public.repo_refresh_governance_cycles CASCADE; CREATE TABLE public.repo_refresh_governance_cycles(id text,status text,started_at text,completed_at text,updated_at text,frozen_repo_count bigint,completed_repo_count bigint,window_minutes bigint,window_budget bigint,last_selection_window_index bigint)", url)
+                assert body['items'][0]['age_bucket'] == 'missing' and body['items'][0]['age_minutes'] is None
+                assert body['items'][0]['last_attempt_status'] == 'failed'
+                assert set(body['items'][0]) == {
+                    'repo_id', 'repo_full_name', 'watcher_user_count',
+                    'watcher_repo_total_sum', 'cached_stargazer_count', 'priority_rank',
+                    'age_minutes', 'age_bucket', 'last_success_at', 'last_attempt_at',
+                    'last_attempt_status', 'last_attempt_error',
+                }
             request = urllib.request.Request(base + '/api/admin/repos/overview', headers={'Cookie': cookie.read_text().strip()})
             with urllib.request.urlopen(request, timeout=5) as response:
                 body = json.load(response)
-                assert body['summary']['dedup_repo_count'] == 1 and len(body['grid_cells']) == 1
+                assert set(body) == {'summary', 'account_sync', 'grid_cells'}
+                assert set(body['summary']) == {
+                    'dedup_repo_count', 'pressure_windows', 'last_account_sync_at'}
+                assert set(body['account_sync']) == {
+                    'interval_minutes', 'active_users', 'running', 'coverage_ratio'}
+                assert set(body['grid_cells'][0]) == {
+                    'repo_id', 'age_bucket', 'age_minutes', 'last_attempt_status'}
+                assert body['summary']['dedup_repo_count'] == 1 and body['summary']['last_account_sync_at'] is None
+                assert body['account_sync']['interval_minutes'] == 60
+                assert body['account_sync']['active_users'] == 1 and body['account_sync']['running'] == 0
+                assert body['account_sync']['coverage_ratio'] == 0
+                assert len(body['grid_cells']) == 1
             request = urllib.request.Request(base + '/api/admin/jobs/translations/batches/seed-batch', headers={'Cookie': cookie.read_text().strip()})
             with urllib.request.urlopen(request, timeout=5) as response:
                 body = json.load(response)

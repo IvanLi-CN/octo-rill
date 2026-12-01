@@ -177,8 +177,6 @@ const RETRY_RECENT_FAILURES_INTERVAL_DEFAULT = 10;
 const REPO_RELEASE_WORKER_MIN = 1;
 const REPO_RELEASE_WORKER_MAX = 32;
 const REPO_RELEASE_WORKER_MARKS = [1, 5, 10, 16, 24, 32];
-const REPO_REFRESH_SYSTEM_BUDGET_MIN = 1;
-const REPO_REFRESH_SYSTEM_BUDGET_MAX = 20000;
 const DAILY_BRIEF_SCHEDULE_OPTIONS = Array.from(
 	{ length: 24 },
 	(_, hour) => `${String(hour).padStart(2, "0")}:00`,
@@ -4276,10 +4274,6 @@ export function JobManagement({
 		repoReleaseWorkerConcurrencyError,
 		setRepoReleaseWorkerConcurrencyError,
 	] = useState<string | null>(null);
-	const [repoRefreshSystemBudgetInput, setRepoRefreshSystemBudgetInput] =
-		useState("1000");
-	const [repoRefreshSystemBudgetError, setRepoRefreshSystemBudgetError] =
-		useState<string | null>(null);
 	const [
 		dashboardReleaseFreshnessProfileInput,
 		setDashboardReleaseFreshnessProfileInput,
@@ -4319,15 +4313,6 @@ export function JobManagement({
 		) ??
 		syncRuntimeConfig?.star_sync_full_sweep_interval_minutes ??
 		1_440;
-	const parsedRepoRefreshSystemBudget = parseBoundedIntegerInput(
-		repoRefreshSystemBudgetInput,
-		REPO_REFRESH_SYSTEM_BUDGET_MIN,
-		REPO_REFRESH_SYSTEM_BUDGET_MAX,
-	);
-	const repoRefreshSystemBudgetDisplayValue =
-		parsedRepoRefreshSystemBudget === null
-			? "—"
-			: String(parsedRepoRefreshSystemBudget);
 	const parsedWebhookPushAuditInterval = parseBoundedIntegerInput(
 		webhookPushAuditIntervalInput,
 		1,
@@ -5056,9 +5041,6 @@ export function JobManagement({
 			setRepoReleaseWorkerConcurrencyInput(
 				String(res.repo_release_worker_concurrency),
 			);
-			setRepoRefreshSystemBudgetInput(
-				String(res.repo_refresh_system_budget_per_window),
-			);
 			setDashboardReleaseFreshnessProfileInput(
 				res.dashboard_release_freshness_profile ?? "balanced",
 			);
@@ -5115,9 +5097,6 @@ export function JobManagement({
 			setRepoReleaseWorkerConcurrencyInput(
 				String(res.repo_release_worker_concurrency),
 			);
-			setRepoRefreshSystemBudgetInput(
-				String(res.repo_refresh_system_budget_per_window),
-			);
 			setDailyBriefScheduleLocalTimeInput(res.daily_brief_schedule_local_time);
 			setTaskIntervalSettingsDialogOpen(false);
 			await Promise.all([
@@ -5146,18 +5125,10 @@ export function JobManagement({
 			REPO_RELEASE_WORKER_MIN,
 			REPO_RELEASE_WORKER_MAX,
 		);
-		const nextSystemBudget = parseBoundedIntegerInput(
-			repoRefreshSystemBudgetInput,
-			REPO_REFRESH_SYSTEM_BUDGET_MIN,
-			REPO_REFRESH_SYSTEM_BUDGET_MAX,
-		);
 		setRepoReleaseWorkerConcurrencyError(
 			nextWorkerConcurrency === null ? "请输入 1 到 32 之间的整数。" : null,
 		);
-		setRepoRefreshSystemBudgetError(
-			nextSystemBudget === null ? "请输入 1 到 20,000 之间的整数。" : null,
-		);
-		if (nextWorkerConcurrency === null || nextSystemBudget === null) {
+		if (nextWorkerConcurrency === null) {
 			return;
 		}
 		setSyncRuntimeConfigSaving(true);
@@ -5166,7 +5137,6 @@ export function JobManagement({
 			const res = await apiPatchAdminSyncRuntimeConfig({
 				sync_auto_fetch_interval_minutes: nextInterval,
 				repo_release_worker_concurrency: nextWorkerConcurrency,
-				repo_refresh_system_budget_per_window: nextSystemBudget,
 				dashboard_release_freshness_profile:
 					dashboardReleaseFreshnessProfileInput,
 			});
@@ -5178,9 +5148,6 @@ export function JobManagement({
 			);
 			setRepoReleaseWorkerConcurrencyInput(
 				String(res.repo_release_worker_concurrency),
-			);
-			setRepoRefreshSystemBudgetInput(
-				String(res.repo_refresh_system_budget_per_window),
 			);
 			setDashboardReleaseFreshnessProfileInput(
 				res.dashboard_release_freshness_profile ?? "balanced",
@@ -5200,7 +5167,6 @@ export function JobManagement({
 		loadOverview,
 		loadSubscriptionRuns,
 		repoReleaseWorkerConcurrencyInput,
-		repoRefreshSystemBudgetInput,
 		dashboardReleaseFreshnessProfileInput,
 		syncAutoFetchIntervalInput,
 	]);
@@ -5283,15 +5249,11 @@ export function JobManagement({
 	const openSubscriptionSyncSettingsDialog = useCallback(() => {
 		setSyncRuntimeConfigError(null);
 		setRepoReleaseWorkerConcurrencyError(null);
-		setRepoRefreshSystemBudgetError(null);
 		setSyncAutoFetchIntervalInput(
 			syncRuntimeConfig?.sync_auto_fetch_interval_minutes ?? 60,
 		);
 		setRepoReleaseWorkerConcurrencyInput(
 			String(syncRuntimeConfig?.repo_release_worker_concurrency ?? 5),
-		);
-		setRepoRefreshSystemBudgetInput(
-			String(syncRuntimeConfig?.repo_refresh_system_budget_per_window ?? 1000),
 		);
 		setDashboardReleaseFreshnessProfileInput(
 			syncRuntimeConfig?.dashboard_release_freshness_profile ?? "balanced",
@@ -7212,7 +7174,7 @@ export function JobManagement({
 							</CardHeader>
 							<CardContent className="space-y-4 px-0 pb-0 pt-0 sm:px-6 sm:pb-6">
 								<div
-									className="grid grid-cols-3 gap-2 md:grid-cols-4 md:gap-3"
+									className="grid grid-cols-3 gap-2 md:gap-3"
 									data-testid="subscription-sync-metrics"
 								>
 									<div className="min-w-0 px-1 py-1 md:rounded-lg md:border md:bg-card/70 md:p-3">
@@ -7241,27 +7203,7 @@ export function JobManagement({
 											分钟
 										</p>
 										<p className="mt-1 hidden text-muted-foreground text-xs md:block">
-											预算窗口与同步频率统一
-										</p>
-									</div>
-									<div className="min-w-0 px-1 py-1 md:rounded-lg md:border md:bg-card/70 md:p-3">
-										<p className="truncate text-[10px] text-muted-foreground leading-tight md:text-xs">
-											<span className="md:hidden">系统预算</span>
-											<span className="hidden md:inline">
-												每{" "}
-												{formatCount(
-													syncRuntimeConfig?.sync_auto_fetch_interval_minutes,
-												)}{" "}
-												分钟系统预算
-											</span>
-										</p>
-										<p className="mt-0.5 truncate text-base font-semibold md:mt-1 md:text-xl">
-											{formatCount(
-												syncRuntimeConfig?.repo_refresh_system_budget_per_window,
-											)}
-										</p>
-										<p className="mt-1 hidden text-muted-foreground text-xs md:block">
-											系统选仓窗口上限
+											同步周期驱动压力与覆盖率
 										</p>
 									</div>
 									<div className="min-w-0 px-1 py-1 md:rounded-lg md:border md:bg-card/70 md:p-3">
@@ -8310,7 +8252,6 @@ export function JobManagement({
 					if (!open) {
 						setSyncRuntimeConfigError(null);
 						setRepoReleaseWorkerConcurrencyError(null);
-						setRepoRefreshSystemBudgetError(null);
 						setStarSyncDeltaIntervalError(null);
 						setStarSyncFullSweepIntervalError(null);
 					}
@@ -8348,15 +8289,14 @@ export function JobManagement({
 									side="bottom"
 									sideOffset={4}
 								>
-									这里统一调整订阅同步的 Release 抓取并发、仓库刷新系统预算，
+									这里统一调整订阅同步间隔、Release 抓取并发与新鲜度策略，
 									并保留最近三次链路记录。
 								</TooltipContent>
 							</Tooltip>
 						</div>
 						<DialogDescription className="sr-only">
-							订阅同步间隔、Release
-							抓取并发、系统刷新预算和新鲜度在此统一配置；间隔从下一个 UTC
-							对齐边界生效，活动治理周期保持启动时参数。
+							订阅同步间隔、Release 抓取并发和新鲜度在此统一配置；间隔从下一个
+							UTC 对齐边界生效。
 						</DialogDescription>
 					</DialogHeader>
 
@@ -8492,9 +8432,8 @@ export function JobManagement({
 									))}
 								</div>
 								<p className="text-muted-foreground text-xs">
-									同步间隔同时定义 Release
-									治理窗口；保存后将在严格大于当前时刻的下一个 UTC
-									对齐边界生效。
+									同步间隔是压力与覆盖率使用的目标周期；保存后将在严格大于当前时刻的下一个
+									UTC 对齐边界生效。
 								</p>
 								{syncRuntimeConfig?.sync_auto_fetch_effective_at ? (
 									<p className="text-muted-foreground text-xs">
@@ -8579,48 +8518,6 @@ export function JobManagement({
 								只影响共享 Release
 								队列的抓取吞吐；保存后当前进程会按目标并发收敛。
 							</p>
-							<div className="space-y-3 border-t border-border/70 pt-4">
-								<div className="flex items-start justify-between gap-3">
-									<div className="space-y-1">
-										<Label htmlFor="repo-refresh-budget-worker-input">
-											每 {syncAutoFetchIntervalInput} 分钟系统预算
-										</Label>
-										<p className="text-muted-foreground text-xs leading-5">
-											控制系统每 {syncAutoFetchIntervalInput}{" "}
-											分钟可选中的仓库上限，不会改变 Release 抓取并发。
-										</p>
-									</div>
-									<span className="rounded-full border border-border/70 bg-background px-3 py-1 font-mono text-sm font-semibold">
-										{repoRefreshSystemBudgetDisplayValue}
-									</span>
-								</div>
-								<Input
-									id="repo-refresh-budget-worker-input"
-									type="number"
-									min={REPO_REFRESH_SYSTEM_BUDGET_MIN}
-									max={REPO_REFRESH_SYSTEM_BUDGET_MAX}
-									value={repoRefreshSystemBudgetInput}
-									onChange={(event) => {
-										setRepoRefreshSystemBudgetInput(event.target.value);
-										setRepoRefreshSystemBudgetError(null);
-									}}
-									aria-invalid={repoRefreshSystemBudgetError !== null}
-									aria-describedby="repo-refresh-budget-worker-input-error"
-									inputMode="numeric"
-								/>
-								{repoRefreshSystemBudgetError ? (
-									<p
-										id="repo-refresh-budget-worker-input-error"
-										className="text-destructive text-xs"
-										role="alert"
-									>
-										{repoRefreshSystemBudgetError}
-									</p>
-								) : null}
-								<p className="text-muted-foreground text-xs">
-									这是唯一预算编辑入口；新预算在下一完整治理周期采用，活动周期继续使用启动时快照。
-								</p>
-							</div>
 							{syncRuntimeConfigError ? (
 								<p className="text-destructive text-sm">
 									{syncRuntimeConfigError}

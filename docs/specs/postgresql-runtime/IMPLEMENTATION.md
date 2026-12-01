@@ -22,9 +22,13 @@
 - `REQ-PGR-010`: `src/postgres_translate.rs` 的 `route_models`/`route_candidates`/`record_model_health`/`AuditRecorder::complete` 按 `llm_models_json` 与 `llm_model_health` 选模、冷却与 fallback，单次 `complete` 最多 8 次上游尝试并记录 `final_model`/`fallback_count`（模型切换数）；`AI_MODEL` 仅作成功读取的空列表运行期 fallback，settings 行缺失或 settings/health 读取失败 fail closed。回归为 `route_candidates_*`、`credential_rejection_and_upstream_classes_are_distinct`、`postgres_translate_complete_routes_failures_and_audits_switch`、`postgres_model_health_cools_after_two_failures`、`postgres_route_models_falls_back_only_when_persisted_list_is_empty`、`clear_credential_park_cooldowns_clears_only_configuration_rows` 与 `llm_model_health_timestamp_migration_normalizes_imported_text_columns`（`TEST_PG_TRANSLATE_URL`）；迁移为 `migrations_pg/0021_llm_model_health_timestamps.sql`。
 - `REQ-PGR-009`: `src/postgres_translate.rs::enqueue_release_translations`（自动排队、去重与单飞判定）、`enqueue_pending_translation_tasks`（每轮最多 25 个：先到期自动重试，再补积压）、`automatic_retry_delay`（10 分钟/1 小时退避，最多 3 次尝试）与 `finish_request` 的 `next_retry_at` 调度；调用方为 `src/postgres_tasks.rs::ReleasesExecutor` 与 `src/postgres_repo_release_worker.rs::RepoReleaseRefreshExecutor`，两者仅在配置 AI provider 时排队并在每次刷新后排空一节积压。数据库回归为 `postgres_backlog_drains_every_release_across_bounded_cycles` 与 `postgres_backlog_retries_only_due_recoverable_failures`（`TEST_PG_TRANSLATE_URL`）。
 
+### REQ-PGR-011 coverage
+
+- implemented：`src/postgres_repo_sync_ledger.rs` 是唯一账本写入方，被 `RepoReleaseRefreshExecutor`（事务内，自带回退）与 `ReleasesExecutor`（成功、失败两态，写入点取 `Utc::now()`，失败不清他人回退）共用；304 保留上一次真实抓取计数；治理读接口已改为 `postgres_repo_governance`，不再读退役表。回归为 `postgres_repo_sync_ledger_keeps_304_counts_and_durable_backoff`（`TEST_PG_TASKS_URL`）与 `pg_seed_admin_governance_test.py`。
+
 ## Coverage / rollout summary
 
-- Seed 入口：`PG_ADMIN_URL=… PG_SEED_SCHEMA_SOURCE=… BINARY_DIR=target/debug bash scripts/pg_seed_suite.sh`，18 套件（含 `repo_release_fallback`、`repo_release_anon_budget`；`import` 需要 `PG_SEED_SCHEMA_SOURCE`，缺失时报告为 skipped）。
+- Seed 入口：`PG_ADMIN_URL=… PG_SEED_SCHEMA_SOURCE=… BINARY_DIR=target/debug bash scripts/pg_seed_suite.sh`，19 套件（含 `repo_release_fallback`、`repo_release_anon_budget`、`admin_governance`；`import` 需要 `PG_SEED_SCHEMA_SOURCE`，缺失时报告为 skipped）。
 - 生产副本验收：读探测 75 通过 / 2 环境限制 / 7 未运行（OAuth）；写探测 14 项全部还原；内容投影 30/30 `ready`。
 - 生产副本限制：缺少生产加密密钥与任务日志文件，OAuth 端点无法在副本内执行。
 

@@ -23,3 +23,8 @@
 - 把 PGCP-010 从“继承 GTP 管理读”改为“修订”，并同步 GTP 原文；补充投影唯一发布者。
 - 将在先迁移不变量迁入 `postgresql-runtime`；PSM 去除写许可措辞并标注 operator 退役边界。
 - 门禁改为扫描整个 `src/`；翻译表适配条款转为带验证的 REQ。
+
+## 2026-12-01 治理账本退役
+
+- 新 forward migration `0025_drop_repo_refresh_governance.sql` 删除四张 `repo_refresh_governance_*` 表与 `admin_runtime_settings.repo_refresh_system_budget_per_window`；导入库中的历史治理行不再可查。
+- 管理端同步设置与 Admin Jobs 页面移除预算字段；seed 套件改种 `user_release_visible_repos`、`starred_repos` 与 `repo_release_sync_state`，并断言当前治理读契约。
