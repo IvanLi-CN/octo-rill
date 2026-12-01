@@ -90,7 +90,7 @@ def main():
             sql("INSERT INTO public.llm_model_health(model,relevant_failure_count,cooldown_until,created_at,updated_at) VALUES('seed-model',2,now()+interval '5 minutes',now(),now())", url)
             code, body = get('status')
             assert code == 200 and body['model_statuses'][0]['status'] == 'cooldown'
-            assert body['selected_model_for_new_calls'] == 'seed-model', 'all-cooled route preserves earliest cooldown selection'
+            assert body['selected_model_for_new_calls'] is None, 'all-cooled route must not select a probe'
 
             print(json.dumps({'calls_filters_and_auth': 'pass', 'detail_and_global_fallback': 'pass', 'activity_50_buckets': 'pass', 'status_aggregates': 'pass'}))
     finally:

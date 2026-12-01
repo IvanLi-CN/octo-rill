@@ -998,7 +998,7 @@ pub(crate) async fn admin_patch_llm_runtime_config(
         .bind(now_at)
         .execute(&mut *tx)
         .await?;
-        clear_credential_park_cooldowns(&mut *tx, now_at).await?;
+        reset_model_backoffs(&mut *tx, now_at).await?;
         tx.commit().await
     }
     .await;
@@ -1009,15 +1009,12 @@ pub(crate) async fn admin_patch_llm_runtime_config(
     crate::postgres_admin_llm::status(State(state), session).await
 }
 
-async fn clear_credential_park_cooldowns<'c, E>(
-    executor: E,
-    now: DateTime<Utc>,
-) -> Result<u64, sqlx::Error>
+async fn reset_model_backoffs<'c, E>(executor: E, now: DateTime<Utc>) -> Result<u64, sqlx::Error>
 where
     E: sqlx::Executor<'c, Database = Postgres>,
 {
     sqlx::query(
-        "UPDATE public.llm_model_health SET cooldown_until = NULL, updated_at = $1 WHERE last_failure_class = 'configuration' AND cooldown_until IS NOT NULL",
+        "UPDATE public.llm_model_health SET relevant_failure_count = 0, window_started_at = NULL, cooldown_until = NULL, updated_at = $1 WHERE relevant_failure_count <> 0 OR cooldown_until IS NOT NULL",
     )
     .bind(now)
     .execute(executor)
@@ -1800,14 +1797,13 @@ pub(crate) async fn admin_patch_translation_runtime_config(
 
 #[cfg(test)]
 mod tests {
-    use super::clear_credential_park_cooldowns;
+    use super::reset_model_backoffs;
     use chrono::{Duration, Utc};
     use sqlx::PgPool;
 
     #[tokio::test]
     #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
-    async fn clear_credential_park_cooldowns_clears_only_configuration_rows() -> anyhow::Result<()>
-    {
+    async fn reset_model_backoffs_clears_every_model_run() -> anyhow::Result<()> {
         let admin_url = std::env::var("TEST_PG_TRANSLATE_URL")?;
         let admin = PgPool::connect(&admin_url).await?;
         let database = format!("admin_health_{}", crate::local_id::generate_local_id());
@@ -1820,35 +1816,37 @@ mod tests {
         let result = async {
             sqlx::raw_sql(
                 r#"
-                CREATE TABLE public.llm_model_health(model text PRIMARY KEY, relevant_failure_count bigint NOT NULL DEFAULT 0, window_started_at timestamptz, cooldown_until timestamptz, last_failure_class text, last_failure_at timestamptz, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL);
+                CREATE TABLE public.llm_model_health(model text PRIMARY KEY, relevant_failure_count integer NOT NULL DEFAULT 0, window_started_at timestamptz, cooldown_until timestamptz, last_failure_class text, last_failure_at timestamptz, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL);
                 "#,
             )
             .execute(&pool)
             .await?;
             let now = Utc::now();
             sqlx::query(
-                "INSERT INTO public.llm_model_health(model, relevant_failure_count, cooldown_until, last_failure_class, created_at, updated_at) VALUES ('parked', 2, $1, 'configuration', $2, $2), ('cooling', 2, $3, 'rate_limited', $2, $2)",
+                "INSERT INTO public.llm_model_health(model, relevant_failure_count, cooldown_until, last_failure_class, created_at, updated_at) VALUES ('rejected', 2, $1, 'configuration', $2, $2), ('cooling', 2, $3, 'rate_limited', $2, $2)",
             )
-            .bind(now + Duration::hours(24))
+            .bind(now + Duration::seconds(10))
             .bind(now)
             .bind(now + Duration::minutes(5))
             .execute(&pool)
             .await?;
-            let updated = clear_credential_park_cooldowns(&pool, now).await?;
-            assert_eq!(updated, 1);
-            let parked: (Option<chrono::DateTime<Utc>>, Option<String>) = sqlx::query_as(
-                "SELECT cooldown_until, last_failure_class FROM public.llm_model_health WHERE model = 'parked'",
+            let updated = reset_model_backoffs(&pool, now).await?;
+            assert_eq!(updated, 2);
+            let rejected: (Option<chrono::DateTime<Utc>>, Option<String>, i64) = sqlx::query_as(
+                "SELECT cooldown_until, last_failure_class, relevant_failure_count::bigint FROM public.llm_model_health WHERE model = 'rejected'",
             )
             .fetch_one(&pool)
             .await?;
-            assert_eq!(parked.0, None);
-            assert_eq!(parked.1.as_deref(), Some("configuration"));
-            let cooling: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
-                "SELECT cooldown_until FROM public.llm_model_health WHERE model = 'cooling'",
+            assert_eq!(rejected.0, None);
+            assert_eq!(rejected.1.as_deref(), Some("configuration"));
+            assert_eq!(rejected.2, 0);
+            let cooling: (Option<chrono::DateTime<Utc>>, i64) = sqlx::query_as(
+                "SELECT cooldown_until, relevant_failure_count::bigint FROM public.llm_model_health WHERE model = 'cooling'",
             )
             .fetch_one(&pool)
             .await?;
-            assert!(cooling.is_some_and(|until| until > now));
+            assert_eq!(cooling.0, None);
+            assert_eq!(cooling.1, 0);
             Ok::<_, anyhow::Error>(())
         }
         .await;

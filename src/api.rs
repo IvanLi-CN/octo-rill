@@ -7713,8 +7713,8 @@ pub async fn admin_patch_llm_runtime_config(
         .await?;
         admin_runtime::sync_persisted_runtime_settings(state.clone()).await?;
         // Saving the runtime LLM configuration is the operator's signal that a
-        // credential rejection may be resolved; re-admit parked models.
-        for health in state.llm_scheduler.release_model_parks().await {
+        // model-level failure may be resolved; clear every model's backoff.
+        for health in state.llm_scheduler.reset_model_backoffs().await {
             admin_runtime::upsert_llm_model_health(&state.pool, &state.sqlite_writer, &health)
                 .await?;
         }
@@ -45624,6 +45624,23 @@ body={}
                             [(header::CONTENT_TYPE, "application/json")],
                             Json(json!({"error": "batch should not be used"})),
                         );
+                    } else if user_prompt.contains("请把下面多个 Markdown chunk 翻译为中文")
+                    {
+                        route_detail_chunk_calls.fetch_add(1, Ordering::SeqCst);
+                        let items = user_prompt
+                            .split("chunk_markdown:\n")
+                            .skip(1)
+                            .enumerate()
+                            .map(|(index, rest)| {
+                                let chunk = rest
+                                    .split("\n---\n")
+                                    .next()
+                                    .unwrap_or_default()
+                                    .trim_end_matches('\n');
+                                json!({"chunk_index": index + 1, "summary_md": chunk})
+                            })
+                            .collect::<Vec<_>>();
+                        json!({"items": items}).to_string()
                     } else if system_prompt.contains("只把 GitHub Release 标题翻译成自然中文")
                     {
                         route_title_calls.fetch_add(1, Ordering::SeqCst);

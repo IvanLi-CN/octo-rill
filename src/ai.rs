@@ -52,14 +52,37 @@ const LLM_RETRY_BACKOFF_CAP: Duration = Duration::from_secs(5);
 const LLM_RETRY_BACKOFF_JITTER_MAX_MS: u64 = 250;
 const LLM_CALL_LOG_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const LLM_CALL_LOG_CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 60);
-const LLM_MODEL_FINAL_FAILURE_THRESHOLD: u32 = 2;
-const LLM_MODEL_FAILURE_WINDOW: Duration = Duration::from_secs(10 * 60);
-const LLM_MODEL_FAILURE_COOLDOWN: Duration = Duration::from_secs(10 * 60);
-/// How long a model stays out of routing after the gateway rejects its
-/// credentials (HTTP 401/403). This is a model-level fault, not a transient
-/// upstream problem, so retrying the same model soon only burns attempts.
-/// Operators clear it earlier by saving the LLM runtime configuration.
-const LLM_MODEL_CREDENTIAL_REJECTION_COOLDOWN: Duration = Duration::from_secs(24 * 60 * 60);
+/// The first three consecutive model failures each rest for ten seconds, so a
+/// transient blip is probed again inside the first minute.
+const LLM_MODEL_BACKOFF_FAST_DELAY: Duration = Duration::from_secs(10);
+const LLM_MODEL_BACKOFF_FAST_FAILURES: u32 = 3;
+/// After the fast retries the delay doubles from one minute, capped at half an
+/// hour. This carries credential rejections too: a permanently rejected model
+/// is re-probed every half hour instead of being removed for a day.
+const LLM_MODEL_BACKOFF_SLOW_BASE: Duration = Duration::from_secs(60);
+const LLM_MODEL_BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
+
+fn llm_model_backoff_delay(consecutive_failures: u32) -> Duration {
+    if consecutive_failures <= LLM_MODEL_BACKOFF_FAST_FAILURES {
+        return LLM_MODEL_BACKOFF_FAST_DELAY;
+    }
+    let doublings = consecutive_failures
+        .saturating_sub(LLM_MODEL_BACKOFF_FAST_FAILURES + 1)
+        .min(20);
+    let seconds = LLM_MODEL_BACKOFF_SLOW_BASE
+        .as_secs()
+        .saturating_mul(1u64 << doublings)
+        .min(LLM_MODEL_BACKOFF_MAX.as_secs());
+    Duration::from_secs(seconds)
+}
+
+/// Old releases wrote a 24-hour credential park. Clamp any future cooldown to
+/// the current policy cap when health is loaded, so an upgrade cannot keep a
+/// model out of routing for a day.
+fn clamp_model_cooldown(until: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
+    let cap_seconds = i64::try_from(LLM_MODEL_BACKOFF_MAX.as_secs()).unwrap_or(i64::MAX);
+    until.min(now + chrono::Duration::seconds(cap_seconds))
+}
 const AI_RESPONSE_MISSING_CONTENT_ERROR: &str =
     crate::llm_contract::AI_RESPONSE_MISSING_CONTENT_ERROR;
 
@@ -267,6 +290,7 @@ impl LlmScheduler {
 
     pub async fn set_model_health(&self, health: Vec<admin_runtime::LlmModelHealth>) {
         let mut routing = self.routing.write().await;
+        let now = Utc::now();
         for item in health {
             let model = normalize_model_name(item.model.as_str());
             if model.is_empty() {
@@ -286,7 +310,7 @@ impl LlmScheduler {
                         .cooldown_until
                         .as_deref()
                         .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-                        .map(|value| value.with_timezone(&Utc)),
+                        .map(|value| clamp_model_cooldown(value.with_timezone(&Utc), now)),
                     last_failure_class: item.last_failure_class,
                     last_failure_at: item
                         .last_failure_at
@@ -337,7 +361,6 @@ impl LlmScheduler {
                 let health = health_for_model(&routing.health, model)
                     .cloned()
                     .unwrap_or_default();
-                let parked = model_route_is_parked(&health, now);
                 let cooldown_until = health
                     .cooldown_until
                     .filter(|cooldown_until| *cooldown_until > now)
@@ -345,9 +368,7 @@ impl LlmScheduler {
                 LlmSchedulerModelRuntimeStatus {
                     model: model.clone(),
                     priority: i64::try_from(idx + 1).unwrap_or(i64::MAX),
-                    status: if parked {
-                        "parked"
-                    } else if cooldown_until.is_some() {
+                    status: if cooldown_until.is_some() {
                         "cooldown"
                     } else {
                         "ready"
@@ -375,57 +396,14 @@ impl LlmScheduler {
         let routing = self.routing.read().await;
         let now = Utc::now();
         let ordered_models = effective_routing_models(&routing.ordered_models, fallback_model);
-        let mut ready = Vec::new();
-        let mut cooled = Vec::new();
-        for model in ordered_models {
-            let entry = health_for_model(&routing.health, &model);
-            if entry.is_some_and(|entry| model_route_is_parked(entry, now)) {
-                continue;
-            }
-            let cooldown_until = entry.and_then(|entry| entry.cooldown_until);
-            if cooldown_until.is_none_or(|until| until <= now) {
-                ready.push(model);
-            } else {
-                cooled.push((model, cooldown_until.expect("cooldown is present")));
-            }
-        }
-        if !ready.is_empty() {
-            return ready;
-        }
-        cooled.sort_by_key(|(_, until)| *until);
-        cooled.into_iter().take(1).map(|(model, _)| model).collect()
+        ready_models(&ordered_models, &routing.health, now)
     }
 
     pub async fn route_candidates_for_models(&self, ordered_snapshot: &[String]) -> Vec<String> {
         let routing = self.routing.read().await;
         let now = Utc::now();
         let ordered_models = effective_routing_models(ordered_snapshot, None);
-        let mut ready = Vec::new();
-        let mut cooled = Vec::new();
-        for model in ordered_models {
-            let entry = health_for_model(&routing.health, &model);
-            if entry.is_some_and(|entry| model_route_is_parked(entry, now)) {
-                continue;
-            }
-            let cooldown_until = entry.and_then(|entry| entry.cooldown_until);
-            if cooldown_until.is_none_or(|until| until <= now) {
-                ready.push(model);
-            } else if let Some(until) = cooldown_until {
-                cooled.push((model, until));
-            }
-        }
-        if !ready.is_empty() {
-            return ready;
-        }
-        cooled.sort_by_key(|(_, until)| *until);
-        cooled.into_iter().take(1).map(|(model, _)| model).collect()
-    }
-
-    pub async fn is_model_parked(&self, model: &str) -> bool {
-        let routing = self.routing.read().await;
-        let now = Utc::now();
-        health_for_model(&routing.health, model)
-            .is_some_and(|entry| model_route_is_parked(entry, now))
+        ready_models(&ordered_models, &routing.health, now)
     }
 
     pub async fn all_routes_cooldown_until(&self, ordered_snapshot: &[String]) -> Option<String> {
@@ -438,38 +416,37 @@ impl LlmScheduler {
         let mut cooldowns = Vec::with_capacity(ordered_models.len());
         for model in &ordered_models {
             let entry = health_for_model(&routing.health, model);
-            if entry.is_some_and(|entry| model_route_is_parked(entry, now)) {
-                // A parked model is not cooling down: no timer makes it usable
-                // again on its own terms that work could wait for.
-                return None;
-            }
             let cooldown_until =
-                entry.and_then(|entry| entry.cooldown_until.filter(|until| *until > now));
-            let cooldown_until = cooldown_until?;
+                entry.and_then(|entry| entry.cooldown_until.filter(|until| *until > now))?;
             cooldowns.push(cooldown_until);
         }
         cooldowns.into_iter().min().map(|until| until.to_rfc3339())
     }
 
-    pub async fn record_model_success(&self, model: &str) {
+    pub async fn record_model_success(&self, model: &str) -> Option<admin_runtime::LlmModelHealth> {
         let normalized = normalize_model_name(model);
         if normalized.is_empty() {
-            return;
+            return None;
         }
-        let now = Utc::now();
         let mut routing = self.routing.write().await;
-        let entry = routing
-            .health
-            .entry(normalized)
-            .or_insert_with(ModelRouteHealthState::default);
-        let parked = model_route_is_parked(entry, now);
-        if entry
-            .cooldown_until
-            .is_some_and(|cooldown_until| cooldown_until <= now)
-            || parked
+        let entry = routing.health.get_mut(&normalized)?;
+        if entry.relevant_failure_count == 0
+            && entry.window_started_at.is_none()
+            && entry.cooldown_until.is_none()
         {
-            entry.cooldown_until = None;
+            return None;
         }
+        entry.relevant_failure_count = 0;
+        entry.window_started_at = None;
+        entry.cooldown_until = None;
+        Some(admin_runtime::LlmModelHealth {
+            model: normalized,
+            relevant_failure_count: 0,
+            window_started_at: None,
+            cooldown_until: None,
+            last_failure_class: entry.last_failure_class.clone(),
+            last_failure_at: entry.last_failure_at.map(|value| value.to_rfc3339()),
+        })
     }
 
     pub async fn record_model_final_failure(
@@ -479,45 +456,6 @@ impl LlmScheduler {
     ) -> Option<admin_runtime::LlmModelHealth> {
         let normalized = normalize_model_name(model);
         let failure_class = LlmFailureClass::from_str(failure_class)?;
-        if normalized.is_empty() || !failure_class.is_recoverable() {
-            return None;
-        }
-        let now = Utc::now();
-        let mut routing = self.routing.write().await;
-        let entry = routing
-            .health
-            .entry(normalized.clone())
-            .or_insert_with(ModelRouteHealthState::default);
-        if entry.window_started_at.is_none_or(|started| {
-            now.signed_duration_since(started).num_seconds()
-                >= i64::try_from(LLM_MODEL_FAILURE_WINDOW.as_secs()).unwrap_or(i64::MAX)
-        }) {
-            entry.relevant_failure_count = 0;
-            entry.window_started_at = Some(now);
-        }
-        entry.relevant_failure_count = entry.relevant_failure_count.saturating_add(1);
-        entry.last_failure_class = Some(failure_class.as_str().to_owned());
-        entry.last_failure_at = Some(now);
-        if entry.relevant_failure_count >= LLM_MODEL_FINAL_FAILURE_THRESHOLD {
-            let seconds = i64::try_from(LLM_MODEL_FAILURE_COOLDOWN.as_secs()).unwrap_or(i64::MAX);
-            entry.cooldown_until = Some(now + chrono::Duration::seconds(seconds));
-        }
-        Some(admin_runtime::LlmModelHealth {
-            model: normalized,
-            relevant_failure_count: i64::from(entry.relevant_failure_count),
-            window_started_at: entry.window_started_at.map(|value| value.to_rfc3339()),
-            cooldown_until: entry.cooldown_until.map(|value| value.to_rfc3339()),
-            last_failure_class: entry.last_failure_class.clone(),
-            last_failure_at: entry.last_failure_at.map(|value| value.to_rfc3339()),
-        })
-    }
-
-    /// Takes a model out of routing after the upstream gateway rejected its
-    /// credentials (HTTP 401/403). The park is persisted as a `configuration`
-    /// health row with a long cooldown, so it survives restarts until the
-    /// cooldown expires or an operator saves the LLM runtime configuration.
-    pub async fn park_model(&self, model: &str) -> Option<admin_runtime::LlmModelHealth> {
-        let normalized = normalize_model_name(model);
         if normalized.is_empty() {
             return None;
         }
@@ -527,15 +465,14 @@ impl LlmScheduler {
             .health
             .entry(normalized.clone())
             .or_insert_with(ModelRouteHealthState::default);
-        if entry.window_started_at.is_none() {
-            entry.window_started_at = Some(now);
-        }
         entry.relevant_failure_count = entry.relevant_failure_count.saturating_add(1);
-        entry.last_failure_class = Some(LlmFailureClass::Configuration.as_str().to_owned());
+        entry.window_started_at = None;
+        entry.last_failure_class = Some(failure_class.as_str().to_owned());
         entry.last_failure_at = Some(now);
-        let seconds =
-            i64::try_from(LLM_MODEL_CREDENTIAL_REJECTION_COOLDOWN.as_secs()).unwrap_or(i64::MAX);
-        entry.cooldown_until = Some(now + chrono::Duration::seconds(seconds));
+        let backoff = llm_model_backoff_delay(entry.relevant_failure_count);
+        entry.cooldown_until = Some(
+            now + chrono::Duration::seconds(i64::try_from(backoff.as_secs()).unwrap_or(i64::MAX)),
+        );
         Some(admin_runtime::LlmModelHealth {
             model: normalized,
             relevant_failure_count: i64::from(entry.relevant_failure_count),
@@ -546,29 +483,27 @@ impl LlmScheduler {
         })
     }
 
-    /// Clears credential-rejection parks after an operator saves the LLM
-    /// runtime configuration. Returns the health rows that must be persisted
-    /// without a cooldown so a later reload does not restore the park.
-    pub async fn release_model_parks(&self) -> Vec<admin_runtime::LlmModelHealth> {
-        let now = Utc::now();
+    /// Clears every model's consecutive-failure count and backoff after an
+    /// operator saves the LLM runtime configuration. Returns the health rows
+    /// that must be persisted so a later reload does not restore the backoff.
+    pub async fn reset_model_backoffs(&self) -> Vec<admin_runtime::LlmModelHealth> {
         let mut routing = self.routing.write().await;
-        let mut released = Vec::new();
+        let mut reset = Vec::new();
         for (model, entry) in routing.health.iter_mut() {
-            if !model_route_is_parked(entry, now) {
-                continue;
-            }
+            entry.relevant_failure_count = 0;
+            entry.window_started_at = None;
             entry.cooldown_until = None;
-            released.push(admin_runtime::LlmModelHealth {
+            reset.push(admin_runtime::LlmModelHealth {
                 model: model.clone(),
-                relevant_failure_count: i64::from(entry.relevant_failure_count),
-                window_started_at: entry.window_started_at.map(|value| value.to_rfc3339()),
+                relevant_failure_count: 0,
+                window_started_at: None,
                 cooldown_until: None,
                 last_failure_class: entry.last_failure_class.clone(),
                 last_failure_at: entry.last_failure_at.map(|value| value.to_rfc3339()),
             });
         }
-        released.sort_by(|left, right| left.model.cmp(&right.model));
-        released
+        reset.sort_by(|left, right| left.model.cmp(&right.model));
+        reset
     }
 
     pub fn runtime_status(&self) -> LlmSchedulerRuntimeStatus {
@@ -684,34 +619,33 @@ fn select_model_from_routing<'a>(
     health: &HashMap<String, ModelRouteHealthState>,
     now: DateTime<Utc>,
 ) -> Option<&'a str> {
-    let mut earliest_cooled: Option<(&'a str, DateTime<Utc>)> = None;
     for model in ordered_models {
         let entry = health_for_model(health, model);
-        if entry.is_some_and(|entry| model_route_is_parked(entry, now)) {
-            continue;
-        }
-        let Some(cooldown_until) = entry.and_then(|entry| entry.cooldown_until) else {
+        let cooling = entry
+            .and_then(|entry| entry.cooldown_until)
+            .is_some_and(|until| until > now);
+        if !cooling {
             return Some(model.as_str());
-        };
-        if cooldown_until <= now {
-            return Some(model.as_str());
-        }
-        match earliest_cooled {
-            Some((_, earliest)) if earliest <= cooldown_until => {}
-            _ => earliest_cooled = Some((model.as_str(), cooldown_until)),
         }
     }
-    earliest_cooled.map(|(model, _)| model)
+    None
 }
 
-/// A model is parked when its last recorded failure was a credential rejection
-/// and its cooldown is still in the future. Parked models are never returned by
-/// candidate selection, not even as the last-resort cooled candidate.
-fn model_route_is_parked(entry: &ModelRouteHealthState, now: DateTime<Utc>) -> bool {
-    entry.last_failure_class.as_deref() == Some(LlmFailureClass::Configuration.as_str())
-        && entry
-            .cooldown_until
-            .is_some_and(|cooldown_until| cooldown_until > now)
+/// Models that are not in a future backoff, in administrator priority order.
+fn ready_models(
+    ordered_models: &[String],
+    health: &HashMap<String, ModelRouteHealthState>,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    ordered_models
+        .iter()
+        .filter(|model| {
+            health_for_model(health, model)
+                .and_then(|entry| entry.cooldown_until)
+                .is_none_or(|until| until <= now)
+        })
+        .cloned()
+        .collect()
 }
 
 fn health_for_model<'a>(
@@ -2562,11 +2496,22 @@ async fn persist_model_failure_health(
     persist_model_health(state, model, failure_class, health).await;
 }
 
-/// Persists the park of a model whose credentials the gateway rejected, so the
-/// route stays out of the candidate list after a restart.
-async fn persist_model_park_health(state: &AppState, model: &str) {
-    let health = state.llm_scheduler.park_model(model).await;
-    persist_model_health(state, model, LlmFailureClass::Configuration, health).await;
+async fn persist_model_success_health(state: &AppState, model: &str) {
+    let Some(health) = state.llm_scheduler.record_model_success(model).await else {
+        return;
+    };
+    if let Err(err) =
+        admin_runtime::upsert_llm_model_health(&state.pool, &state.sqlite_writer, &health).await
+    {
+        tracing::warn!(
+            event = "sqlite.write",
+            operation = "ai.llm_model_health_success_upsert",
+            model = model,
+            error_kind = "persist_failed",
+            error_chain = %observability::error_chain_summary(err.as_ref()),
+            "llm model success health persistence failed"
+        );
+    }
 }
 
 async fn persist_model_health(
@@ -3198,7 +3143,7 @@ pub async fn chat_completion_with_diagnostics_for_config_and_route_with_admissio
     route_snapshot: Option<&[String]>,
     provider_admission: Option<ProviderAdmissionGuard>,
 ) -> Result<ChatCompletionDiagnostic> {
-    let mut candidates = if let Some(route_snapshot) = route_snapshot {
+    let candidates = if let Some(route_snapshot) = route_snapshot {
         state
             .llm_scheduler
             .route_candidates_for_models(route_snapshot)
@@ -3209,15 +3154,6 @@ pub async fn chat_completion_with_diagnostics_for_config_and_route_with_admissio
             .route_candidates(Some(base_ai.model.as_str()))
             .await
     };
-    if candidates.is_empty()
-        && let Some(model) = route_snapshot
-            .and_then(|models| models.first())
-            .map(String::as_str)
-            .filter(|model| !model.trim().is_empty())
-        && !state.llm_scheduler.is_model_parked(model).await
-    {
-        candidates.push(model.to_owned());
-    }
     if candidates.is_empty() {
         return Err(anyhow::Error::new(LlmCallFailure {
             class: LlmFailureClass::Configuration,
@@ -3415,10 +3351,7 @@ pub async fn chat_completion_with_diagnostics_for_config_and_route_with_admissio
         let attempt_result = chat_completion_once(state, &ai, system, user, max_tokens).await;
         match attempt_result {
             Ok(output) => {
-                state
-                    .llm_scheduler
-                    .record_model_success(model_for_call.as_str())
-                    .await;
+                persist_model_success_health(state, model_for_call.as_str()).await;
                 let diagnostic_response_text = redact_llm_diagnostic_text(output.content.as_str());
                 let diagnostic_output_messages_json =
                     redact_llm_diagnostic_text(output.output_messages_json.as_str());
@@ -3625,7 +3558,12 @@ pub async fn chat_completion_with_diagnostics_for_config_and_route_with_admissio
                 }
 
                 if credential_rejected {
-                    persist_model_park_health(state, model_for_call.as_str()).await;
+                    persist_model_failure_health(
+                        state,
+                        model_for_call.as_str(),
+                        LlmFailureClass::Configuration,
+                    )
+                    .await;
                 } else if failure_class.is_recoverable() {
                     persist_model_failure_health(state, model_for_call.as_str(), failure_class)
                         .await;
@@ -8195,7 +8133,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn llm_scheduler_cools_model_after_two_relevant_failures() {
+    async fn llm_scheduler_backs_off_after_relevant_failures() {
         let scheduler = LlmScheduler::new(1);
         scheduler
             .set_model_routing(vec!["model-a".to_owned(), "model-b".to_owned()])
@@ -8205,20 +8143,13 @@ mod tests {
             scheduler.route_candidates(None).await,
             vec!["model-a".to_owned(), "model-b".to_owned()]
         );
-        assert!(
-            scheduler
-                .record_model_final_failure("model-a", "configuration")
-                .await
-                .is_none(),
-            "configuration failures must not affect routing health"
-        );
 
         let first = scheduler
             .record_model_final_failure("model-a", "transient")
             .await
             .expect("first relevant failure should be recorded");
         assert_eq!(first.relevant_failure_count, 1);
-        assert!(first.cooldown_until.is_none());
+        assert!(first.cooldown_until.is_some());
 
         let second = scheduler
             .record_model_final_failure("model-a", "rate_limited")
@@ -8239,6 +8170,13 @@ mod tests {
             .expect("model-a status");
         assert_eq!(model_a.status, "cooldown");
         assert_eq!(model_a.relevant_failure_count, 2);
+
+        assert!(scheduler.record_model_success("model-a").await.is_some());
+        assert_eq!(
+            scheduler.route_candidates(None).await,
+            vec!["model-a".to_owned(), "model-b".to_owned()],
+            "a success clears the model backoff"
+        );
     }
 
     #[tokio::test]
@@ -8266,25 +8204,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn llm_scheduler_parks_credential_rejected_model_until_released() {
+    async fn llm_scheduler_backs_off_credential_rejected_model_until_reset() {
         let scheduler = LlmScheduler::new(1);
         scheduler
             .set_model_routing(vec!["model-a".to_owned(), "model-b".to_owned()])
             .await;
 
-        let health = scheduler.park_model("model-a").await.expect("park model-a");
+        let health = scheduler
+            .record_model_final_failure("model-a", "configuration")
+            .await
+            .expect("back off model-a");
         assert_eq!(health.last_failure_class.as_deref(), Some("configuration"));
-        assert!(health.cooldown_until.is_some());
-        assert!(scheduler.is_model_parked("model-a").await);
+        let cooldown_until = health.cooldown_until.expect("model-a backs off");
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&cooldown_until)
+                .expect("parse cooldown")
+                .with_timezone(&Utc)
+                <= Utc::now() + chrono::Duration::seconds(10)
+        );
         assert_eq!(
             scheduler.route_candidates(None).await,
             vec!["model-b".to_owned()]
         );
 
-        scheduler.park_model("model-b").await.expect("park model-b");
+        scheduler
+            .record_model_final_failure("model-b", "configuration")
+            .await
+            .expect("back off model-b");
         assert!(
             scheduler.route_candidates(None).await.is_empty(),
-            "parked routes must not be used as the last-resort cooled candidate"
+            "a model in backoff is never a last-resort candidate"
         );
         let status = scheduler.routing_status(None).await;
         assert!(status.selected_model_for_new_calls.is_none());
@@ -8292,28 +8241,45 @@ mod tests {
             status
                 .model_statuses
                 .iter()
-                .all(|item| item.status == "parked")
+                .all(|item| item.status == "cooldown")
         );
         assert!(
             scheduler
                 .all_routes_cooldown_until(&["model-a".to_owned(), "model-b".to_owned()])
                 .await
-                .is_none(),
-            "a park is not a provider cooldown that work could wait for"
+                .is_some(),
+            "work can wait for the earliest per-model backoff"
         );
 
-        let released = scheduler.release_model_parks().await;
-        assert_eq!(released.len(), 2);
-        assert!(released.iter().all(|item| item.cooldown_until.is_none()));
-        assert!(!scheduler.is_model_parked("model-a").await);
+        let reset = scheduler.reset_model_backoffs().await;
+        assert_eq!(reset.len(), 2);
+        assert!(
+            reset
+                .iter()
+                .all(|item| item.cooldown_until.is_none() && item.relevant_failure_count == 0)
+        );
         assert_eq!(
             scheduler.route_candidates(None).await,
             vec!["model-a".to_owned(), "model-b".to_owned()]
         );
     }
 
+    #[test]
+    fn llm_model_backoff_schedule_uses_fast_retries_then_exponential_cap() {
+        assert_eq!(llm_model_backoff_delay(1).as_secs(), 10);
+        assert_eq!(llm_model_backoff_delay(2).as_secs(), 10);
+        assert_eq!(llm_model_backoff_delay(3).as_secs(), 10);
+        assert_eq!(llm_model_backoff_delay(4).as_secs(), 60);
+        assert_eq!(llm_model_backoff_delay(5).as_secs(), 120);
+        assert_eq!(llm_model_backoff_delay(6).as_secs(), 240);
+        assert_eq!(llm_model_backoff_delay(7).as_secs(), 480);
+        assert_eq!(llm_model_backoff_delay(8).as_secs(), 960);
+        assert_eq!(llm_model_backoff_delay(9).as_secs(), 1_800);
+        assert_eq!(llm_model_backoff_delay(50).as_secs(), 1_800);
+    }
+
     #[tokio::test]
-    async fn llm_scheduler_restores_persisted_park_until_cooldown_expires() {
+    async fn llm_scheduler_restores_persisted_backoff_until_cooldown_expires() {
         let scheduler = LlmScheduler::new(1);
         scheduler
             .set_model_routing(vec!["model-a".to_owned(), "model-b".to_owned()])
@@ -8340,7 +8306,17 @@ mod tests {
             .iter()
             .find(|item| item.model == "model-a")
             .expect("model-a status");
-        assert_eq!(model_a.status, "parked");
+        assert_eq!(model_a.status, "cooldown");
+        let loaded_cooldown = model_a
+            .cooldown_until
+            .as_deref()
+            .expect("persisted cooldown");
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(loaded_cooldown)
+                .expect("parse loaded cooldown")
+                .with_timezone(&Utc)
+                <= Utc::now() + chrono::Duration::seconds(30 * 60)
+        );
 
         scheduler
             .set_model_health(vec![admin_runtime::LlmModelHealth {
@@ -8356,7 +8332,7 @@ mod tests {
         assert_eq!(
             scheduler.route_candidates(None).await,
             vec!["model-a".to_owned(), "model-b".to_owned()],
-            "an expired park returns the model to the candidate list"
+            "an expired backoff returns the model to the candidate list"
         );
     }
 
@@ -8795,7 +8771,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_completion_parks_model_after_401_and_skips_it_next_call() {
+    async fn chat_completion_backs_off_model_after_401_and_skips_it_next_call() {
         let observed = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
         let recorder = Arc::clone(&observed);
         let base_url = spawn_test_ai_server(Router::new().route(
@@ -8846,7 +8822,7 @@ mod tests {
         )
         .fetch_one(&state.pool)
         .await
-        .expect("parked model health row");
+        .expect("backed-off model health row");
         assert_eq!(
             health
                 .get::<Option<String>, _>("last_failure_class")
@@ -8854,7 +8830,6 @@ mod tests {
             Some("configuration")
         );
         assert!(health.get::<Option<String>, _>("cooldown_until").is_some());
-        assert!(state.llm_scheduler.is_model_parked("model-a").await);
         assert_eq!(
             state.llm_scheduler.route_candidates(None).await,
             vec!["model-b".to_owned()]
@@ -8871,7 +8846,7 @@ mod tests {
                 "model-b".to_owned(),
                 "model-b".to_owned()
             ],
-            "the parked model must not be attempted again"
+            "the backed-off model must not be attempted again"
         );
     }
 

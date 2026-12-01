@@ -2882,21 +2882,39 @@ impl std::fmt::Display for LlmFailure {
 
 impl std::error::Error for LlmFailure {}
 
-/// Legacy routing bounds mirrored from `ai::LlmScheduler`: one logical call
-/// tries at most eight upstream requests, each candidate twice for transient or
-/// rate-limited failures, and a candidate that reaches two failures inside the
-/// rolling window rests for ten minutes.
+/// Routing bounds mirrored from `ai::LlmScheduler`: one logical call tries at
+/// most eight upstream requests, each candidate twice for transient or
+/// rate-limited failures, and a failing candidate rests on a per-model
+/// exponential backoff.
 const ROUTE_MAX_UPSTREAM_ATTEMPTS: usize = 8;
 const ROUTE_ATTEMPTS_PER_MODEL: usize = 2;
-const MODEL_FAILURE_WINDOW_MINUTES: i64 = 10;
-const MODEL_FAILURE_COOLDOWN_MINUTES: i64 = 10;
-const MODEL_CREDENTIAL_COOLDOWN_HOURS: i64 = 24;
-const MODEL_FAILURE_THRESHOLD: i64 = 2;
+/// The first three consecutive failures rest for ten seconds each; after that
+/// the delay doubles from one minute, capped at half an hour.
+const MODEL_BACKOFF_FAST_SECONDS: i64 = 10;
+const MODEL_BACKOFF_FAST_FAILURES: i64 = 3;
+const MODEL_BACKOFF_SLOW_BASE_SECONDS: i64 = 60;
+const MODEL_BACKOFF_MAX_SECONDS: i64 = 30 * 60;
+
+fn model_backoff_seconds(consecutive_failures: i64) -> i64 {
+    if consecutive_failures <= MODEL_BACKOFF_FAST_FAILURES {
+        return MODEL_BACKOFF_FAST_SECONDS;
+    }
+    let doublings = (consecutive_failures - MODEL_BACKOFF_FAST_FAILURES - 1).min(20);
+    MODEL_BACKOFF_SLOW_BASE_SECONDS
+        .saturating_mul(1_i64 << doublings)
+        .min(MODEL_BACKOFF_MAX_SECONDS)
+}
+
+/// Old releases wrote a 24-hour credential park. Clamp any future cooldown to
+/// the current policy cap when health is loaded, so an upgrade cannot keep a
+/// model out of routing for a day.
+pub(crate) fn clamp_model_cooldown(until: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
+    until.min(now + chrono::Duration::seconds(MODEL_BACKOFF_MAX_SECONDS))
+}
 
 #[derive(Debug, Clone, Default)]
 struct ModelRouteHealth {
     cooldown_until: Option<DateTime<Utc>>,
-    last_failure_class: Option<String>,
 }
 
 /// Read the administrator-ordered model list. `AI_MODEL` is retained only as
@@ -2935,15 +2953,13 @@ async fn route_models(pool: &PgPool, fallback_model: &str) -> Result<Vec<String>
 }
 
 async fn load_route_health(pool: &PgPool) -> Result<HashMap<String, ModelRouteHealth>, LlmFailure> {
-    let rows = sqlx::query(
-        "SELECT model, cooldown_until, last_failure_class FROM public.llm_model_health",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|error| {
-        tracing::warn!(%error, "failed to read PostgreSQL LLM model health");
-        LlmFailure::transient()
-    })?;
+    let rows = sqlx::query("SELECT model, cooldown_until FROM public.llm_model_health")
+        .fetch_all(pool)
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "failed to read PostgreSQL LLM model health");
+            LlmFailure::transient()
+        })?;
     let mut health = HashMap::new();
     for row in rows {
         let model = row.try_get::<String, _>("model").map_err(|error| {
@@ -2956,19 +2972,8 @@ async fn load_route_health(pool: &PgPool) -> Result<HashMap<String, ModelRouteHe
                 tracing::warn!(%error, "failed to decode PostgreSQL LLM model health");
                 LlmFailure::transient()
             })?;
-        let last_failure_class = row
-            .try_get::<Option<String>, _>("last_failure_class")
-            .map_err(|error| {
-                tracing::warn!(%error, "failed to decode PostgreSQL LLM model health");
-                LlmFailure::transient()
-            })?;
-        health.insert(
-            model,
-            ModelRouteHealth {
-                cooldown_until,
-                last_failure_class,
-            },
-        );
+        let cooldown_until = cooldown_until.map(|until| clamp_model_cooldown(until, Utc::now()));
+        health.insert(model, ModelRouteHealth { cooldown_until });
     }
     Ok(health)
 }
@@ -2983,39 +2988,24 @@ fn health_for_model<'a>(
         .or_else(|| health.get(normalized.as_str()))
 }
 
-/// Order candidates by administrator order. While any usable model is ready,
-/// only ready models participate. When every usable model is cooling, probe
-/// only the earliest expiry. Credential-parked models stay out entirely until
-/// an operator saves the runtime configuration.
+/// Order candidates by administrator order.
+///
+/// A model in a future backoff is not a candidate, not even as a last resort:
+/// backoff is a hard gate, and an empty result means a provider request must
+/// not be issued until the earliest backoff expires.
 fn route_candidates(
     models: &[String],
     health: &HashMap<String, ModelRouteHealth>,
     now: DateTime<Utc>,
 ) -> Vec<String> {
-    let mut available = Vec::new();
-    let mut cooling = Vec::new();
-    for model in models {
-        let state = health_for_model(health, model);
-        let parked = state.is_some_and(|state| {
-            state.last_failure_class.as_deref() == Some("configuration")
-                && state.cooldown_until.is_some_and(|until| until > now)
-        });
-        if parked {
-            continue;
-        }
-        match state.and_then(|state| state.cooldown_until) {
-            Some(until) if until > now => cooling.push((model.clone(), until)),
-            _ => available.push(model.clone()),
-        }
-    }
-    if !available.is_empty() {
-        return available;
-    }
-    cooling.sort_by_key(|(_, until)| *until);
-    cooling
-        .into_iter()
-        .take(1)
-        .map(|(model, _)| model)
+    models
+        .iter()
+        .filter(|model| {
+            health_for_model(health, model)
+                .and_then(|state| state.cooldown_until)
+                .is_none_or(|until| until <= now)
+        })
+        .cloned()
         .collect()
 }
 
@@ -3047,17 +3037,7 @@ async fn record_model_failure(
     model: &str,
     class: crate::llm_contract::LlmFailureClass,
 ) {
-    record_model_health(pool, model, class, false).await;
-}
-
-async fn park_model(pool: &PgPool, model: &str) {
-    record_model_health(
-        pool,
-        model,
-        crate::llm_contract::LlmFailureClass::Configuration,
-        true,
-    )
-    .await;
+    record_model_health(pool, model, class).await;
 }
 
 /// Read the administrator-ordered model list for a caller outside this module.
@@ -3073,17 +3053,16 @@ pub(crate) async fn route_models_for_runtime(
 /// The persisted route is what an attempt snapshots and fingerprints. The
 /// callable subset applies the same health view the execution path uses
 /// ([`route_candidates`]), so a caller can tell "the administrator configured
-/// models" apart from "an attempt right now can reach a provider". Credential
-/// parks and cooldowns live only in `llm_model_health`, so reading the persisted
-/// list alone cannot answer the second question.
+/// models" apart from "an attempt right now can reach a provider". Per-model
+/// backoff lives only in `llm_model_health`, so reading the persisted list alone
+/// cannot answer the second question.
 pub(crate) struct AttemptRoute {
     /// The administrator-ordered persisted route, including the runtime model
     /// fallback. This is the route an attempt is bound to.
     pub(crate) models: Vec<String>,
-    /// The models a fresh attempt could call now: ready models first, or the
-    /// earliest-expiring model as a probe when every usable model is cooling.
-    /// Empty means every routed model is credential-parked, so an attempt would
-    /// fail without issuing any provider request.
+    /// The models a fresh attempt could call now: routed models outside their
+    /// backoff. Empty means every routed model is backing off, so an attempt
+    /// would fail without issuing any provider request.
     pub(crate) callable: Vec<String>,
 }
 
@@ -3102,7 +3081,6 @@ async fn record_model_health(
     pool: &PgPool,
     model: &str,
     class: crate::llm_contract::LlmFailureClass,
-    park: bool,
 ) {
     if model.trim().is_empty() {
         return;
@@ -3118,53 +3096,19 @@ async fn record_model_health(
         .execute(&mut *tx)
         .await?;
         let row = sqlx::query(
-            "SELECT relevant_failure_count, window_started_at, cooldown_until FROM public.llm_model_health WHERE model = $1 FOR UPDATE",
+            "SELECT relevant_failure_count::bigint FROM public.llm_model_health WHERE model = $1 FOR UPDATE",
         )
         .bind(model)
         .fetch_one(&mut *tx)
         .await?;
         let previous_count = row.try_get::<i64, _>("relevant_failure_count").unwrap_or(0);
-        let previous_window = row
-            .try_get::<Option<DateTime<Utc>>, _>("window_started_at")
-            .ok()
-            .flatten();
-        let existing_cooldown = row
-            .try_get::<Option<DateTime<Utc>>, _>("cooldown_until")
-            .ok()
-            .flatten()
-            .filter(|until| *until > now);
-        let within_window = previous_window.is_some_and(|started| {
-            now.signed_duration_since(started) < chrono::Duration::minutes(MODEL_FAILURE_WINDOW_MINUTES)
-        });
-        let count = if within_window {
-            previous_count.saturating_add(1)
-        } else {
-            1
-        };
-        let window_started = if within_window {
-            previous_window.unwrap_or(now)
-        } else {
-            now
-        };
-        let requested_cooldown = if park {
-            Some(now + chrono::Duration::hours(MODEL_CREDENTIAL_COOLDOWN_HOURS))
-        } else if count >= MODEL_FAILURE_THRESHOLD {
-            Some(now + chrono::Duration::minutes(MODEL_FAILURE_COOLDOWN_MINUTES))
-        } else {
-            None
-        };
-        let cooldown_until = match (existing_cooldown, requested_cooldown) {
-            (Some(existing), Some(requested)) => Some(existing.max(requested)),
-            (Some(existing), None) => Some(existing),
-            (None, Some(requested)) => Some(requested),
-            (None, None) => None,
-        };
+        let count = previous_count.saturating_add(1);
+        let cooldown_until = now + chrono::Duration::seconds(model_backoff_seconds(count));
         sqlx::query(
-            "UPDATE public.llm_model_health SET relevant_failure_count = $2, window_started_at = $3, cooldown_until = $4, last_failure_class = $5, last_failure_at = $6, updated_at = $6 WHERE model = $1",
+            "UPDATE public.llm_model_health SET relevant_failure_count = $2, window_started_at = NULL, cooldown_until = $3, last_failure_class = $4, last_failure_at = $5, updated_at = $5 WHERE model = $1",
         )
         .bind(model)
         .bind(count)
-        .bind(window_started)
         .bind(cooldown_until)
         .bind(class.as_str())
         .bind(now)
@@ -3176,6 +3120,23 @@ async fn record_model_health(
     .await;
     if let Err(error) = result {
         tracing::warn!(%error, model, "failed to persist PostgreSQL model route health");
+    }
+}
+
+/// A model success ends its consecutive-failure run and clears its backoff.
+async fn record_model_success(pool: &PgPool, model: &str) {
+    if model.trim().is_empty() {
+        return;
+    }
+    let result = sqlx::query(
+        "UPDATE public.llm_model_health SET relevant_failure_count = 0, window_started_at = NULL, cooldown_until = NULL, updated_at = $2 WHERE model = $1",
+    )
+    .bind(model)
+    .bind(Utc::now())
+    .execute(pool)
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(%error, model, "failed to persist PostgreSQL model route success");
     }
 }
 
@@ -3333,14 +3294,17 @@ impl AuditRecorder<'_> {
                 }
 
                 match outcome {
-                    Ok(response) => return Ok(response.content),
+                    Ok(response) => {
+                        record_model_success(self.pool, model.as_str()).await;
+                        return Ok(response.content);
+                    }
                     Err(failure) => {
                         let class = failure.error.class;
                         let http_status = failure.http_status;
                         last_failure = Some(failure.error);
                         if class == crate::llm_contract::LlmFailureClass::Configuration {
                             if is_credential_rejection(http_status) {
-                                park_model(self.pool, model.as_str()).await;
+                                record_model_failure(self.pool, model.as_str(), class).await;
                             }
                             break;
                         }
@@ -3937,6 +3901,7 @@ pub(crate) async fn complete_with_audit(
             }
             match outcome {
                 Ok(response) => {
+                    record_model_success(pool, model.as_str()).await;
                     return Ok(AuditedCompletion {
                         content: response.content,
                         call_id: inserted.then_some(call_id),
@@ -3955,7 +3920,7 @@ pub(crate) async fn complete_with_audit(
                     last_failure = Some(failure.error);
                     if class == crate::llm_contract::LlmFailureClass::Configuration {
                         if is_credential_rejection(http_status) {
-                            park_model(pool, model.as_str()).await;
+                            record_model_failure(pool, model.as_str(), class).await;
                         }
                         break;
                     }
@@ -4217,9 +4182,9 @@ mod tests {
     use super::{
         ModelRouteHealth, Target, TargetKind, admit_release_detail_translations, audit_recorder,
         chunk_chars_for_input_limit, classify_upstream_failure, deduped_release_ids,
-        is_credential_rejection, load_route_health, park_model, publish_finished_translation,
-        record_model_failure, release_has_translatable_content, route_candidates, route_models,
-        start_attempt,
+        is_credential_rejection, load_route_health, model_backoff_seconds,
+        publish_finished_translation, record_model_failure, record_model_success,
+        release_has_translatable_content, route_candidates, route_models, start_attempt,
     };
     use crate::translations::TranslationSourceBlock;
 
@@ -4278,7 +4243,7 @@ mod tests {
                 INSERT INTO public.content_identity_upgrade_control(id, status, phase) VALUES (1, 'completed', 'complete');
                 CREATE TABLE public.admin_runtime_settings(id integer PRIMARY KEY, llm_models_json text NOT NULL);
                 INSERT INTO public.admin_runtime_settings(id, llm_models_json) VALUES (1, '["m1"]');
-                CREATE TABLE public.llm_model_health(model text PRIMARY KEY, relevant_failure_count bigint NOT NULL DEFAULT 0, window_started_at timestamptz, cooldown_until timestamptz, last_failure_class text, last_failure_at timestamptz, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL);
+                CREATE TABLE public.llm_model_health(model text PRIMARY KEY, relevant_failure_count integer NOT NULL DEFAULT 0, window_started_at timestamptz, cooldown_until timestamptz, last_failure_class text, last_failure_at timestamptz, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL);
                 CREATE TABLE public.translation_work_items(id text PRIMARY KEY, dedupe_key text UNIQUE NOT NULL, scope_user_id text NOT NULL, kind text NOT NULL, variant text NOT NULL, entity_id text NOT NULL, target_lang text NOT NULL, protocol_version text NOT NULL, model_profile text NOT NULL, source_hash text NOT NULL, source_blocks_json text NOT NULL, target_slots_json text NOT NULL, token_estimate integer NOT NULL, deadline_at text NOT NULL, status text NOT NULL, result_status text, error_text text, created_at text NOT NULL, finished_at text, updated_at text NOT NULL);
                 CREATE TABLE public.translation_requests(id text PRIMARY KEY, mode text NOT NULL, source text NOT NULL, request_origin text NOT NULL, requested_by text, scope_user_id text NOT NULL, producer_ref text NOT NULL, kind text NOT NULL, variant text NOT NULL, entity_id text NOT NULL, target_lang text NOT NULL, max_wait_ms integer NOT NULL, source_hash text NOT NULL, source_blocks_json text NOT NULL, target_slots_json text NOT NULL, work_item_id text, status text NOT NULL, result_status text, error_text text, created_at text NOT NULL, started_at text, finished_at text, updated_at text NOT NULL);
                 CREATE TABLE public.job_tasks(id text PRIMARY KEY, task_type text NOT NULL, status text NOT NULL, source text NOT NULL, requested_by text, payload_json text NOT NULL, created_at text NOT NULL, updated_at text NOT NULL);
@@ -4616,7 +4581,32 @@ mod tests {
     }
 
     #[test]
-    fn route_candidates_uses_only_ready_models() {
+    fn model_backoff_schedule_uses_fast_retries_then_exponential_cap() {
+        assert_eq!(model_backoff_seconds(1), 10);
+        assert_eq!(model_backoff_seconds(2), 10);
+        assert_eq!(model_backoff_seconds(3), 10);
+        assert_eq!(model_backoff_seconds(4), 60);
+        assert_eq!(model_backoff_seconds(5), 120);
+        assert_eq!(model_backoff_seconds(6), 240);
+        assert_eq!(model_backoff_seconds(7), 480);
+        assert_eq!(model_backoff_seconds(8), 960);
+        assert_eq!(model_backoff_seconds(9), 1_800);
+        assert_eq!(model_backoff_seconds(50), 1_800);
+    }
+
+    #[test]
+    fn clamp_model_cooldown_caps_legacy_park() {
+        let now = chrono::Utc::now();
+        assert_eq!(
+            super::clamp_model_cooldown(now + chrono::Duration::hours(24), now),
+            now + chrono::Duration::seconds(1_800)
+        );
+        let short = now + chrono::Duration::minutes(5);
+        assert_eq!(super::clamp_model_cooldown(short, now), short);
+    }
+
+    #[test]
+    fn route_candidates_excludes_models_in_backoff() {
         let now = chrono::Utc::now();
         let models = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
         let mut health = std::collections::HashMap::new();
@@ -4624,14 +4614,12 @@ mod tests {
             "a".to_owned(),
             ModelRouteHealth {
                 cooldown_until: Some(now + chrono::Duration::minutes(5)),
-                last_failure_class: Some("rate_limited".to_owned()),
             },
         );
         health.insert(
             "c".to_owned(),
             ModelRouteHealth {
                 cooldown_until: Some(now + chrono::Duration::minutes(1)),
-                last_failure_class: Some("transient".to_owned()),
             },
         );
         assert_eq!(
@@ -4641,7 +4629,7 @@ mod tests {
     }
 
     #[test]
-    fn route_candidates_probes_single_earliest_cooling_model() {
+    fn route_candidates_returns_empty_when_every_model_is_backing_off() {
         let now = chrono::Utc::now();
         let models = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
         let mut health = std::collections::HashMap::new();
@@ -4649,63 +4637,20 @@ mod tests {
             "a".to_owned(),
             ModelRouteHealth {
                 cooldown_until: Some(now + chrono::Duration::minutes(5)),
-                last_failure_class: Some("rate_limited".to_owned()),
             },
         );
         health.insert(
             "b".to_owned(),
             ModelRouteHealth {
                 cooldown_until: Some(now + chrono::Duration::minutes(2)),
-                last_failure_class: Some("transient".to_owned()),
             },
         );
         health.insert(
             "c".to_owned(),
             ModelRouteHealth {
                 cooldown_until: Some(now + chrono::Duration::minutes(1)),
-                last_failure_class: Some("transient".to_owned()),
             },
         );
-        assert_eq!(
-            route_candidates(&models, &health, now),
-            vec!["c".to_owned()]
-        );
-    }
-
-    #[test]
-    fn route_candidates_skips_credential_parked_models() {
-        let now = chrono::Utc::now();
-        let models = vec!["parked".to_owned(), "ready".to_owned()];
-        let mut health = std::collections::HashMap::new();
-        health.insert(
-            "parked".to_owned(),
-            ModelRouteHealth {
-                cooldown_until: Some(now + chrono::Duration::hours(1)),
-                last_failure_class: Some("configuration".to_owned()),
-            },
-        );
-        assert_eq!(
-            route_candidates(&models, &health, now),
-            vec!["ready".to_owned()]
-        );
-    }
-
-    #[test]
-    fn route_candidates_returns_empty_when_every_model_is_parked() {
-        let now = chrono::Utc::now();
-        let models = vec!["a".to_owned(), "b".to_owned()];
-        let health = models
-            .iter()
-            .map(|model| {
-                (
-                    model.clone(),
-                    ModelRouteHealth {
-                        cooldown_until: Some(now + chrono::Duration::hours(1)),
-                        last_failure_class: Some("configuration".to_owned()),
-                    },
-                )
-            })
-            .collect();
         assert!(route_candidates(&models, &health, now).is_empty());
     }
 
@@ -4718,7 +4663,6 @@ mod tests {
             "model-a".to_owned(),
             ModelRouteHealth {
                 cooldown_until: Some(now + chrono::Duration::minutes(5)),
-                last_failure_class: Some("rate_limited".to_owned()),
             },
         );
         assert_eq!(
@@ -4728,15 +4672,14 @@ mod tests {
     }
 
     #[test]
-    fn route_candidates_treats_cleared_credential_park_as_ready() {
+    fn route_candidates_treats_expired_backoff_as_ready() {
         let now = chrono::Utc::now();
         let models = vec!["cleared".to_owned()];
         let mut health = std::collections::HashMap::new();
         health.insert(
             "cleared".to_owned(),
             ModelRouteHealth {
-                cooldown_until: None,
-                last_failure_class: Some("configuration".to_owned()),
+                cooldown_until: Some(now - chrono::Duration::seconds(1)),
             },
         );
         assert_eq!(
@@ -4773,7 +4716,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
-    async fn postgres_model_health_cools_after_two_failures() -> anyhow::Result<()> {
+    async fn postgres_model_health_backs_off_and_success_resets() -> anyhow::Result<()> {
         use sqlx::PgPool;
         let admin_url = std::env::var("TEST_PG_TRANSLATE_URL")?;
         let admin = PgPool::connect(&admin_url).await?;
@@ -4787,7 +4730,7 @@ mod tests {
         let result = async {
             sqlx::raw_sql(
                 r#"
-                CREATE TABLE public.llm_model_health(model text PRIMARY KEY, relevant_failure_count bigint NOT NULL DEFAULT 0, window_started_at timestamptz, cooldown_until timestamptz, last_failure_class text, last_failure_at timestamptz, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL);
+                CREATE TABLE public.llm_model_health(model text PRIMARY KEY, relevant_failure_count integer NOT NULL DEFAULT 0, window_started_at timestamptz, cooldown_until timestamptz, last_failure_class text, last_failure_at timestamptz, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL);
                 "#,
             )
             .execute(&pool)
@@ -4809,49 +4752,69 @@ mod tests {
                 Option<chrono::DateTime<chrono::Utc>>,
                 Option<String>,
             ) = sqlx::query_as(
-                "SELECT relevant_failure_count, cooldown_until, last_failure_class FROM public.llm_model_health WHERE model = 'model-a'",
+                "SELECT relevant_failure_count::bigint, cooldown_until, last_failure_class FROM public.llm_model_health WHERE model = 'model-a'",
             )
             .fetch_one(&pool)
             .await?;
             assert_eq!(count, 2);
-            assert!(cooldown.is_some());
-            assert_eq!(class.as_deref(), Some("rate_limited"));
-            park_model(&pool, "model-b").await;
-            let (parked_until, parked_class): (Option<chrono::DateTime<chrono::Utc>>, Option<String>) = sqlx::query_as(
-                "SELECT cooldown_until, last_failure_class FROM public.llm_model_health WHERE model = 'model-b'",
-            )
-            .fetch_one(&pool)
-            .await?;
-            assert_eq!(parked_class.as_deref(), Some("configuration"));
+            let cooldown = cooldown.expect("a failure sets a per-model backoff");
             assert!(
-                parked_until.expect("configuration failure parks the model")
-                    > chrono::Utc::now() + chrono::Duration::hours(23)
+                cooldown > chrono::Utc::now()
+                    && cooldown <= chrono::Utc::now() + chrono::Duration::seconds(10)
             );
-            let now = chrono::Utc::now();
-            sqlx::query(
-                "INSERT INTO public.llm_model_health(model, relevant_failure_count, window_started_at, cooldown_until, last_failure_class, created_at, updated_at) VALUES ('model-c', 2, $1, $2, 'rate_limited', $3, $3)",
-            )
-            .bind(now - chrono::Duration::minutes(11))
-            .bind(now + chrono::Duration::minutes(5))
-            .bind(now)
-            .execute(&pool)
-            .await?;
+            assert_eq!(class.as_deref(), Some("rate_limited"));
             record_model_failure(
                 &pool,
-                "model-c",
+                "model-a",
+                crate::llm_contract::LlmFailureClass::RateLimited,
+            )
+            .await;
+            record_model_failure(
+                &pool,
+                "model-a",
                 crate::llm_contract::LlmFailureClass::RateLimited,
             )
             .await;
             let (count, cooldown): (i64, Option<chrono::DateTime<chrono::Utc>>) =
                 sqlx::query_as(
-                    "SELECT relevant_failure_count, cooldown_until FROM public.llm_model_health WHERE model = 'model-c'",
+                    "SELECT relevant_failure_count::bigint, cooldown_until FROM public.llm_model_health WHERE model = 'model-a'",
                 )
                 .fetch_one(&pool)
                 .await?;
-            assert_eq!(count, 1, "the expired failure window restarts the count");
+            assert_eq!(count, 4, "every consecutive failure advances the backoff");
             assert!(
-                cooldown.expect("an active cooldown must survive window rollover")
-                    > now + chrono::Duration::minutes(4)
+                cooldown.expect("the fourth failure doubles to a minute")
+                    > chrono::Utc::now() + chrono::Duration::seconds(55)
+            );
+            record_model_success(&pool, "model-a").await;
+            let (count, cooldown): (i64, Option<chrono::DateTime<chrono::Utc>>) =
+                sqlx::query_as(
+                    "SELECT relevant_failure_count::bigint, cooldown_until FROM public.llm_model_health WHERE model = 'model-a'",
+                )
+                .fetch_one(&pool)
+                .await?;
+            assert_eq!(count, 0, "success ends the consecutive-failure run");
+            assert!(cooldown.is_none());
+            record_model_failure(
+                &pool,
+                "model-b",
+                crate::llm_contract::LlmFailureClass::Configuration,
+            )
+            .await;
+            let (count, cooldown, class): (
+                i64,
+                Option<chrono::DateTime<chrono::Utc>>,
+                Option<String>,
+            ) = sqlx::query_as(
+                "SELECT relevant_failure_count::bigint, cooldown_until, last_failure_class FROM public.llm_model_health WHERE model = 'model-b'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(count, 1);
+            assert_eq!(class.as_deref(), Some("configuration"));
+            assert!(
+                cooldown.expect("a credential rejection backs the model off")
+                    <= chrono::Utc::now() + chrono::Duration::seconds(10)
             );
             Ok::<_, anyhow::Error>(())
         }
@@ -5037,7 +5000,7 @@ mod tests {
                 r#"
                 CREATE TABLE public.admin_runtime_settings(id integer PRIMARY KEY, llm_models_json text NOT NULL);
                 INSERT INTO public.admin_runtime_settings(id, llm_models_json) VALUES (1, '["model-a", "model-b"]');
-                CREATE TABLE public.llm_model_health(model text PRIMARY KEY, relevant_failure_count bigint NOT NULL DEFAULT 0, window_started_at timestamptz, cooldown_until timestamptz, last_failure_class text, last_failure_at timestamptz, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL);
+                CREATE TABLE public.llm_model_health(model text PRIMARY KEY, relevant_failure_count integer NOT NULL DEFAULT 0, window_started_at timestamptz, cooldown_until timestamptz, last_failure_class text, last_failure_at timestamptz, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL);
                 CREATE TABLE public.llm_calls(id text PRIMARY KEY, status text NOT NULL, source text NOT NULL, model text NOT NULL, requested_by text NOT NULL, parent_task_id text, parent_task_type text, max_tokens bigint, attempt_count bigint, scheduler_wait_ms bigint, prompt_text text, input_messages_json text, created_at text NOT NULL, updated_at text NOT NULL, started_at text, final_model text, provider_request_id text, provider_http_status bigint, input_tokens bigint, output_tokens bigint, total_tokens bigint, finish_reason text, failure_class text, error_text text, response_text text, duration_ms bigint, fallback_count bigint, recovery_attempt_count bigint, finished_at text, runtime_owner_id text, lease_heartbeat_at text);
                 CREATE TABLE public.llm_call_events(id text PRIMARY KEY, call_id text NOT NULL, event_type text NOT NULL, status text NOT NULL, source text NOT NULL, requested_by text NOT NULL, parent_task_id text, failure_class text, model text NOT NULL, attempt bigint NOT NULL, payload_json text NOT NULL, created_at text NOT NULL);
                 CREATE TABLE public.translation_attempt_llm_calls(id text PRIMARY KEY, work_item_id text NOT NULL, attempt_no bigint NOT NULL, llm_call_id text NOT NULL, stage text NOT NULL, ordinal bigint NOT NULL, relation_role text NOT NULL, evidence_availability text NOT NULL, created_at timestamptz NOT NULL);
@@ -5089,12 +5052,16 @@ mod tests {
                 Option<chrono::DateTime<chrono::Utc>>,
                 Option<String>,
             ) = sqlx::query_as(
-                "SELECT relevant_failure_count, cooldown_until, last_failure_class FROM public.llm_model_health WHERE model = 'model-a'",
+                "SELECT relevant_failure_count::bigint, cooldown_until, last_failure_class FROM public.llm_model_health WHERE model = 'model-a'",
             )
             .fetch_one(&pool)
             .await?;
             assert_eq!(count, 1, "one logical model failure, not one per attempt");
-            assert!(cooldown.is_none());
+            let cooldown = cooldown.expect("a model failure sets its backoff");
+            assert!(
+                cooldown > chrono::Utc::now()
+                    && cooldown <= chrono::Utc::now() + chrono::Duration::seconds(10)
+            );
             assert_eq!(class.as_deref(), Some("rate_limited"));
             fail_all.store(true, Ordering::SeqCst);
             sqlx::query(
@@ -5149,13 +5116,12 @@ mod tests {
                     "after-park".to_owned()
                 ]
             );
-            let parked_health: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM public.llm_model_health WHERE model IN ('park-401', 'park-403') AND last_failure_class = 'configuration' AND cooldown_until > $1",
+            let backed_off: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.llm_model_health WHERE model IN ('park-401', 'park-403') AND last_failure_class = 'configuration' AND relevant_failure_count = 1 AND cooldown_until > now() AND cooldown_until <= now() + interval '10 seconds'",
             )
-            .bind(chrono::Utc::now() + chrono::Duration::hours(23))
             .fetch_one(&pool)
             .await?;
-            assert_eq!(parked_health, 2);
+            assert_eq!(backed_off, 2);
             let after_park_health: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM public.llm_model_health WHERE model = 'after-park'",
             )

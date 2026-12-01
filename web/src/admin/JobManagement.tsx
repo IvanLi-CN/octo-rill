@@ -7571,29 +7571,20 @@ export function JobManagement({
 														<p className="text-muted-foreground mt-1 text-xs">
 															{modelStatus.status === "cooldown"
 																? `冷却至 ${formatLocalDateTime(modelStatus.cooldown_until)}`
-																: modelStatus.status === "parked"
-																	? `凭据被拒绝，已从路由摘除${
-																			modelStatus.cooldown_until
-																				? `（${formatLocalDateTime(modelStatus.cooldown_until)} 后重试）`
-																				: ""
-																		}`
-																	: "可用"}
+																: "可用"}
 														</p>
 													</div>
 													<div className="flex shrink-0 items-center gap-1">
 														<Badge
 															variant={
-																modelStatus.status === "cooldown" ||
-																modelStatus.status === "parked"
+																modelStatus.status === "cooldown"
 																	? "secondary"
 																	: "outline"
 															}
 														>
 															{modelStatus.status === "cooldown"
 																? "冷却中"
-																: modelStatus.status === "parked"
-																	? "已摘除"
-																	: "就绪"}
+																: "就绪"}
 														</Badge>
 														<LlmCallActionsMenu
 															target={{ model: modelStatus.model }}
@@ -7606,10 +7597,6 @@ export function JobManagement({
 													连续最终失败{" "}
 													{formatCount(modelStatus.consecutive_final_failures)}{" "}
 													次
-												</p>
-												<p className="text-muted-foreground mt-1 text-xs">
-													10 分钟相关失败{" "}
-													{formatCount(modelStatus.relevant_failure_count)} 次
 												</p>
 												<p className="text-muted-foreground mt-1 text-xs">
 													输入上限{" "}
@@ -9014,8 +9001,9 @@ export function JobManagement({
 								))}
 							</div>
 							<p className="text-muted-foreground text-xs">
-								调度会优先使用排在前面的可用模型；单模型 10
-								分钟内两次相关失败后冷却 10 分钟，再自动恢复尝试。
+								调度会优先使用排在前面的可用模型；单模型连续失败按指数退避重试
+								（前三次各 10 秒，之后 1、2、4、8、16 分钟递增，最长 30
+								分钟），成功即恢复。
 							</p>
 						</div>
 						{llmSettingsSaveError ? (
