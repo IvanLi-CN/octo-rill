@@ -3268,7 +3268,7 @@ impl AuditRecorder<'_> {
                     &call_id,
                     self.source,
                     model.as_str(),
-                    self.requested_by,
+                    Some(self.requested_by),
                     self.parent_task_id.as_deref(),
                     self.parent_task_type.as_deref(),
                     max_tokens,
@@ -3546,7 +3546,7 @@ async fn insert_call(
     call_id: &str,
     source: &str,
     model: &str,
-    requested_by: &str,
+    requested_by: Option<&str>,
     parent_task_id: Option<&str>,
     parent_task_type: Option<&str>,
     max_tokens: u32,
@@ -3576,7 +3576,13 @@ async fn insert_call(
             true
         }
         Err(error) => {
-            warn!(%error, call_id, "PostgreSQL LLM call audit insert failed");
+            warn!(
+                %error,
+                call_id,
+                source,
+                requested_by = requested_by.unwrap_or("none"),
+                "PostgreSQL LLM call audit insert failed"
+            );
             false
         }
     }
@@ -3878,7 +3884,7 @@ pub(crate) async fn complete_with_audit(
                 &call_id,
                 source,
                 model.as_str(),
-                requested_by.unwrap_or(""),
+                requested_by,
                 parent_task_id,
                 parent_task_type,
                 max_tokens,
@@ -5330,6 +5336,114 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         }
         .await;
+        pool.close().await;
+        sqlx::query(&format!("DROP DATABASE {database} WITH (FORCE)"))
+            .execute(&admin)
+            .await?;
+        admin.close().await;
+        result
+    }
+
+    /// REQ-RTR-008 regression: global content work has no requesting user, so
+    /// its audit row must carry SQL NULL in `requested_by`. That column is a
+    /// foreign key into `users`, and the empty string is never a user id, so
+    /// binding `""` made every content-processing call fail its `llm_calls`
+    /// insert and disappear from the admin LLM scheduler view while the
+    /// upstream request itself still succeeded.
+    #[tokio::test]
+    #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
+    async fn postgres_audit_records_a_userless_call_with_null_requested_by() -> anyhow::Result<()> {
+        use axum::{Json, Router, http::StatusCode, routing::post};
+        use sqlx::PgPool;
+        let admin_url = std::env::var("TEST_PG_TRANSLATE_URL")?;
+        let admin = PgPool::connect(&admin_url).await?;
+        let database = format!(
+            "translate_audit_null_{}",
+            crate::local_id::generate_local_id()
+        );
+        sqlx::query(&format!("CREATE DATABASE {database}"))
+            .execute(&admin)
+            .await?;
+        let mut url = url::Url::parse(&admin_url)?;
+        url.set_path(&database);
+        let pool = PgPool::connect(url.as_str()).await?;
+        // The real schema is the point of this test: only the migrated tables
+        // carry the `llm_calls_requested_by_fkey` constraint the bug tripped.
+        crate::postgres_database_migrations::run(&pool).await?;
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "id": "req-1",
+                        "model": "m1",
+                        "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                    })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve stub provider");
+        });
+        let ai = crate::config::AiConfig {
+            base_url: url::Url::parse(&format!("http://{addr}/"))?,
+            model: "m1".to_owned(),
+            api_key: "test-key".to_owned(),
+        };
+        let http = reqwest::Client::new();
+        let result = async {
+            sqlx::raw_sql(
+                r#"
+                INSERT INTO public.admin_runtime_settings (id, llm_max_concurrency, translation_general_worker_concurrency, translation_dedicated_worker_concurrency, created_at, updated_at, llm_models_json)
+                VALUES (1, 6, 1, 1, now()::text, now()::text, '["m1"]')
+                ON CONFLICT (id) DO UPDATE SET llm_models_json = EXCLUDED.llm_models_json;
+                "#,
+            )
+            .execute(&pool)
+            .await?;
+            let completion = super::complete_with_audit(
+                &pool,
+                &http,
+                &ai,
+                super::CompletionRequest {
+                    source: "content_processing.global.translation",
+                    requested_by: None,
+                    parent_task: None,
+                    system: "system",
+                    user: "user",
+                    max_tokens: 64,
+                },
+                None,
+            )
+            .await
+            .map_err(|failure| anyhow::anyhow!("audited completion failed: {failure}"))?;
+            assert_eq!(completion.content, "ok");
+            assert!(
+                completion.call_id.is_some(),
+                "the audit row must exist for a userless call"
+            );
+            let (requested_by, status): (Option<String>, String) = sqlx::query_as(
+                "SELECT requested_by, status FROM public.llm_calls WHERE id = $1",
+            )
+            .bind(completion.call_id.as_deref().unwrap_or_default())
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(requested_by, None, "no user means SQL NULL, not ''");
+            assert_eq!(status, "succeeded");
+            let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM public.llm_call_events")
+                .fetch_one(&pool)
+                .await?;
+            assert_eq!(events, 3, "queued, running and terminal events are recorded");
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        server.abort();
         pool.close().await;
         sqlx::query(&format!("DROP DATABASE {database} WITH (FORCE)"))
             .execute(&admin)
