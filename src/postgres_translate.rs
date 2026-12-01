@@ -4752,7 +4752,7 @@ mod tests {
                 Option<chrono::DateTime<chrono::Utc>>,
                 Option<String>,
             ) = sqlx::query_as(
-                "SELECT relevant_failure_count, cooldown_until, last_failure_class FROM public.llm_model_health WHERE model = 'model-a'",
+                "SELECT relevant_failure_count::bigint, cooldown_until, last_failure_class FROM public.llm_model_health WHERE model = 'model-a'",
             )
             .fetch_one(&pool)
             .await?;
@@ -4777,7 +4777,7 @@ mod tests {
             .await;
             let (count, cooldown): (i64, Option<chrono::DateTime<chrono::Utc>>) =
                 sqlx::query_as(
-                    "SELECT relevant_failure_count, cooldown_until FROM public.llm_model_health WHERE model = 'model-a'",
+                    "SELECT relevant_failure_count::bigint, cooldown_until FROM public.llm_model_health WHERE model = 'model-a'",
                 )
                 .fetch_one(&pool)
                 .await?;
@@ -4789,7 +4789,7 @@ mod tests {
             record_model_success(&pool, "model-a").await;
             let (count, cooldown): (i64, Option<chrono::DateTime<chrono::Utc>>) =
                 sqlx::query_as(
-                    "SELECT relevant_failure_count, cooldown_until FROM public.llm_model_health WHERE model = 'model-a'",
+                    "SELECT relevant_failure_count::bigint, cooldown_until FROM public.llm_model_health WHERE model = 'model-a'",
                 )
                 .fetch_one(&pool)
                 .await?;
@@ -4806,7 +4806,7 @@ mod tests {
                 Option<chrono::DateTime<chrono::Utc>>,
                 Option<String>,
             ) = sqlx::query_as(
-                "SELECT relevant_failure_count, cooldown_until, last_failure_class FROM public.llm_model_health WHERE model = 'model-b'",
+                "SELECT relevant_failure_count::bigint, cooldown_until, last_failure_class FROM public.llm_model_health WHERE model = 'model-b'",
             )
             .fetch_one(&pool)
             .await?;
@@ -5052,7 +5052,7 @@ mod tests {
                 Option<chrono::DateTime<chrono::Utc>>,
                 Option<String>,
             ) = sqlx::query_as(
-                "SELECT relevant_failure_count, cooldown_until, last_failure_class FROM public.llm_model_health WHERE model = 'model-a'",
+                "SELECT relevant_failure_count::bigint, cooldown_until, last_failure_class FROM public.llm_model_health WHERE model = 'model-a'",
             )
             .fetch_one(&pool)
             .await?;

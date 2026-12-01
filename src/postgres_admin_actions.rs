@@ -1833,7 +1833,7 @@ mod tests {
             let updated = reset_model_backoffs(&pool, now).await?;
             assert_eq!(updated, 2);
             let rejected: (Option<chrono::DateTime<Utc>>, Option<String>, i64) = sqlx::query_as(
-                "SELECT cooldown_until, last_failure_class, relevant_failure_count FROM public.llm_model_health WHERE model = 'rejected'",
+                "SELECT cooldown_until, last_failure_class, relevant_failure_count::bigint FROM public.llm_model_health WHERE model = 'rejected'",
             )
             .fetch_one(&pool)
             .await?;
@@ -1841,7 +1841,7 @@ mod tests {
             assert_eq!(rejected.1.as_deref(), Some("configuration"));
             assert_eq!(rejected.2, 0);
             let cooling: (Option<chrono::DateTime<Utc>>, i64) = sqlx::query_as(
-                "SELECT cooldown_until, relevant_failure_count FROM public.llm_model_health WHERE model = 'cooling'",
+                "SELECT cooldown_until, relevant_failure_count::bigint FROM public.llm_model_health WHERE model = 'cooling'",
             )
             .fetch_one(&pool)
             .await?;
