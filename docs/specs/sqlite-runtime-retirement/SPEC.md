@@ -112,7 +112,7 @@
 - VER-RTR-FUNCTIONAL-GATE: covers: `REQ-RTR-008`, `REQ-PGCP-006`. 翻译全局通路等价结果已发布；按用户端点 wire shape 快照不变；旧事实行未被改写。
 - VER-RTR-OPERATOR: covers: `REQ-RTR-009`. 退役后迁移管理接口与其控件不存在；不得只读展示陈旧运行。
 - VER-RTR-LIFECYCLE: covers: `REQ-RTR-010`. `scripts/check-spec-lifecycle.sh` 绿；superseded 行均有后继；词表无 `legacy` 裸用。
-- VER-RTR-GOVERNANCE-LEDGER: covers: `REQ-RTR-011`. `grep -rn "repo_refresh_governance\|repo_refresh_system_budget" src/ web/src/ web/e2e/ scripts/` 零命中（含 e2e mock 与 seed fixture），且删表迁移后 `/admin/repos` 两个读接口仍返回池与新鲜度。
+- VER-RTR-GOVERNANCE-LEDGER: covers: `REQ-RTR-011`. 活路径模块（`postgres_server`、`postgres_tasks`、`postgres_repo_governance`、`postgres_repo_sync_ledger`、`postgres_repo_release_worker`、`postgres_public_metrics`、`postgres_release_freshness`）、`web/src/`、`web/e2e/` 与 `scripts/` 的 `grep -rn "repo_refresh_governance\|repo_refresh_system_budget"` 零命中（含 e2e mock 与 seed fixture）；退役守卫只允许出现在 `src/bin/octo-rill-migrate.rs` 的导入跳过清单与 `src/postgres_database_migrations.rs` 的迁移断言。删表迁移后 `octo-rill-migrate import` 对四张退役表记录 `skipped` 与原因，且 `/admin/repos` 两个读接口仍返回池与新鲜度。
 
 ## Interfaces & Contracts
 

@@ -2480,7 +2480,7 @@ function buildAdminRepoGovernance(
 			cached_stargazer_count: 96,
 			priority_rank: 2,
 			age_minutes: 120,
-			age_bucket: "aging",
+			age_bucket: "warm",
 			last_success_at: "2026-07-08T08:00:00+08:00",
 			last_attempt_at: "2026-07-08T09:20:03+08:00",
 			last_attempt_status: "failed",
@@ -2500,14 +2500,14 @@ function buildAdminRepoGovernance(
 		overview: {
 			summary: {
 				dedup_repo_count: items.length,
-				pressure_windows: 1.8,
+				pressure_windows: 1.03,
 				last_account_sync_at: "2026-07-08T09:58:00+08:00",
 			},
 			account_sync: {
 				interval_minutes: settings.sync_auto_fetch_interval_minutes,
 				active_users: 2,
 				running: 0,
-				coverage_ratio: 0.5,
+				coverage_ratio: 1.0,
 			},
 			grid_cells: gridCells,
 		},

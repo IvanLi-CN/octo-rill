@@ -164,9 +164,9 @@
 
 ### VER-PGR-011
 
-- Method: `scripts/pg_seed_repo_releases_test.py` 扩展为断言账号级与单仓路径写入同一账本行，并补 `TEST_PG_TASKS_URL=… cargo test --locked --bin octo-rill postgres_tasks -- --ignored`。
+- Method: `TEST_PG_TASKS_URL=… cargo test --locked --bin octo-rill postgres_tasks -- --ignored` 中的 `postgres_repo_sync_ledger_keeps_304_counts_and_durable_backoff` 验证共用的成功/失败/304 upsert 与回退保留；`scripts/pg_seed_admin_governance_test.py` 用真实服务读取同一账本行。
 - covers: `REQ-PGR-011`
-- Pass condition: 两条路径写入同一行账本，成功与失败互不覆盖、延后不写账本；治理接口在 `repo_refresh_governance_*` 为空时仍返回正确池与新鲜度。
+- Pass condition: 账号级与单仓路径写入同一行账本；失败保留 `last_success_at`，304 保留上次真实计数，账号通道不清除 worker 回退，延后不写账本；治理接口在 `repo_refresh_governance_*` 已由 `0025` 删除后仍返回正确池与新鲜度。
 
 ## Related ADRs
 

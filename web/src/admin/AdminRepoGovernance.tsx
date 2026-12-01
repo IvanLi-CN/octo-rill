@@ -689,7 +689,7 @@ export function AdminRepoGovernance() {
 							<p className="rounded-xl border border-border/70 bg-background/75 px-3 py-2 text-xs text-muted-foreground">
 								账号同步周期 {overview?.account_sync.interval_minutes ?? "-"}{" "}
 								分钟 · 活跃用户 {overview?.account_sync.active_users ?? "-"} ·
-								运行中 {overview?.account_sync.running ?? 0} · 覆盖{" "}
+								运行中 {overview?.account_sync.running ?? "-"} · 覆盖{" "}
 								{overview
 									? `${Math.round(overview.account_sync.coverage_ratio * 100)}%`
 									: "-"}

@@ -7203,7 +7203,7 @@ export function JobManagement({
 											分钟
 										</p>
 										<p className="mt-1 hidden text-muted-foreground text-xs md:block">
-											同步周期与老化分桶统一
+											同步周期驱动压力与覆盖率
 										</p>
 									</div>
 									<div className="min-w-0 px-1 py-1 md:rounded-lg md:border md:bg-card/70 md:p-3">
@@ -8432,7 +8432,7 @@ export function JobManagement({
 									))}
 								</div>
 								<p className="text-muted-foreground text-xs">
-									同步间隔同时定义仓库老化分桶的周期基准；保存后将在严格大于当前时刻的下一个
+									同步间隔是压力与覆盖率使用的目标周期；保存后将在严格大于当前时刻的下一个
 									UTC 对齐边界生效。
 								</p>
 								{syncRuntimeConfig?.sync_auto_fetch_effective_at ? (

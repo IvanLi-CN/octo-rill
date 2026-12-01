@@ -55,7 +55,7 @@ GET /api/public/metrics/v1/octo-rill
 {"error":"metrics_unavailable"}
 ```
 
-每个客户端 IP 每分钟最多请求 120 次；超限返回 `429` 和 `Retry-After`。
+每个客户端 IP 每分钟最多请求 120 次；超限返回 `429` 和 `Retry-After`。经过本机或私网反代时按 `X-Forwarded-For` 最后一个有效地址计量；直接暴露的公网对端忽略该头。
 
 ## CORS 配置
 

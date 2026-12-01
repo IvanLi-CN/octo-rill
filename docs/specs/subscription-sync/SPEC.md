@@ -290,7 +290,7 @@ This topic owns the global subscription-sync runtime configuration and Admin Job
 
 - Given 已导入的 `sync.subscriptions` 历史任务
   When 管理员打开任务详情
-  Then 只展示导入行已有的阶段诊断，不提供重试入口或不执行新的预算选择。
+  Then 只展示导入行已有的阶段诊断，不提供重试入口，也不会重新入队或执行候选仓库选择。
 
 - Given 系统已有最近五次同步任务（`sync.releases` / `sync.notifications`）历史
   When 打开 Admin Jobs 定时任务页

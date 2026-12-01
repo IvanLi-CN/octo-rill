@@ -17,7 +17,7 @@ use axum::{
     Router,
     body::{Body, Bytes},
     extract::{ConnectInfo, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     response::Response,
     routing::get,
 };
@@ -209,8 +209,40 @@ pub(crate) fn router(
         .layer(cors)
 }
 
-async fn head_not_allowed() -> StatusCode {
-    StatusCode::METHOD_NOT_ALLOWED
+async fn head_not_allowed() -> Response {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
+    response
+        .headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("GET"));
+    response
+}
+
+/// Resolve the rate-limit key. The documented deployment puts an L7 reverse
+/// proxy in front of the service, so a loopback or private peer is trusted to
+/// name the real client through the last `X-Forwarded-For` entry. A directly
+/// exposed deployment ignores the header entirely: it is client controlled.
+fn client_ip(peer: IpAddr, headers: &HeaderMap) -> IpAddr {
+    if !is_trusted_peer(peer) {
+        return peer;
+    }
+    headers
+        .get(HeaderName::from_static("x-forwarded-for"))
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.rsplit(',').next())
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(peer)
+}
+
+fn is_trusted_peer(peer: IpAddr) -> bool {
+    match peer {
+        IpAddr::V4(address) => {
+            address.is_loopback() || address.is_private() || address.is_link_local()
+        }
+        IpAddr::V6(address) => {
+            address.is_loopback() || address.is_unique_local() || address.is_unicast_link_local()
+        }
+    }
 }
 
 /// Keep the cache warm and record one real sample per UTC hour even when
@@ -223,7 +255,13 @@ pub(crate) fn spawn_refresh_worker(
         interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            let _ = service.snapshot().await;
+            // Ticks land exactly one TTL after the previous refresh completed,
+            // so `snapshot()` would reject every tick as still fresh. Hold the
+            // single-flight lock and refresh unconditionally instead.
+            let _refresh = service.refresh.lock().await;
+            if let Err(error) = service.refresh().await {
+                warn!(error = %error, "public metrics background refresh failed");
+            }
         }
     })
 }
@@ -233,7 +271,10 @@ async fn public_metrics(
     ConnectInfo(address): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    if let Some(retry_after) = service.allow_request(address.ip()).await {
+    if let Some(retry_after) = service
+        .allow_request(client_ip(address.ip(), &headers))
+        .await
+    {
         let mut response = Response::new(Body::empty());
         *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
         insert_retry_after(response.headers_mut(), retry_after);
@@ -558,5 +599,22 @@ mod tests {
             .expect("snapshot within the ttl is reused");
         assert!(Arc::ptr_eq(&served, &cached));
         assert!(select_fresh(Some(cached), base + CACHE_TTL).is_none());
+    }
+
+    #[test]
+    fn public_metrics_rate_limit_keys_on_the_forwarded_client_behind_a_proxy() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("x-forwarded-for"),
+            HeaderValue::from_static("198.51.100.9, 203.0.113.7"),
+        );
+        let proxy: IpAddr = "127.0.0.1".parse().expect("static ip");
+        assert_eq!(
+            client_ip(proxy, &headers),
+            "203.0.113.7".parse::<IpAddr>().expect("static ip")
+        );
+        // A directly exposed deployment ignores the client-controlled header.
+        let direct: IpAddr = "198.51.100.9".parse().expect("static ip");
+        assert_eq!(client_ip(direct, &headers), direct);
     }
 }

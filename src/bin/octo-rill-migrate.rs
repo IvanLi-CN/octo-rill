@@ -1724,14 +1724,12 @@ mod tests {
             Some("SQLite migration history is recorded in the migration manifest")
         );
         assert_eq!(skipped_source_table_reason("users", &fts), None);
-        assert_eq!(
-            skipped_source_table_reason("repo_refresh_governance_snapshots", &fts),
-            Some("repo refresh governance tables were retired by ADR 0026")
-        );
-        assert_eq!(
-            skipped_source_table_reason("repo_refresh_governance_cycle_members", &fts),
-            Some("repo refresh governance tables were retired by ADR 0026")
-        );
+        for name in RETIRED_REPO_REFRESH_GOVERNANCE_TABLES {
+            assert_eq!(
+                skipped_source_table_reason(name, &fts),
+                Some("repo refresh governance tables were retired by ADR 0026")
+            );
+        }
         let mut shadow = HashSet::new();
         shadow.insert("search_documents".to_owned());
         assert_eq!(

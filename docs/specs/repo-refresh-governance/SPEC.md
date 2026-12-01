@@ -80,7 +80,8 @@ PostgreSQL 是 OctoRill 的唯一运行时权威（ADR 0023）。仓库刷新由
 - 每次真实上游读取 MUST 以 `repo_id` 为键 upsert `public.repo_release_sync_state`；账号级与单仓路径 MUST 共用同一写入语义。
 - 成功（含 304 未修改）MUST 更新 `last_success_at` 与 `last_attempt_at`，保存 `etag` / `last_modified`（无新值时保留旧值），并清除 `last_error_text` 与 `backoff_until`。
 - 失败 MUST 更新 `last_attempt_at` 与 `last_error_text`，可保留或写入 `backoff_until`；MUST NOT 改写 `last_success_at`。
-- 匿名 GitHub 预算延后 MUST NOT 写账本：MUST NOT 改写 `last_attempt_at`、`last_error_text`、`backoff_until` 或 `last_success_at`；该仓库保持上一次已知事实。只经历过延后的仓库因此仍无账本行，按 REQ-RRG-004 恒为 `missing` 且不计入覆盖率分子；延后本身只在 REQ-RRG-010 的任务审计中可见。
+
+- 匿名 GitHub 预算延后 MUST NOT 写账本：MUST NOT 改写 `last_attempt_at`、`last_error_text`、`backoff_until` 或 `last_success_at`；该仓库保持上一次已知事实。只经历过延后的仓库因此仍无账本行，按 REQ-RRG-004 恒为 `missing` 且不计入覆盖率分子；延后本身不产生账本事实，也不进入 REQ-RRG-010 的逐仓审计（该审计只覆盖 Dashboard 任务），只在任务汇总中体现。
 - `last_attempt_status` MUST 由 `last_attempt_at` 与 `last_error_text` 派生：无尝试为 `null`，无错误为 `succeeded`，有错误为 `failed`。
 - 后续读取 MUST 使用已保存的 `etag` / `last_modified` 发起条件请求。
 - Inputs: 单仓读取结果；成功或失败。
@@ -89,7 +90,7 @@ PostgreSQL 是 OctoRill 的唯一运行时权威（ADR 0023）。仓库刷新由
 ### REQ-RRG-004 老化分桶、压力与覆盖率
 
 - 老化 MUST 以 `now - last_success_at` 的分钟数分桶：`≤30` 为 `fresh`、`≤360` 为 `warm`、`≤1440` 为 `aging`、`>1440` 为 `stale`、无 `last_success_at` 为 `missing`。
-- 目标周期 MUST 取自 `sync_auto_fetch_interval_minutes`，合法区间 1–120 分钟；缺失或不可读时 MUST 按默认 60 分钟计算，且 MUST NOT 让读请求失败。
+- 目标周期 MUST 取自 `sync_auto_fetch_interval_minutes` 并夹取到 1–120 分钟；缺失、不可读或越界时 MUST 按默认 60 分钟计算，且 MUST NOT 让读请求失败。
 - 压力输出 `pressure_windows` MUST 是以目标周期为单位的平均老化倍数：单仓按 `min(4, age_minutes / 目标周期)` 计算，`missing` 仓库不参与，取值 0.0–4.0（`1.0` 表示落后一个目标周期）。
 - 覆盖率 MUST 定义为 `age ≤ 2 × 目标周期` 的仓库数除以池内仓库数。
 - 池为空时 `coverage_ratio` 与 `pressure_windows` MUST 为 `0.0`；池内全部为 `missing` 时 `pressure_windows` MUST 为 `0.0`。
@@ -167,7 +168,7 @@ PostgreSQL 是 OctoRill 的唯一运行时权威（ADR 0023）。仓库刷新由
 
 ### VER-RRG-001
 
-- Method: 治理池种子套件（待新增 `scripts/pg_seed_admin_governance_test.py`）种入 starred、following、owned baseline、`include_own_releases=0`、disabled 与 paused 用户，并让同一用户对同一 repo 持有两种关系。
+- Method: 治理池种子套件 `scripts/pg_seed_admin_governance_test.py` 种入 starred、following、owned baseline、`include_own_releases=0`、disabled 与 paused 用户，并让同一用户对同一 repo 持有两种关系。
 - covers: `REQ-RRG-001`
 - Pass condition: 池只含视图应返回的去重仓库；`GET /api/admin/repos` 中该用户贡献的仓库 `watcher_user_count=1` 且 `watcher_repo_total_sum=2`；`repo_total` 口径由 `admin-panel-user-management` 的验收覆盖，本主题不断言。
 

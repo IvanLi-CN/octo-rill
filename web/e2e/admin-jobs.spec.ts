@@ -3124,11 +3124,12 @@ test("admin subscription number drafts recover from invalid values", async ({
 		.click();
 	await expect(concurrencyInput).toHaveValue("10");
 	await expect(concurrencyInput).toHaveAttribute("aria-invalid", "false");
+	await concurrencyInput.fill("12");
 	await dialog.getByRole("button", { name: "保存设置" }).click();
 	await expect(dialog).toHaveCount(0);
 	await expect.poll(() => syncPatches.length).toBe(1);
 	await expect(syncPatches[0]).toMatchObject({
-		repo_release_worker_concurrency: 10,
+		repo_release_worker_concurrency: 12,
 	});
 });
 

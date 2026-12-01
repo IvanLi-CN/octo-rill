@@ -135,24 +135,34 @@ def main():
                 body = json.load(response)
                 assert body['sync_auto_fetch_interval_minutes'] == 60 and body['star_sync']['active_epochs'] == []
             sql("INSERT INTO public.starred_repos(id,user_id,repo_id,full_name,owner_login,name,html_url,updated_at,repo_stargazer_count) VALUES('seed-star','seed-user',1,'seed/repo','seed','repo','https://github.com/seed/repo','2026-01-01T00:00:00Z',100); INSERT INTO public.repo_release_sync_state(repo_id,last_success_at,last_attempt_at,last_error_text,updated_at) VALUES(1,NULL,'2026-01-02T00:00:00Z','validation failure','2026-01-02T00:00:00Z')", url)
-            retired_keys = {'cycle', 'budget', 'target_window', 'urgency', 'band_label'}
             request = urllib.request.Request(base + '/api/admin/repos?aging=missing', headers={'Cookie': cookie.read_text().strip()})
             with urllib.request.urlopen(request, timeout=5) as response:
                 body = json.load(response)
+                assert set(body) == {'items', 'page', 'page_size', 'total'}
                 assert body['total'] == 1 and body['items'][0]['repo_id'] == 1
                 assert body['items'][0]['age_bucket'] == 'missing' and body['items'][0]['age_minutes'] is None
                 assert body['items'][0]['last_attempt_status'] == 'failed'
-                assert retired_keys.isdisjoint(body) and retired_keys.isdisjoint(body['items'][0])
+                assert set(body['items'][0]) == {
+                    'repo_id', 'repo_full_name', 'watcher_user_count',
+                    'watcher_repo_total_sum', 'cached_stargazer_count', 'priority_rank',
+                    'age_minutes', 'age_bucket', 'last_success_at', 'last_attempt_at',
+                    'last_attempt_status', 'last_attempt_error',
+                }
             request = urllib.request.Request(base + '/api/admin/repos/overview', headers={'Cookie': cookie.read_text().strip()})
             with urllib.request.urlopen(request, timeout=5) as response:
                 body = json.load(response)
+                assert set(body) == {'summary', 'account_sync', 'grid_cells'}
+                assert set(body['summary']) == {
+                    'dedup_repo_count', 'pressure_windows', 'last_account_sync_at'}
+                assert set(body['account_sync']) == {
+                    'interval_minutes', 'active_users', 'running', 'coverage_ratio'}
+                assert set(body['grid_cells'][0]) == {
+                    'repo_id', 'age_bucket', 'age_minutes', 'last_attempt_status'}
                 assert body['summary']['dedup_repo_count'] == 1 and body['summary']['last_account_sync_at'] is None
                 assert body['account_sync']['interval_minutes'] == 60
                 assert body['account_sync']['active_users'] == 1 and body['account_sync']['running'] == 0
                 assert body['account_sync']['coverage_ratio'] == 0
                 assert len(body['grid_cells']) == 1
-                assert retired_keys.isdisjoint(body) and retired_keys.isdisjoint(body['summary'])
-                assert retired_keys.isdisjoint(body['account_sync']) and retired_keys.isdisjoint(body['grid_cells'][0])
             request = urllib.request.Request(base + '/api/admin/jobs/translations/batches/seed-batch', headers={'Cookie': cookie.read_text().strip()})
             with urllib.request.urlopen(request, timeout=5) as response:
                 body = json.load(response)

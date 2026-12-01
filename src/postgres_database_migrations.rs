@@ -165,6 +165,29 @@ mod tests {
                 .sql
                 .contains("repo_refresh_system_budget_per_window")
         );
+        for table in [
+            "repo_refresh_governance_snapshots",
+            "repo_refresh_governance_cycles",
+            "repo_refresh_governance_cycle_members",
+            "repo_refresh_governance_retention_state",
+        ] {
+            assert!(
+                governance_retirement
+                    .sql
+                    .contains(&format!("DROP TABLE IF EXISTS public.{table}")),
+                "missing drop for {table}"
+            );
+        }
+        assert!(
+            governance_retirement
+                .sql
+                .contains("ALTER TABLE public.admin_runtime_settings")
+        );
+        assert!(
+            governance_retirement
+                .sql
+                .contains("DROP COLUMN IF EXISTS repo_refresh_system_budget_per_window")
+        );
         let schema_convergence = MIGRATOR
             .iter()
             .find(|migration| migration.version == 23)

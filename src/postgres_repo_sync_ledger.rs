@@ -60,10 +60,26 @@ where
             WHEN EXCLUDED.last_page_count > 0 THEN EXCLUDED.last_page_count
             ELSE public.repo_release_sync_state.last_page_count
           END,
-          last_fetched_count = EXCLUDED.last_fetched_count,
-          last_inserted_count = EXCLUDED.last_inserted_count,
-          last_updated_count = EXCLUDED.last_updated_count,
-          last_unchanged_count = EXCLUDED.last_unchanged_count,
+          last_fetched_count = CASE
+            WHEN EXCLUDED.last_not_modified_at IS NOT NULL
+              THEN public.repo_release_sync_state.last_fetched_count
+            ELSE EXCLUDED.last_fetched_count
+          END,
+          last_inserted_count = CASE
+            WHEN EXCLUDED.last_not_modified_at IS NOT NULL
+              THEN public.repo_release_sync_state.last_inserted_count
+            ELSE EXCLUDED.last_inserted_count
+          END,
+          last_updated_count = CASE
+            WHEN EXCLUDED.last_not_modified_at IS NOT NULL
+              THEN public.repo_release_sync_state.last_updated_count
+            ELSE EXCLUDED.last_updated_count
+          END,
+          last_unchanged_count = CASE
+            WHEN EXCLUDED.last_not_modified_at IS NOT NULL
+              THEN public.repo_release_sync_state.last_unchanged_count
+            ELSE EXCLUDED.last_unchanged_count
+          END,
           last_stopped_reason = EXCLUDED.last_stopped_reason,
           updated_at = EXCLUDED.updated_at
         "#,
@@ -89,11 +105,17 @@ where
 /// `backoff_until` is only supplied by callers whose scheduler re-queues the
 /// repository automatically; the account-level sync retries on its next round
 /// and passes `None`.
+///
+/// `preserve_backoff` keeps the durable gate another caller already set: the
+/// account-level lane cannot express a retry window, so it must not clear the
+/// single-repository worker's backoff. Callers that own the gate pass `false`,
+/// which also clears it when `backoff_until` is `None` (non-retryable failure).
 pub(crate) async fn record_failure<'e, E>(
     executor: E,
     repo_id: i64,
     error_text: &str,
     backoff_until: Option<&str>,
+    preserve_backoff: bool,
     now: &str,
 ) -> sqlx::Result<()>
 where
@@ -108,7 +130,10 @@ where
         ON CONFLICT (repo_id) DO UPDATE SET
           last_attempt_at = EXCLUDED.last_attempt_at,
           last_error_text = EXCLUDED.last_error_text,
-          backoff_until = EXCLUDED.backoff_until,
+          backoff_until = CASE
+            WHEN $5 THEN public.repo_release_sync_state.backoff_until
+            ELSE EXCLUDED.backoff_until
+          END,
           updated_at = EXCLUDED.updated_at
         "#,
     )
@@ -116,6 +141,7 @@ where
     .bind(now)
     .bind(error_text)
     .bind(backoff_until)
+    .bind(preserve_backoff)
     .execute(executor)
     .await?;
     Ok(())

@@ -24,11 +24,11 @@
 
 ### REQ-PGR-011 coverage
 
-- implemented：`src/postgres_repo_sync_ledger.rs` 是唯一账本写入方，被 `RepoReleaseRefreshExecutor`（事务内）与 `ReleasesExecutor`（成功、失败两态）共用；治理读接口已改为 `postgres_repo_governance`，不再读退役表。
+- implemented：`src/postgres_repo_sync_ledger.rs` 是唯一账本写入方，被 `RepoReleaseRefreshExecutor`（事务内，自带回退）与 `ReleasesExecutor`（成功、失败两态，写入点取 `Utc::now()`，失败不清他人回退）共用；304 保留上一次真实抓取计数；治理读接口已改为 `postgres_repo_governance`，不再读退役表。回归为 `postgres_repo_sync_ledger_keeps_304_counts_and_durable_backoff`（`TEST_PG_TASKS_URL`）与 `pg_seed_admin_governance_test.py`。
 
 ## Coverage / rollout summary
 
-- Seed 入口：`PG_ADMIN_URL=… PG_SEED_SCHEMA_SOURCE=… BINARY_DIR=target/debug bash scripts/pg_seed_suite.sh`，18 套件（含 `repo_release_fallback`、`repo_release_anon_budget`；`import` 需要 `PG_SEED_SCHEMA_SOURCE`，缺失时报告为 skipped）。
+- Seed 入口：`PG_ADMIN_URL=… PG_SEED_SCHEMA_SOURCE=… BINARY_DIR=target/debug bash scripts/pg_seed_suite.sh`，19 套件（含 `repo_release_fallback`、`repo_release_anon_budget`、`admin_governance`；`import` 需要 `PG_SEED_SCHEMA_SOURCE`，缺失时报告为 skipped）。
 - 生产副本验收：读探测 75 通过 / 2 环境限制 / 7 未运行（OAuth）；写探测 14 项全部还原；内容投影 30/30 `ready`。
 - 生产副本限制：缺少生产加密密钥与任务日志文件，OAuth 端点无法在副本内执行。
 

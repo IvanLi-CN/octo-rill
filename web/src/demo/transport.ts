@@ -3269,6 +3269,14 @@ export const demoHandlers = [
 			if (aging === "stale" && item.age_bucket !== "stale") return false;
 			return true;
 		});
+		// Mirror the server's missing-first, oldest-first, priority-ascending order.
+		items.sort(
+			(left, right) =>
+				Number(left.age_minutes === null) -
+					Number(right.age_minutes === null) ||
+				(right.age_minutes ?? 0) - (left.age_minutes ?? 0) ||
+				left.priority_rank - right.priority_rank,
+		);
 		return json({
 			...model.adminRepoGovernance.list,
 			items,

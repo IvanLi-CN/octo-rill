@@ -17,7 +17,7 @@
 | REQ-PUBLIC-METRICS-004 | `store_hourly_sample` + `normalize_trend` + `migrations_pg/0015_application_tables.sql` 中已存在的 `public.public_metrics_hourly_snapshots` | implemented；按 UTC 小时 upsert 最新观测、最多 12 点、升序返回、保留 24 小时，不补零不插值 |
 | REQ-PUBLIC-METRICS-005 | `PublicMetricsService::{snapshot, refreshed_snapshot, refresh}` 与 `spawn_refresh_worker` | implemented；5 分钟缓存、单飞刷新、3 秒预算、last-known-good 回退、首次失败 503 |
 | REQ-PUBLIC-METRICS-006 | `CachedSnapshot` 的强 ETag、`if_none_match`、`CACHE_CONTROL` | implemented；60 秒新鲜 + 300 秒 stale-while-revalidate |
-| REQ-PUBLIC-METRICS-007 | `router` 在 `serve_postgres` 中于 session/CORS layer 之后 merge；`rate_limit` | implemented；GET only，HEAD 405，不经过 session middleware，每 IP 120 次/分钟 |
+| REQ-PUBLIC-METRICS-007 | `router` 在 `serve_postgres` 中于 session/CORS layer 之后 merge；`client_ip` + `rate_limit` | implemented；GET only，HEAD 405 + `Allow: GET`，不经过 session middleware，每 IP 120 次/分钟；可信反代取 `X-Forwarded-For` 末项 |
 | REQ-PUBLIC-METRICS-008 | `src/config.rs::parse_public_metrics_cors_origins` 与 `router` 内独立 `CorsLayer` | implemented；默认 `https://ivanli.cc,http://127.0.0.1:12620`，仅 GET 与 `If-None-Match`，无 credentials，不影响登录 CORS |
 
 ## Verification Coverage

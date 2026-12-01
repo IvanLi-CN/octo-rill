@@ -140,19 +140,6 @@ Notes:
 - `last_success_at`, `last_attempt_at` and `last_error_text` drive the aging, pressure and coverage read model for `/admin/repos` and the public metrics API; deferrals write nothing here.
 - retryable timeout/network failures may set `backoff_until` so one slow repo does not consume repeated worker slots in the same short window.
 
-## Historical tables
-
-### `repo_refresh_governance_*`
-
-Retired with [sqlite-runtime-retirement](../../sqlite-runtime-retirement/SPEC.md). `repo_refresh_governance_snapshots`, `repo_refresh_governance_cycles`, `repo_refresh_governance_cycle_members` and `repo_refresh_governance_retention_state` have no writer in the PostgreSQL runtime; the legacy `/api/admin/repos` read path still queries them until the governance read model lands (see [repo-refresh-governance](../../repo-refresh-governance/IMPLEMENTATION.md)). Freshness reads derive from `repo_release_sync_state` above. Imported rows are historical evidence only and become unavailable once the deletion migration lands.
-
-### `releases`
-
-Status:
-
-- retained for migration compatibility / historical data
-- no longer part of runtime read or write paths for Release visibility
-
 ### `job_tasks`
 
 Relevant task types:
@@ -170,6 +157,19 @@ Notes:
 
 - `sync.access_refresh` remains observable through existing `job_tasks` / `job_task_events`.
 - Shared repo release fetching itself is stored in `repo_release_work_items`, not as additional `job_tasks`.
+
+## Retired tables
+
+### `repo_refresh_governance_*`
+
+Retired with [sqlite-runtime-retirement](../../sqlite-runtime-retirement/SPEC.md). `repo_refresh_governance_snapshots`, `repo_refresh_governance_cycles`, `repo_refresh_governance_cycle_members` and `repo_refresh_governance_retention_state` have neither reader nor writer in the PostgreSQL runtime; `migrations_pg/0025_drop_repo_refresh_governance.sql` drops them forward-only, so imported rows are no longer queryable. `/api/admin/repos` and the public metrics API derive the refresh pool and freshness from `user_release_visible_repos` and `repo_release_sync_state` above.
+
+### `releases`
+
+Status:
+
+- retained for migration compatibility / historical data
+- no longer part of runtime read or write paths for Release visibility
 
 ## Existing scheduler tables
 

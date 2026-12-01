@@ -803,6 +803,7 @@ impl RepoReleaseRefreshExecutor {
             payload.repo_id,
             &error_text,
             backoff_until.as_deref(),
+            false,
             &now_text,
         )
         .await

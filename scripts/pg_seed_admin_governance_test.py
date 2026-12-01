@@ -8,7 +8,7 @@ disabled, paused and opted-out users. Repository freshness comes only from
 left without a ledger row. The assertions cover the ledger-derived contracts in
 `docs/specs/repo-refresh-governance/SPEC.md` (REQ-RRG-001 .. REQ-RRG-006):
 pool membership, priority order, aging buckets, pressure, coverage and the
-missing-first detail list. The retired `repo_refresh_governance_*` tables are
+missing-first detail list. The retired closed-cycle governance tables are
 neither created, seeded nor read.
 """
 import argparse
@@ -41,9 +41,9 @@ AGE_FIXTURES = {
 }
 # Governance priority: watcher_user_count DESC, watcher_repo_total_sum ASC,
 # cached_stargazer_count DESC NULLS LAST, then repo_full_name ASC.
-GRID_ORDER = [103, 106, 102, 203, 201, 205, 204, 202, 101]
+GRID_ORDER = [205, 103, 106, 102, 203, 201, 204, 202, 101]
 # Detail list: missing first, then age_minutes DESC, then priority_rank ASC.
-DETAIL_ORDER = [103, 106, 102, 205, 101, 204, 203, 202, 201]
+DETAIL_ORDER = [205, 103, 106, 102, 101, 204, 203, 202, 201]
 QUERY_ORDER = [205, 204, 203, 202, 201]
 SUMMARY_KEYS = {'dedup_repo_count', 'pressure_windows', 'last_account_sync_at'}
 ACCOUNT_SYNC_KEYS = {'interval_minutes', 'active_users', 'running', 'coverage_ratio'}
@@ -206,6 +206,11 @@ def main():
                 star('star-203', 203, 'seed/bucket-aging', beta),
                 star('star-204', 204, 'seed/bucket-stale', beta),
                 star('star-205', 205, 'seed/bucket-missing', beta),
+                # A second enabled watcher makes repo 205 the unique maximum of
+                # `watcher_user_count`, which is the primary priority key.
+                star('star-205-alpha', 205, 'seed/bucket-missing', alpha),
+                # A disabled user's source must not count toward a pool repo.
+                star('star-201-disabled', 201, 'seed/bucket-fresh', disabled),
             )) + ';'
         )
 
@@ -235,6 +240,9 @@ def main():
                 owned('owned-101', 101, 'alpha/shared', alpha, 50),
                 owned('owned-106', 106, 'alpha/owned-only', alpha, 7),
                 owned('owned-107', 107, 'beta/owned-off', beta),
+                # `beta.include_own_releases = 0`, so this source stays out; a
+                # regression here changes repo 201's relation count.
+                owned('owned-201', 201, 'seed/bucket-fresh', beta),
             )) + ';'
         )
 
@@ -401,6 +409,12 @@ def main():
             check('list.106.watcher_user_count', owned.get('watcher_user_count'), 1)
             check('list.106.watcher_repo_total_sum', owned.get('watcher_repo_total_sum'), 1)
             check('list.106.cached_stargazer_count', owned.get('cached_stargazer_count'), 7)
+            expanded = items_by_repo.get(205) or {}
+            check('list.205.watcher_user_count', expanded.get('watcher_user_count'), 2)
+            check('list.205.watcher_repo_total_sum', expanded.get('watcher_repo_total_sum'), 2)
+            filtered = items_by_repo.get(201) or {}
+            check('list.201.watcher_repo_total_sum',
+                  filtered.get('watcher_repo_total_sum'), 1)
             check('list.101.present', 101 in items_by_repo, True)
             check('list.excluded_users',
                   [repo_id for repo_id in (104, 105, 107) if repo_id in items_by_repo], [])
@@ -422,7 +436,7 @@ def main():
             check('list.missing.total', missing.get('total'), 5)
             check('list.missing.order',
                   [item.get('repo_id') for item in missing.get('items') or []],
-                  [103, 106, 102, 205, 101])
+                  [205, 103, 106, 102, 101])
             check('list.missing.buckets',
                   {item.get('age_bucket') for item in missing.get('items') or []}, {'missing'})
 
@@ -456,18 +470,26 @@ def main():
                   [item.get('repo_id') for item in late.get('items') or []], [101, 204])
             check('list.page3.total', late.get('total'), 9)
 
-            log.seek(0)
-            server_log = log.read()
-            check('no_governance_errors',
-                  'PostgreSQL governance overview failed' in server_log
-                  or 'PostgreSQL governance list failed' in server_log, False)
+            status, defaults = get('/api/admin/repos')
+            check('list.defaults.status', status, 200)
+            check('list.defaults.page', defaults.get('page'), 1)
+            check('list.defaults.page_size', defaults.get('page_size'), 100)
+            status, clamped = get('/api/admin/repos?page=0&page_size=1000')
+            check('list.clamped.status', status, 200)
+            check('list.clamped.page', clamped.get('page'), 1)
+            check('list.clamped.page_size', clamped.get('page_size'), 500)
+            check('list.clamped.total', clamped.get('total'), 9)
     finally:
         if process is not None:
             process.terminate()
-            process.wait(timeout=10)
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
         if log is not None:
             log.close()
-        sql(f'DROP DATABASE IF EXISTS {name}', args.admin_url)
+        sql(f'DROP DATABASE IF EXISTS {name} WITH (FORCE)', args.admin_url)
 
     if failures:
         raise SystemExit(f'{len(failures)} assertion(s) failed: {", ".join(failures)}')

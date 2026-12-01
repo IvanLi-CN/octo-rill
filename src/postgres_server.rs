@@ -3152,9 +3152,15 @@ async fn admin_users(
             .into_response();
     }
     let text = query.query.unwrap_or_default().trim().to_lowercase();
-    let pattern = format!("%{text}%");
+    // Treat the term as a literal substring: `%`, `_` and `\` are escaped so
+    // they cannot widen or break the LIKE pattern.
+    let escaped = text
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let pattern = format!("%{escaped}%");
     let filter = r#"
-        WHERE ($1 = '' OR lower(users.login) LIKE $2 OR lower(COALESCE(users.name, '')) LIKE $2 OR lower(COALESCE(users.email, '')) LIKE $2)
+        WHERE ($1 = '' OR lower(users.login) LIKE $2 ESCAPE '\' OR lower(COALESCE(users.name, '')) LIKE $2 ESCAPE '\' OR lower(COALESCE(users.email, '')) LIKE $2 ESCAPE '\')
           AND ($3 = 'all' OR ($3 = 'admin' AND users.is_admin = 1) OR ($3 = 'user' AND users.is_admin = 0))
           AND (
             $4 = 'all'
@@ -4747,7 +4753,90 @@ async fn admin_patch_sync_runtime_config(
             Some(value.to_owned())
         }
     };
-    let updated = sqlx::query(
+    // Serialization and deadlock failures are retried inside a fresh
+    // transaction; exhausting them maps to the documented 503 contract.
+    let mut attempt = 0u8;
+    let settings = loop {
+        attempt += 1;
+        let outcome = apply_sync_runtime_patch(
+            &state,
+            interval,
+            effective_at.as_deref(),
+            star_delta,
+            star_sweep,
+            retry,
+            worker,
+            profile.as_deref(),
+            local_time.as_deref(),
+        )
+        .await;
+        match outcome {
+            Ok(settings) => break settings,
+            Err(error) if attempt < 3 && is_retryable_pg_error(&error) => continue,
+            Err(error) if is_retryable_pg_error(&error) => {
+                warn!(%error, "PostgreSQL sync runtime patch lock contention");
+                let mut response = Json(json!({"code":"database_busy"})).into_response();
+                *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                response.headers_mut().insert(
+                    axum::http::header::RETRY_AFTER,
+                    HeaderValue::from_static("1"),
+                );
+                return response;
+            }
+            Err(error) => {
+                warn!(%error, "PostgreSQL sync runtime patch failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"code":"database_error"})),
+                )
+                    .into_response();
+            }
+        }
+    };
+    match pg_sync_runtime_config(&state).await {
+        Ok(mut body) => {
+            // Echo the settings this transaction wrote, so a concurrent PATCH
+            // cannot mix its values into this response.
+            if let (Some(object), Some(settings)) = (body.as_object_mut(), settings.as_object()) {
+                for (key, value) in settings {
+                    object.insert(key.clone(), value.clone());
+                }
+            }
+            Json(body).into_response()
+        }
+        Err(error) => {
+            warn!(%error, "PostgreSQL sync runtime read after patch failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"code":"database_error"})),
+            )
+                .into_response()
+        }
+    }
+}
+
+fn is_retryable_pg_error(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(|database| database.code())
+        .is_some_and(|code| matches!(code.as_ref(), "40001" | "40P01"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_sync_runtime_patch(
+    state: &PostgresServerState,
+    interval: Option<i64>,
+    effective_at: Option<&str>,
+    star_delta: Option<i64>,
+    star_sweep: Option<i64>,
+    retry: Option<i64>,
+    worker: Option<i64>,
+    profile: Option<&str>,
+    local_time: Option<&str>,
+) -> Result<serde_json::Value, sqlx::Error> {
+    use sqlx::Row;
+    let mut transaction = state.runtime.pool.begin().await?;
+    let row = sqlx::query(
         r#"
         UPDATE public.admin_runtime_settings
         SET sync_auto_fetch_interval_minutes = COALESCE($1, sync_auto_fetch_interval_minutes),
@@ -4760,38 +4849,34 @@ async fn admin_patch_sync_runtime_config(
             daily_brief_schedule_local_time = COALESCE($8::text, daily_brief_schedule_local_time),
             updated_at = $9
         WHERE id = (SELECT id FROM public.admin_runtime_settings ORDER BY id LIMIT 1)
+        RETURNING jsonb_build_object(
+          'sync_auto_fetch_interval_minutes', sync_auto_fetch_interval_minutes,
+          'sync_auto_fetch_effective_at', sync_auto_fetch_effective_at,
+          'star_sync_delta_interval_minutes', star_sync_delta_interval_minutes,
+          'star_sync_full_sweep_interval_minutes', star_sync_full_sweep_interval_minutes,
+          'retry_recent_failures_interval_minutes', retry_recent_failures_interval_minutes,
+          'repo_release_worker_concurrency', repo_release_worker_concurrency,
+          'dashboard_release_freshness_profile', dashboard_release_freshness_profile,
+          'daily_brief_schedule_local_time', daily_brief_schedule_local_time
+        ) AS settings
         "#,
     )
     .bind(interval)
-    .bind(effective_at.as_deref())
+    .bind(effective_at)
     .bind(star_delta)
     .bind(star_sweep)
     .bind(retry)
     .bind(worker)
-    .bind(profile.as_deref())
-    .bind(local_time.as_deref())
+    .bind(profile)
+    .bind(local_time)
     .bind(Utc::now().to_rfc3339())
-    .execute(&state.runtime.pool)
-    .await;
-    if let Err(error) = updated {
-        warn!(%error, "PostgreSQL sync runtime patch failed");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"code":"database_error"})),
-        )
-            .into_response();
-    }
-    match pg_sync_runtime_config(&state).await {
-        Ok(body) => Json(body).into_response(),
-        Err(error) => {
-            warn!(%error, "PostgreSQL sync runtime read after patch failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"code":"database_error"})),
-            )
-                .into_response()
-        }
-    }
+    .fetch_optional(&mut *transaction)
+    .await?;
+    let settings = row
+        .map(|row| row.get::<serde_json::Value, _>("settings"))
+        .unwrap_or(serde_json::Value::Null);
+    transaction.commit().await?;
+    Ok(settings)
 }
 
 #[derive(Deserialize)]

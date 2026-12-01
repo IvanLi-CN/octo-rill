@@ -5,8 +5,8 @@
 //! fetches, their aging from `repo_release_sync_state`, and the priority order
 //! shared by the grid, the detail list and the public `freshness` array.
 //!
-//! Nothing here writes, calls GitHub, or touches the retired
-//! `repo_refresh_governance_*` tables.
+//! Nothing here writes, calls GitHub, or touches the retired closed-cycle
+//! governance tables.
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -115,11 +115,11 @@ pub(crate) async fn load_pool(pool: &PgPool) -> sqlx::Result<Vec<PoolRepo>> {
           SELECT n.repo_id,
                  n.repo_full_name,
                  w.watcher_user_count,
-                 COALESCE(st.watcher_repo_total_sum, w.watcher_user_count)::bigint AS watcher_repo_total_sum,
+                 COALESCE(st.watcher_repo_total_sum, 0)::bigint AS watcher_repo_total_sum,
                  s.cached_stargazer_count,
                  ROW_NUMBER() OVER (
                    ORDER BY w.watcher_user_count DESC,
-                            COALESCE(st.watcher_repo_total_sum, w.watcher_user_count) ASC,
+                            COALESCE(st.watcher_repo_total_sum, 0) ASC,
                             s.cached_stargazer_count DESC NULLS LAST,
                             n.repo_full_name ASC,
                             n.repo_id ASC

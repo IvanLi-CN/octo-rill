@@ -1789,10 +1789,18 @@ async fn fetch_one_account_repo(
         let repo_id = repo.repo_id;
         let repo_full_name = repo.full_name.clone();
         let summary = failure.summary();
-        let now = now.to_owned();
         async move {
+            // The account task can run for many minutes; stamp the ledger when
+            // the write happens so a late repository is not recorded with the
+            // task's start time.
+            let recorded_at = Utc::now().to_rfc3339();
             if let Err(error) = crate::postgres_repo_sync_ledger::record_failure(
-                &pool, repo_id, &summary, None, &now,
+                &pool,
+                repo_id,
+                &summary,
+                None,
+                true,
+                &recorded_at,
             )
             .await
             {
@@ -1870,6 +1878,7 @@ async fn fetch_one_account_repo(
         );
     }
     if outcome.fetch.not_modified {
+        let recorded_at = Utc::now().to_rfc3339();
         if let Err(error) = crate::postgres_repo_sync_ledger::record_success(
             &executor.pool,
             &crate::postgres_repo_sync_ledger::SyncLedgerSuccess {
@@ -1883,7 +1892,7 @@ async fn fetch_one_account_repo(
                 updated_count: 0,
                 unchanged_count: 0,
                 stopped_reason: outcome.fetch.stopped_reason.as_str(),
-                now,
+                now: &recorded_at,
             },
         )
         .await
@@ -1917,6 +1926,7 @@ async fn fetch_one_account_repo(
     }
     let fetched = outcome.fetch.releases.len();
     let inserted = new_release_ids.len();
+    let recorded_at = Utc::now().to_rfc3339();
     if let Err(error) = crate::postgres_repo_sync_ledger::record_success(
         &executor.pool,
         &crate::postgres_repo_sync_ledger::SyncLedgerSuccess {
@@ -1930,7 +1940,7 @@ async fn fetch_one_account_repo(
             updated_count: fetched.saturating_sub(inserted),
             unchanged_count: 0,
             stopped_reason: outcome.fetch.stopped_reason.as_str(),
-            now,
+            now: &recorded_at,
         },
     )
     .await
@@ -2966,5 +2976,88 @@ mod tests {
         let (class, disposition) = classify(400, "bad request");
         assert_eq!(class, LlmFailureClass::Configuration);
         assert_eq!(disposition, None);
+    }
+
+    /// The shared ledger must converge for both release lanes: a 304 keeps the
+    /// counters of the last real read, a failure keeps `last_success_at`, and
+    /// the account lane cannot clear a worker-set backoff.
+    #[tokio::test]
+    #[ignore = "requires TEST_PG_TASKS_URL pointing at an isolated PostgreSQL 18 cluster"]
+    async fn postgres_repo_sync_ledger_keeps_304_counts_and_durable_backoff() -> anyhow::Result<()>
+    {
+        use super::*;
+        use crate::postgres_repo_sync_ledger::{SyncLedgerSuccess, record_failure, record_success};
+        let admin_url = std::env::var("TEST_PG_TASKS_URL")?;
+        let admin = PgPool::connect(&admin_url).await?;
+        let database = format!("ledger_semantics_{}", local_id::generate_local_id());
+        sqlx::query(&format!("CREATE DATABASE {database}"))
+            .execute(&admin)
+            .await?;
+        let mut url = url::Url::parse(&admin_url)?;
+        url.set_path(&database);
+        let pool = PgPool::connect(url.as_str()).await?;
+        let result = async {
+            sqlx::raw_sql(
+                r#"
+                CREATE TABLE repo_release_sync_state(
+                  repo_id bigint PRIMARY KEY, etag text, last_modified text,
+                  last_success_at text, last_attempt_at text, last_not_modified_at text,
+                  last_error_text text, backoff_until text, last_page_count bigint,
+                  last_fetched_count bigint, last_inserted_count bigint,
+                  last_updated_count bigint, last_unchanged_count bigint,
+                  last_stopped_reason text, updated_at text
+                );
+                "#,
+            )
+            .execute(&pool)
+            .await?;
+            fn success<'a>(
+                not_modified: bool,
+                fetched: usize,
+                pages: usize,
+                now: &'a str,
+            ) -> SyncLedgerSuccess<'a> {
+                SyncLedgerSuccess {
+                    repo_id: 7,
+                    etag: Some("etag"),
+                    last_modified: None,
+                    not_modified,
+                    pages_fetched: pages,
+                    fetched_count: fetched,
+                    inserted_count: fetched,
+                    updated_count: 0,
+                    unchanged_count: 0,
+                    stopped_reason: "complete",
+                    now,
+                }
+            }
+            record_success(&pool, &success(false, 5, 2, "2026-12-01T00:00:00Z")).await?;
+            record_failure(&pool, 7, "http_500", Some("2026-12-01T00:10:00Z"), false, "2026-12-01T00:05:00Z").await?;
+            record_success(&pool, &success(true, 0, 0, "2026-12-01T00:20:00Z")).await?;
+            record_failure(&pool, 7, "http_500", None, true, "2026-12-01T00:25:00Z").await?;
+            let row: (String, Option<String>, Option<String>, i64, i64) = sqlx::query_as(
+                "SELECT last_success_at, last_error_text, backoff_until, last_fetched_count, last_page_count FROM repo_release_sync_state WHERE repo_id = 7",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(row.0, "2026-12-01T00:20:00Z");
+            assert_eq!(row.1.as_deref(), Some("http_500"));
+            assert_eq!(row.2.as_deref(), Some("2026-12-01T00:10:00Z"));
+            assert_eq!(row.3, 5, "a 304 must keep the last real read count");
+            assert_eq!(row.4, 2, "a 304 must keep the last page count");
+            // Deferral writes nothing; the ledger still holds the failure fact.
+            let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM repo_release_sync_state")
+                .fetch_one(&pool)
+                .await?;
+            assert_eq!(rows, 1);
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        pool.close().await;
+        sqlx::query(&format!("DROP DATABASE {database} WITH (FORCE)"))
+            .execute(&admin)
+            .await?;
+        admin.close().await;
+        result
     }
 }

@@ -944,7 +944,34 @@ const SUMMARY_STAGE_LITERAL: &str =
 struct TaskDiagnostics {
     business_outcome: BusinessOutcome,
     #[serde(skip_serializing_if = "Option::is_none")]
+    sync_access_refresh: Option<SyncAccessRefreshDiagnostics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     sync_subscriptions: Option<SyncSubscriptionsDiagnostics>,
+}
+
+#[derive(Debug, Serialize)]
+struct SyncAccessRefreshDiagnostics {
+    log_available: bool,
+    log_download_path: Option<String>,
+    star_repos: i64,
+    release_repos: i64,
+    releases: i64,
+    current_run_releases: i64,
+    fetched_count: i64,
+    inserted_count: i64,
+    updated_count: i64,
+    unchanged_count: i64,
+    pages_fetched: i64,
+    reused_fresh_count: i64,
+    reused_running_count: i64,
+    release_freshness_assessment: Option<Value>,
+    social_repo_stars: i64,
+    social_followers: i64,
+    social_events: i64,
+    notifications: i64,
+    social_error: Option<String>,
+    notifications_error: Option<String>,
+    failure: Option<Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1327,6 +1354,7 @@ fn build_subscription_diagnostics(
 
     TaskDiagnostics {
         business_outcome: outcome,
+        sync_access_refresh: None,
         sync_subscriptions: Some(SyncSubscriptionsDiagnostics {
             trigger,
             schedule_key,
@@ -1343,6 +1371,111 @@ fn build_subscription_diagnostics(
             critical_events,
             recent_events: recent_events.to_vec(),
         }),
+    }
+}
+
+/// Mirror the live `sync.access_refresh` result shape: the composite writes
+/// `starred` / `releases` / `notifications` sections plus the task-level
+/// freshness assessment, which the admin detail renders.
+fn build_access_refresh_diagnostics(
+    row: &RealtimeTaskDetailRow,
+    events: &[TaskEventItem],
+) -> TaskDiagnostics {
+    let result_value = parse_json(row.result_json.as_deref());
+    let result_object = result_value.as_ref().and_then(Value::as_object);
+    let starred_object = json_get_object(result_object, "starred")
+        .or_else(|| json_get_object(result_object, "star"));
+    let releases_object = json_get_object(result_object, "releases")
+        .or_else(|| json_get_object(result_object, "release"));
+    let notifications_object = json_get_object(result_object, "notifications");
+    let release_freshness_assessment = result_object
+        .and_then(|object| object.get("release_freshness_assessment").cloned())
+        .or_else(|| {
+            events.iter().find_map(|event| {
+                let payload = parse_json(Some(event.payload_json.as_str()))?;
+                let object = payload.as_object()?;
+                (json_get_string(Some(object), "stage").as_deref()
+                    == Some("release_freshness_assessed"))
+                .then(|| object.get("assessment").cloned())
+                .flatten()
+            })
+        });
+    let log_available = row
+        .log_file_path
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .map(Path::new)
+        .is_some_and(Path::is_file);
+    let log_download_path = log_available.then(|| {
+        format!(
+            "/api/admin/jobs/realtime/{}/log",
+            urlencoding::encode(&row.id)
+        )
+    });
+    let diagnostics = SyncAccessRefreshDiagnostics {
+        log_available,
+        log_download_path,
+        star_repos: json_get_i64(starred_object, "repos").unwrap_or(0),
+        release_repos: json_get_i64(releases_object, "repositories")
+            .or_else(|| json_get_i64(releases_object, "repos"))
+            .unwrap_or(0),
+        releases: json_get_i64(releases_object, "releases").unwrap_or(0),
+        current_run_releases: json_get_i64(releases_object, "current_run_releases")
+            .or_else(|| json_get_i64(result_object, "current_run_releases"))
+            .unwrap_or(0),
+        fetched_count: json_get_i64(releases_object, "fetched_count").unwrap_or(0),
+        inserted_count: json_get_i64(releases_object, "inserted_count").unwrap_or(0),
+        updated_count: json_get_i64(releases_object, "updated_count").unwrap_or(0),
+        unchanged_count: json_get_i64(releases_object, "unchanged_count").unwrap_or(0),
+        pages_fetched: json_get_i64(releases_object, "pages_fetched").unwrap_or(0),
+        reused_fresh_count: json_get_i64(releases_object, "reused_fresh_count")
+            .or_else(|| json_get_i64(result_object, "reused_fresh_count"))
+            .unwrap_or(0),
+        reused_running_count: json_get_i64(releases_object, "reused_running_count")
+            .or_else(|| json_get_i64(result_object, "reused_running_count"))
+            .unwrap_or(0),
+        release_freshness_assessment,
+        social_repo_stars: 0,
+        social_followers: 0,
+        social_events: 0,
+        notifications: json_get_i64(notifications_object, "notifications").unwrap_or(0),
+        social_error: json_get_string(result_object, "social_error"),
+        notifications_error: json_get_string(result_object, "notifications_error"),
+        failure: None,
+    };
+    let outcome = match row.status.as_str() {
+        STATUS_FAILED => business_outcome(
+            "failed",
+            "访问同步失败",
+            row.error_message
+                .clone()
+                .unwrap_or_else(|| "访问增量同步执行失败。".to_owned()),
+        ),
+        STATUS_CANCELED => {
+            business_outcome("partial", "已取消", "访问增量同步已取消，结果可能不完整。")
+        }
+        STATUS_QUEUED | STATUS_RUNNING => business_outcome(
+            "unknown",
+            "处理中",
+            "访问增量同步正在执行中，结果尚未稳定。",
+        ),
+        _ if diagnostics.social_error.is_some() || diagnostics.notifications_error.is_some() => {
+            business_outcome(
+                "partial",
+                "部分成功",
+                "Star / Release 已完成，但 social 或 Inbox 出现 best-effort 异常。",
+            )
+        }
+        _ => business_outcome(
+            "ok",
+            "业务成功",
+            "访问增量同步已完成 Star / Release / social / Inbox。",
+        ),
+    };
+    TaskDiagnostics {
+        business_outcome: outcome,
+        sync_access_refresh: Some(diagnostics),
+        sync_subscriptions: None,
     }
 }
 
@@ -1694,6 +1827,8 @@ async fn load_task_detail(
             &progress,
             &subscription_events,
         ))
+    } else if row.task_type == "sync.access_refresh" {
+        Some(build_access_refresh_diagnostics(&row, &events))
     } else {
         None
     };
