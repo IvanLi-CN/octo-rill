@@ -151,10 +151,10 @@ async fn claim_next(pool: &PgPool, fallback_model: &str) -> Result<Option<Claim>
         .await
         .map_err(|failure| anyhow::anyhow!("{}: {}", failure.class.as_str(), failure.message))?;
     // A claim increments `attempt_count` and, on a configuration failure, moves
-    // the item to `blocked_config`. With every routed model parked the attempt
-    // could not issue a provider request, so claiming would only spend attempt
-    // budget to record a block the recovery sweep then has to undo. Wait for a
-    // callable model instead.
+    // the item to `blocked_config`. With every routed model in backoff the
+    // attempt could not issue a provider request, so claiming would only spend
+    // attempt budget to record a block the recovery sweep then has to undo.
+    // Wait for a callable model instead.
     if route.callable.is_empty() {
         return Ok(None);
     }
@@ -943,8 +943,9 @@ pub(crate) async fn recover_expired_leases(pool: &PgPool) -> Result<u64> {
 /// nothing and the blocked rows stayed stranded until they were requeued by hand.
 ///
 /// The gate is therefore the callable set from [`AttemptRoute`], the same view
-/// the claim and execution paths use: while every routed model is parked nothing
-/// is requeued, and as soon as one can be called the blocked rows are released.
+/// the claim and execution paths use: while every routed model is backing off
+/// nothing is requeued, and as soon as one can be called the blocked rows are
+/// released.
 ///
 /// A non-empty callable set is necessary but not sufficient. Only a 401/403
 /// parks a model; a 400-class rejection leaves every candidate in place, so a
@@ -1654,7 +1655,7 @@ pub(crate) async fn admit_release_detail_translation(
     // never rewrites existing work or a published projection.
     //
     // Validity is "an attempt could reach a model now", not "a model is
-    // configured": a route whose every model is credential-parked hands the
+    // configured": a route whose every model is backing off hands the
     // worker nothing to call, so admitting `queued` would cost one wasted
     // attempt per item before the block is recorded.
     let (configuration_valid, fingerprint) =
@@ -2905,13 +2906,13 @@ mod tests {
         );
     }
 
-    /// Marks every routed model as credential-parked, the state a provider
-    /// outage leaves behind: `route_candidates` excludes all of them while the
+    /// Puts every routed model into its backoff, the state a provider outage
+    /// leaves behind: `route_candidates` excludes all of them while the
     /// persisted route is untouched.
-    async fn park_every_model(pool: &sqlx::PgPool, models: &[&str]) -> anyhow::Result<()> {
+    async fn back_off_every_model(pool: &sqlx::PgPool, models: &[&str]) -> anyhow::Result<()> {
         for model in models {
             sqlx::query(
-                "INSERT INTO public.llm_model_health (model, relevant_failure_count, cooldown_until, last_failure_class, created_at, updated_at) VALUES ($1, 2, now() + interval '24 hours', 'configuration', now(), now()) ON CONFLICT (model) DO UPDATE SET cooldown_until = excluded.cooldown_until, last_failure_class = excluded.last_failure_class, updated_at = now()",
+                "INSERT INTO public.llm_model_health (model, relevant_failure_count, cooldown_until, last_failure_class, created_at, updated_at) VALUES ($1, 1, now() + interval '10 seconds', 'configuration', now(), now()) ON CONFLICT (model) DO UPDATE SET relevant_failure_count = excluded.relevant_failure_count, cooldown_until = excluded.cooldown_until, last_failure_class = excluded.last_failure_class, updated_at = now()",
             )
             .bind(model)
             .execute(pool)
@@ -2920,10 +2921,10 @@ mod tests {
         Ok(())
     }
 
-    /// An operator saving the runtime configuration clears credential parks.
-    async fn clear_model_parks(pool: &sqlx::PgPool) -> anyhow::Result<()> {
+    /// An operator saving the runtime configuration clears every model backoff.
+    async fn clear_model_backoffs(pool: &sqlx::PgPool) -> anyhow::Result<()> {
         sqlx::query(
-            "UPDATE public.llm_model_health SET cooldown_until = NULL, updated_at = now() WHERE last_failure_class = 'configuration'",
+            "UPDATE public.llm_model_health SET relevant_failure_count = 0, cooldown_until = NULL, updated_at = now()",
         )
         .execute(pool)
         .await?;
@@ -2947,19 +2948,19 @@ mod tests {
     }
 
     /// (b) A claim must not spend an attempt on a route that cannot be called.
-    /// While every routed model is credential-parked the item stays queued with
-    /// its attempt count untouched; once a model is callable it is claimable.
+    /// While every routed model is backing off the item stays queued with its
+    /// attempt count untouched; once a model is callable it is claimable.
     #[tokio::test]
     #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
-    async fn claim_waits_while_every_routed_model_is_parked() -> anyhow::Result<()> {
+    async fn claim_waits_while_every_routed_model_is_backing_off() -> anyhow::Result<()> {
         let (admin, pool, database, _) = create_admission_database().await?;
         let result = async {
             insert_queued_work(&pool, "claim-work", "fingerprint").await?;
 
-            park_every_model(&pool, &["m1"]).await?;
+            back_off_every_model(&pool, &["m1"]).await?;
             assert!(
                 claim_next(&pool, "m1").await?.is_none(),
-                "a fully parked route must not be claimed"
+                "a fully backed-off route must not be claimed"
             );
             let untouched: (String, i32) = sqlx::query_as(
                 "SELECT status, attempt_count FROM public.content_work_items WHERE id = 'claim-work'",
@@ -2978,7 +2979,7 @@ mod tests {
             .await?;
             assert_eq!(events, 0, "no attempt events may be written");
 
-            clear_model_parks(&pool).await?;
+            clear_model_backoffs(&pool).await?;
             let claim = claim_next(&pool, "m1")
                 .await?
                 .expect("a callable route claims the queued work");
@@ -2992,8 +2993,8 @@ mod tests {
     }
 
     /// (d) Recovery must key on whether a model can be called now, not on
-    /// whether the persisted route changed. A park changes no persisted value,
-    /// so this is the exact case the fingerprint comparison missed.
+    /// whether the persisted route changed. A backoff changes no persisted
+    /// route, so this is the exact case the fingerprint comparison missed.
     #[tokio::test]
     #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
     async fn recovery_requeues_once_a_model_became_callable_again() -> anyhow::Result<()> {
@@ -3010,12 +3011,12 @@ mod tests {
             .execute(&pool)
             .await?;
 
-            // Still parked: nothing may be requeued.
-            park_every_model(&pool, &["m1"]).await?;
+            // Still backing off: nothing may be requeued.
+            back_off_every_model(&pool, &["m1"]).await?;
             assert_eq!(
                 unblock_reconfigured_work(&pool, "m1").await?,
                 0,
-                "a parked route must not requeue work it cannot serve"
+                "a backed-off route must not requeue work it cannot serve"
             );
             let still_blocked: String = sqlx::query_scalar(
                 "SELECT status FROM public.content_work_items WHERE id = 'blocked-work'",
@@ -3026,7 +3027,7 @@ mod tests {
 
             // Health cleared, route text unchanged: the fingerprint still
             // equals the live route, and the row must now be released.
-            clear_model_parks(&pool).await?;
+            clear_model_backoffs(&pool).await?;
             assert_eq!(
                 unblock_reconfigured_work(&pool, "m1").await?,
                 1,
@@ -3047,9 +3048,9 @@ mod tests {
     }
 
     /// (d), loop bound: an attempt the provider actually rejected must wait for a
-    /// route edit. Only 401/403 parks a model, so a 400-class rejection leaves
-    /// the route callable; without the admission check the sweep would retry it
-    /// every tick.
+    /// route edit. Only a 401/403 backs a model off, so a 400-class rejection
+    /// leaves the route callable; without the admission check the sweep would
+    /// retry it every tick.
     #[tokio::test]
     #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
     async fn recovery_does_not_retry_a_model_rejected_attempt() -> anyhow::Result<()> {
@@ -3093,15 +3094,16 @@ mod tests {
         result
     }
 
-    /// (c) Admission must not queue work it cannot run: with every model parked
-    /// the new item is admitted as `blocked_config` instead of burning an
+    /// (c) Admission must not queue work it cannot run: with every model backing
+    /// off the new item is admitted as `blocked_config` instead of burning an
     /// attempt, and it is queued normally once the route is callable.
     #[tokio::test]
     #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
-    async fn detail_admission_blocks_new_work_while_every_model_is_parked() -> anyhow::Result<()> {
+    async fn detail_admission_blocks_new_work_while_every_model_is_backing_off()
+    -> anyhow::Result<()> {
         let (admin, pool, database, _) = create_admission_database().await?;
         let result = async {
-            park_every_model(&pool, &["m1"]).await?;
+            back_off_every_model(&pool, &["m1"]).await?;
             let blocked = admit_release_detail_translation(&pool, 42, "m1", "seed").await?;
             assert_eq!(blocked.outcome, DetailAdmission::Created);
             assert_eq!(
@@ -3117,7 +3119,7 @@ mod tests {
             assert_eq!(attempts, 0, "admission never fabricates an attempt");
 
             // The same source on a callable route queues normally.
-            clear_model_parks(&pool).await?;
+            clear_model_backoffs(&pool).await?;
             sqlx::query("UPDATE public.repo_releases SET body = 'Second notes', tag_name = 'v2', html_url = 'https://github.com/acme/demo/releases/tag/v2' WHERE release_id = 42")
                 .execute(&pool)
                 .await?;

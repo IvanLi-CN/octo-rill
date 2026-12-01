@@ -12,9 +12,9 @@
 ### Goals
 
 - 在 `/admin/jobs/llm` 的设置弹窗中支持维护**同一 provider / key** 下的多个模型 ID。
-- 模型列表支持排序，调度对新请求始终优先选择排在前面且未处于冷却中的模型。
+- 模型列表支持排序，调度对新请求始终优先选择排在前面且不在退避中的模型。
 - 每个逻辑调用按失败分类执行有限恢复：空内容立即切换候选；瞬态或限流在当前候选上最多尝试两次；每个候选只参加一次路由轮次，总上游尝试不超过 8 次。
-- 同一模型在滚动 10 分钟窗口内累计 2 次相关最终失败后进入 10 分钟冷却；冷却到期后自动恢复探测。HTTP 401/403 凭证拒绝停放 24 小时并继续下一候选；其他配置错误按执行器策略处理（legacy scheduler 终止，PostgreSQL translation 切换下一候选且不写健康冷却）。
+- 同一模型连续相关失败按指数退避：前三次各 10 秒，之后 1、2、4、8、16 分钟递增，30 分钟封顶；任一成功清零。HTTP 401/403 凭证拒绝计入同一退避并继续下一候选；其他配置错误按执行器策略处理（legacy scheduler 终止，PostgreSQL translation 切换下一候选且不写健康退避）。
 - 输入预算、管理员状态接口、调用日志与翻译批次画像一起收敛到多模型语义。
 - 在管理员 LLM 调度卡片中按最近 50 个 UTC 小时展示逐模型终态调用活动，并保留模型状态卡片视图。
 
@@ -31,7 +31,7 @@
 
 - `admin_runtime_settings` 新增持久化模型列表真相源。
 - 启动 seed / 旧实例 backfill：无模型列表时使用当前 `AI_MODEL` 生成单元素列表。
-- 后端 LLM 运行时：选模、冷却、连续失败计数、状态接口扩展、输入预算按实际选中模型计算。
+- 后端 LLM 运行时：选模、指数退避、连续失败计数、状态接口扩展、输入预算按实际选中模型计算。
 - 管理端 LLM 调度设置弹窗、状态摘要与逐模型状态展示。
 - Storybook、Rust tests、Playwright / build checks、相关 docs/config 口径同步。
 
@@ -48,9 +48,9 @@
 
 - REQ-LLM-MODEL-SETTINGS: `PATCH /api/admin/jobs/llm/runtime-config` MUST accept an ordered `llm_models` array of non-empty model IDs.
 - REQ-LLM-MODEL-VALIDATION: 管理端模型列表必须至少保留 1 个模型，且 trim / normalize 后不得重复。
-- REQ-LLM-ROUTE-SELECTION: 新请求选模顺序固定为管理员排序后的第一个可用模型；若全部处于冷却，则选择 `cooldown_until` 最早到期的模型继续探测，不得直接返回“无模型可用”。
+- REQ-LLM-ROUTE-SELECTION: 新请求选模顺序固定为管理员排序后的第一个不在退避中的模型；退避中的模型不得作为候选，全部模型都在退避时不得发起上游请求，等待最早退避到期后自然恢复。
 - REQ-LLM-FAILOVER-BOUNDS: 模型级最终失败是该候选完成允许的瞬态/限流重试后仍失败，或该候选返回空内容；单次逻辑调用的全部候选上游尝试总数不得超过 8 次。
-- REQ-LLM-COOLDOWN: 某模型在滚动窗口内累计两次相关最终失败后进入 10 分钟冷却；成功不会抹除窗口历史。
+- REQ-LLM-COOLDOWN: 每个模型维护连续相关失败次数；第 1–3 次失败各写入 10 秒退避，第 4 次起按 1、2、4、8、16 分钟翻倍，最长 30 分钟；任一成功将计数清零。HTTP 401/403 与 `empty_content`/`transient`/`rate_limited` 计入同一计数；其他配置错误不计入。
 - REQ-LLM-CONTEXT-BUDGET: `effective_model_input_limit` 必须与下一次新请求将选中的模型一致；所有批处理预算也必须按实际候选模型计算。
 
 ### SHOULD
@@ -77,16 +77,16 @@
 - 每个条目支持新增、删除、上移、下移。
 - 模型列表至少保留 1 项；空白项、纯空格项、重复项提交时前端阻止，后端也必须返回 `400 bad_request`。
 
-### 2. 运行时选模与冷却
+### 2. 运行时选模与退避
 
-- 每次新 LLM 请求在进入 upstream 调用前，先依据当前持久化模型列表与 runtime 健康态得到候选顺序；若全部可用候选冷却，选择最早到期者继续探测；凭证停放中的候选必须排除，全部候选都被停放时不得发起上游请求。
-- 空内容立即结束当前候选并切换下一个候选；瞬态或限流在当前候选上最多重试一次，仍失败后切换；HTTP 401/403 凭证拒绝停放并继续下一候选；其他配置错误按执行器策略处理（legacy scheduler 终止，PostgreSQL translation 切换下一候选且不写健康冷却）。候选路由轮次与尝试总数均受硬上限约束。
+- 每次新 LLM 请求在进入 upstream 调用前，先依据当前持久化模型列表与 runtime 健康态得到候选顺序；退避中的候选必须排除，全部候选都在退避时不得发起上游请求，返回 `configuration`。
+- 空内容立即结束当前候选并切换下一个候选；瞬态或限流在当前候选上最多重试一次，仍失败后切换；HTTP 401/403 凭证拒绝计入该模型退避并继续下一候选；其他配置错误按执行器策略处理（legacy scheduler 终止，PostgreSQL translation 切换下一候选且不写健康退避）。候选路由轮次与尝试总数均受硬上限约束。
 - 若该次请求最终成功：
   - 记录实际最终模型到 `llm_calls.model` / `final_model`
   - 记录回退次数与逐次安全尝试事件
 - 若该次请求最终失败：
   - 持久化安全失败分类、最终路由、回退次数、尝试历史与恢复安排
-  - 对 `empty_content`、`transient`、`rate_limited` 计入 10 分钟健康窗口；累计达到 2 次则写入 `cooldown_until = now + 10m`；HTTP 401/403 凭证拒绝写入 24 小时停放；其他 configuration 不写健康冷却。
+  - 对 `empty_content`、`transient`、`rate_limited` 以及 HTTP 401/403 凭证拒绝累计连续失败次数：第 1–3 次各写入 `cooldown_until = now + 10s`，第 4 次起按 `1, 2, 4, 8, 16, 30, 30…` 分钟递增并封顶 30 分钟；其他 configuration 不写健康退避。任一成功清零计数并清除退避。
 
 ### 3. 预算与模型画像
 
@@ -188,9 +188,9 @@
   When 目标模型为 `A`
   Then 调用列表仅保留模型 `A` 的七日保留期记录，且来源、请求用户、旧状态、旧时间和分页筛选已清除。
 
-- Given 某路由在滚动窗口内累计两次 `empty_content`/`transient`/`rate_limited` 最终失败
+- Given 某路由出现一次 `empty_content`/`transient`/`rate_limited` 或 401/403 最终失败
   When 发起新的 LLM 请求
-  Then 该路由进入 10 分钟冷却，且状态接口返回 `status = cooldown` 与非空 `cooldown_until`。
+  Then 该路由进入 10 秒退避，且状态接口返回 `status = cooldown` 与非空 `cooldown_until`。
 
 - Given 某路由的冷却时间已过
   When 再发起新的 LLM 请求
@@ -309,6 +309,6 @@
 ## 风险 / 开放问题 / 假设（Risks, Open Questions, Assumptions）
 
 - 假设：多模型 v1 只运行在同一 provider/base URL/api key 下；这轮不做多密钥与 provider 抽象。
-- 约束：模型健康窗口与冷却截止时间持久化在 `llm_model_health`，服务重启时必须恢复未过期的冷却状态；历史未分类失败不得被自动恢复器猜测处理。
+- 约束：模型连续失败计数与退避截止时间持久化在 `llm_model_health`，服务重启时必须恢复未过期的退避状态；历史未分类失败不得被自动恢复器猜测处理。
 - 风险：若模型目录缺失某模型的上下文窗口，系统会回落到 builtin / unknown fallback，可能让小上下文模型在估算上偏乐观或偏保守。
 - 约束：恢复开关默认关闭，稳定分区必须按 work item ID 哈希并通过 24 小时业务成功率门槛后逐级放量；每次启用或扩大分区均需单独主人授权。

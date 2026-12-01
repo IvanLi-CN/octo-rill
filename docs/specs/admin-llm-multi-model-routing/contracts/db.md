@@ -8,12 +8,12 @@
 
 ## LLM route health state
 
-- `llm_model_health` 按规范化路由标识持久化滚动 10 分钟失败窗口：
+- `llm_model_health` 按规范化路由标识持久化连续失败计数与模型退避：
   - `relevant_failure_count`
-  - `window_started_at`
+  - `window_started_at`（保留兼容列，不再参与计数）
   - `cooldown_until`
-- 空内容、瞬态与限流失败才进入健康窗口；配置错误不触发自动恢复。
-- 同一路由在窗口内累计两次相关失败即进入 10 分钟冷却；成功不会抹除窗口历史。
+- `empty_content`、瞬态、限流与 HTTP 401/403 凭证拒绝计入连续失败；其他配置错误不触发退避。
+- 连续失败第 1–3 次各退避 10 秒，第 4 次起按 1、2、4、8、16 分钟翻倍，最长 30 分钟；任一成功清零计数并清除退避。
 - 服务重启时从该表重新加载，数据库是健康状态真相源。
 
 ## LLM call recovery fields

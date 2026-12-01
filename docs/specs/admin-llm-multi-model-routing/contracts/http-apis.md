@@ -90,7 +90,7 @@
 - `selected_model_for_new_calls`: 如果此刻新来一个请求，运行时将优先选择的模型。
 - `effective_model_input_limit` / `effective_model_input_limit_source`: `selected_model_for_new_calls` 对应的实际预算来源。
 - `model_statuses[*].status`: `ready | cooldown`。
-- `model_statuses[*].relevant_failure_count`：当前滚动 10 分钟窗口内的空内容、瞬态和限流相关失败次数；配置错误不计入。
+- `model_statuses[*].relevant_failure_count`：该模型当前连续失败次数；`empty_content`、瞬态、限流与 401/403 凭证拒绝计入，任一成功清零；其他配置错误不计入。
 - `llm_recovery_enabled` / `llm_recovery_rollout_percent`：翻译与 `release_smart` 恢复开关及稳定分区百分比，默认 `false` / `0`。
 
 ## `PATCH /api/admin/jobs/llm/runtime-config`
