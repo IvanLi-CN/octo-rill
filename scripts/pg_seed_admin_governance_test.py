@@ -412,8 +412,10 @@ def main():
                       item.get('age_bucket'), cell.get('age_bucket'))
             check('list.priority_ranks',
                   sorted(item.get('priority_rank') for item in items), list(range(1, 10)))
-            grid_by_rank = [cell.get('priority_rank') for cell in cells]
-            check('list.grid_order_follows_priority_rank', grid_by_rank, list(range(1, 10)))
+            ranked = sorted(items, key=lambda item: item.get('priority_rank'))
+            check('list.grid_order_follows_priority_rank',
+                  [cell.get('repo_id') for cell in cells],
+                  [item.get('repo_id') for item in ranked])
 
             status, missing = get('/api/admin/repos?aging=missing&page_size=200')
             check('list.missing.status', status, 200)

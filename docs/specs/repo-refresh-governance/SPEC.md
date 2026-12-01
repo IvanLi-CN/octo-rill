@@ -175,7 +175,7 @@ PostgreSQL 是 OctoRill 的唯一运行时权威（ADR 0023）。仓库刷新由
 
 - Method: 同一 fixture 上检查 `grid_cells` 与明细 `priority_rank`。
 - covers: `REQ-RRG-002`
-- Pass condition: 顺序严格按用户数、关系数、星标缓存、全名、`repo_id`；未知星标排在已知之后；重复查询顺序不变。
+- Pass condition: 顺序严格按用户数、关系数、星标缓存、全名、`repo_id`；未知星标排在已知之后；重复查询顺序不变；`grid_cells` 的仓库序列与明细按 `priority_rank` 升序后的序列一致。
 
 ### VER-RRG-003
 
