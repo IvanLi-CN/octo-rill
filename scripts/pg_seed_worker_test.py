@@ -72,7 +72,7 @@ def main():
             sql("DELETE FROM public.user_release_visible_repos WHERE repo_id = 2", url)
             with urllib.request.urlopen(request, timeout=5) as response:
                 assert json.load(response)['items'] == []
-            sql("DROP TABLE IF EXISTS public.owned_repo_star_baselines CASCADE; CREATE TABLE public.owned_repo_star_baselines(user_id text,repo_id bigint,repo_full_name text,updated_at text,owner_avatar_url text,open_graph_image_url text,uses_custom_open_graph_image bigint); DROP TABLE IF EXISTS public.repo_releases CASCADE; CREATE TABLE public.repo_releases(repo_id bigint,is_draft bigint,release_id bigint); INSERT INTO public.owned_repo_star_baselines VALUES('seed-user',1,'seed/repo','2026-01-01T00:00:00Z',NULL,NULL,0); INSERT INTO public.repo_releases VALUES(1,0,1),(1,0,2),(1,1,3)", url)
+            sql("DROP TABLE IF EXISTS public.owned_repo_star_baselines CASCADE; CREATE TABLE public.owned_repo_star_baselines(user_id text,repo_id bigint,repo_full_name text,updated_at text,owner_avatar_url text,open_graph_image_url text,uses_custom_open_graph_image bigint,repo_stargazer_count bigint); DROP TABLE IF EXISTS public.repo_releases CASCADE; CREATE TABLE public.repo_releases(repo_id bigint,is_draft bigint,release_id bigint); INSERT INTO public.owned_repo_star_baselines VALUES('seed-user',1,'seed/repo','2026-01-01T00:00:00Z',NULL,NULL,0,NULL); INSERT INTO public.repo_releases VALUES(1,0,1),(1,0,2),(1,1,3)", url)
             request = urllib.request.Request(base + '/api/me/personal-repos', headers={'Cookie': cookie.read_text().strip()})
             with urllib.request.urlopen(request, timeout=5) as response:
                 result = json.load(response)

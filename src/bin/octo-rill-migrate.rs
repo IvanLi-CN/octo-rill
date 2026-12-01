@@ -542,8 +542,21 @@ fn skipped_source_table_reason(name: &str, fts_names: &HashSet<String>) -> Optio
     if name == "_sqlx_migrations" {
         return Some("SQLite migration history is recorded in the migration manifest");
     }
+    if RETIRED_REPO_REFRESH_GOVERNANCE_TABLES.contains(&name) {
+        return Some("repo refresh governance tables were retired by ADR 0026");
+    }
     None
 }
+
+/// Tables dropped by `migrations_pg/0025_drop_repo_refresh_governance.sql`.
+/// Their SQLite rows are frozen legacy evidence, so the importer skips them
+/// instead of demanding a PostgreSQL target that no longer exists.
+const RETIRED_REPO_REFRESH_GOVERNANCE_TABLES: [&str; 4] = [
+    "repo_refresh_governance_snapshots",
+    "repo_refresh_governance_cycles",
+    "repo_refresh_governance_cycle_members",
+    "repo_refresh_governance_retention_state",
+];
 
 async fn import_application_views(sqlite: &SqlitePool, pg: &Client) -> Result<()> {
     // Visibility is live relational state. Importing a view's current rows would
@@ -1711,6 +1724,14 @@ mod tests {
             Some("SQLite migration history is recorded in the migration manifest")
         );
         assert_eq!(skipped_source_table_reason("users", &fts), None);
+        assert_eq!(
+            skipped_source_table_reason("repo_refresh_governance_snapshots", &fts),
+            Some("repo refresh governance tables were retired by ADR 0026")
+        );
+        assert_eq!(
+            skipped_source_table_reason("repo_refresh_governance_cycle_members", &fts),
+            Some("repo refresh governance tables were retired by ADR 0026")
+        );
         let mut shadow = HashSet::new();
         shadow.insert("search_documents".to_owned());
         assert_eq!(
