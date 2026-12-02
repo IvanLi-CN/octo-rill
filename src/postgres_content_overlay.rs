@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{PgPool, Row};
 use tracing::warn;
 
 use crate::{
@@ -598,6 +598,150 @@ pub(crate) async fn read_exact_projection(
     Ok(payload.map(|raw| ContentProjection {
         status: "ready".to_owned(),
         payload: parse_payload(&raw),
+    }))
+}
+
+/// Why one polishing identity failed, as recorded by the worker.
+#[derive(Debug, Clone)]
+pub(crate) struct PolishingFailureDetail {
+    pub work_item_id: String,
+    pub failure_class: Option<String>,
+    pub error_code: Option<String>,
+    pub error_summary: Option<String>,
+}
+
+/// Current state of one exact polishing identity.
+///
+/// Unlike [`read_latest_polishing_projection`], this never falls back to another
+/// source hash: an edited Release body must not be served its pre-edit reading.
+#[derive(Debug, Clone)]
+pub(crate) struct PolishingState {
+    pub status: String,
+    pub payload: Value,
+    pub failure: Option<PolishingFailureDetail>,
+}
+
+impl PolishingState {
+    pub(crate) fn as_projection(&self) -> ContentProjection {
+        ContentProjection {
+            status: self.status.clone(),
+            payload: self.payload.clone(),
+        }
+    }
+}
+
+/// Read the projection or work state for one exact polishing identity.
+///
+/// A ready projection wins. Otherwise the work item for the same source hash
+/// decides the status, and a terminal failure carries the attempt's structured
+/// error so callers can surface it without inventing a payload.
+pub(crate) async fn read_polishing_state(
+    pool: &PgPool,
+    state: OverlayState,
+    resource_type: &str,
+    resource_id: &str,
+    variant: &str,
+    expected_source_hash: &str,
+) -> Result<Option<PolishingState>, sqlx::Error> {
+    let projection = if state.identity_upgrade_complete {
+        let key = ContentWorkIdentity {
+            canonical_resource_type: resource_type.to_owned(),
+            canonical_resource_id: resource_id.to_owned(),
+            pipeline: "polishing".to_owned(),
+            variant: variant.to_owned(),
+            target_lang: TARGET_LANG.to_owned(),
+            source_hash: expected_source_hash.to_owned(),
+            protocol_version: GLOBAL_PROTOCOL_VERSION.to_owned(),
+        };
+        let identity_id = crate::content_source_identity::identity_id_for(&key)
+            .expect("content work identity keys are serializable");
+        sqlx::query_scalar::<_, String>(
+            "SELECT payload_json FROM public.content_current_result_projections WHERE identity_id = $1",
+        )
+        .bind(&identity_id)
+        .fetch_optional(pool)
+        .await?
+    } else {
+        sqlx::query_scalar::<_, String>(
+            r#"
+            SELECT payload_json
+            FROM public.content_result_projections
+            WHERE canonical_resource_type = $1
+              AND canonical_resource_id = $2
+              AND pipeline = 'polishing'
+              AND variant = $3
+              AND target_lang = $4
+              AND protocol_version = $5
+              AND source_hash = $6
+            ORDER BY updated_at DESC, id DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(resource_type)
+        .bind(resource_id)
+        .bind(variant)
+        .bind(TARGET_LANG)
+        .bind(GLOBAL_PROTOCOL_VERSION)
+        .bind(expected_source_hash)
+        .fetch_optional(pool)
+        .await?
+    };
+    if let Some(raw) = projection {
+        return Ok(Some(PolishingState {
+            status: "ready".to_owned(),
+            payload: parse_payload(&raw),
+            failure: None,
+        }));
+    }
+    let row = sqlx::query(
+        "SELECT id, status, failure_class FROM public.content_work_items WHERE canonical_resource_type = $1 AND canonical_resource_id = $2 AND pipeline = 'polishing' AND variant = $3 AND target_lang = $4 AND protocol_version = $5 AND source_hash = $6 ORDER BY CASE status WHEN 'ready' THEN 0 WHEN 'queued' THEN 1 WHEN 'running' THEN 2 WHEN 'deferred_provider' THEN 3 WHEN 'blocked_config' THEN 4 WHEN 'failed' THEN 5 ELSE 6 END, updated_at DESC, id DESC LIMIT 1",
+    )
+    .bind(resource_type)
+    .bind(resource_id)
+    .bind(variant)
+    .bind(TARGET_LANG)
+    .bind(GLOBAL_PROTOCOL_VERSION)
+    .bind(expected_source_hash)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let status: String = row.try_get("status")?;
+    let work_item_id: String = row.try_get("id")?;
+    let failure = if matches!(status.as_str(), "failed" | "blocked_config") {
+        let event = sqlx::query(
+            "SELECT error_code, error_summary FROM public.content_attempt_events WHERE work_item_id = $1 AND event_type = 'attempt_completed' ORDER BY attempt_no DESC, created_at DESC LIMIT 1",
+        )
+        .bind(&work_item_id)
+        .fetch_optional(pool)
+        .await?;
+        let (error_code, error_summary) = match event {
+            Some(event) => (
+                event
+                    .try_get::<Option<String>, _>("error_code")
+                    .ok()
+                    .flatten(),
+                event
+                    .try_get::<Option<String>, _>("error_summary")
+                    .ok()
+                    .flatten(),
+            ),
+            None => (None, None),
+        };
+        Some(PolishingFailureDetail {
+            work_item_id,
+            failure_class: row.try_get("failure_class").ok().flatten(),
+            error_code,
+            error_summary,
+        })
+    } else {
+        None
+    };
+    Ok(Some(PolishingState {
+        status,
+        payload: json!({}),
+        failure,
     }))
 }
 
