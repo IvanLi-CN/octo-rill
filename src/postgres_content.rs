@@ -105,6 +105,7 @@ struct ClaimedWork {
 struct Claim {
     work: ClaimedWork,
     attempt_event_id: String,
+    route_models: Vec<String>,
 }
 
 fn configuration_fingerprint(route_models: &[String]) -> String {
@@ -165,7 +166,7 @@ async fn claim_next(pool: &PgPool, fallback_model: &str) -> Result<Option<Claim>
     let fingerprint = configuration_fingerprint(&route_models);
     let route_snapshot_json = serde_json::to_string(&route_models)?;
     let configuration_snapshot_json = json!({
-        "model_route": route_models,
+        "model_route": route_models.clone(),
         "protocol_version": GLOBAL_PROTOCOL_VERSION,
     })
     .to_string();
@@ -231,12 +232,26 @@ async fn claim_next(pool: &PgPool, fallback_model: &str) -> Result<Option<Claim>
             ..work
         },
         attempt_event_id,
+        route_models,
     }))
 }
 
-fn is_retryable(class: &str) -> bool {
+fn is_retryable(class: &str, attempt_count: i32) -> bool {
+    if class == "output_contract_invalid"
+        && i64::from(attempt_count) >= content_processing::OUTPUT_CONTRACT_MAX_ATTEMPTS
+    {
+        return false;
+    }
     matches!(class, "empty_content" | "transient" | "rate_limited")
         || matches!(class, "output_contract_invalid" | "output_truncated")
+}
+
+fn remaining_route_models(route: &[String], attempted: &[String]) -> Vec<String> {
+    route
+        .iter()
+        .filter(|model| !attempted.iter().any(|attempted| attempted == *model))
+        .cloned()
+        .collect()
 }
 
 fn next_retry_at(
@@ -244,7 +259,7 @@ fn next_retry_at(
     retry_expires_at: Option<DateTime<Utc>>,
     class: &str,
 ) -> Option<DateTime<Utc>> {
-    if !is_retryable(class) {
+    if !is_retryable(class, attempt_count) {
         return None;
     }
     let now = Utc::now();
@@ -561,15 +576,24 @@ pub(crate) async fn publish_translation_result(
 async fn publish_ready(
     pool: &PgPool,
     claim: &Claim,
-    completion: &postgres_translate::AuditedCompletion,
+    completions: &[postgres_translate::AuditedCompletion],
     output: &Value,
 ) -> Result<()> {
     let work = &claim.work;
     let now = Utc::now();
-    let token_count = match (completion.input_tokens, completion.output_tokens) {
-        (Some(input), Some(output)) => Some(input.saturating_add(output)),
-        _ => None,
+    let Some(completion) = completions.last() else {
+        anyhow::bail!("ready content work has no completion");
     };
+    let mut token_count = Some(0_i64);
+    for completion in completions {
+        match (completion.input_tokens, completion.output_tokens) {
+            (Some(input), Some(output)) => {
+                token_count =
+                    token_count.map(|total| total.saturating_add(input).saturating_add(output));
+            }
+            _ => token_count = None,
+        }
+    }
     let mut tx = pool.begin().await.context("begin content publish")?;
     let owned = sqlx::query_scalar::<_, String>(
         "SELECT id FROM public.content_work_items WHERE id = $1 AND status = 'running' AND attempt_count = $2 AND lease_owner = $3 AND lease_expires_at::timestamptz > now() FOR UPDATE",
@@ -600,30 +624,32 @@ async fn publish_ready(
     .bind(now)
     .execute(&mut *tx)
     .await?;
-    let provider_call_id = completion.provider_request_id.clone().unwrap_or_else(|| {
-        format!(
-            "llm-call:{}",
-            completion.call_id.clone().unwrap_or_default()
+    for completion in completions {
+        let provider_call_id = completion.provider_request_id.clone().unwrap_or_else(|| {
+            format!(
+                "llm-call:{}",
+                completion.call_id.clone().unwrap_or_default()
+            )
+        });
+        sqlx::query(
+            "INSERT INTO public.content_attempt_llm_calls (id, attempt_event_id, provider_call_id, model, status, duration_ms, input_tokens, output_tokens, created_at) VALUES ($1, $2, $3, $4, 'succeeded', $5, $6, $7, $8) ON CONFLICT (attempt_event_id, provider_call_id) DO NOTHING",
         )
-    });
-    sqlx::query(
-        "INSERT INTO public.content_attempt_llm_calls (id, attempt_event_id, provider_call_id, model, status, duration_ms, input_tokens, output_tokens, created_at) VALUES ($1, $2, $3, $4, 'succeeded', $5, $6, $7, $8) ON CONFLICT (attempt_event_id, provider_call_id) DO NOTHING",
-    )
-    .bind(
-        completion
-            .call_id
-            .clone()
-            .unwrap_or_else(local_id::generate_local_id),
-    )
-    .bind(&claim.attempt_event_id)
-    .bind(&provider_call_id)
-    .bind(&completion.model)
-    .bind(completion.duration_ms)
-    .bind(completion.input_tokens)
-    .bind(completion.output_tokens)
-    .bind(now)
-    .execute(&mut *tx)
-    .await?;
+        .bind(
+            completion
+                .call_id
+                .clone()
+                .unwrap_or_else(local_id::generate_local_id),
+        )
+        .bind(&claim.attempt_event_id)
+        .bind(&provider_call_id)
+        .bind(&completion.model)
+        .bind(completion.duration_ms)
+        .bind(completion.input_tokens)
+        .bind(completion.output_tokens)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
     let identity = ContentWorkIdentity {
         canonical_resource_type: work.canonical_resource_type.clone(),
         canonical_resource_id: work.canonical_resource_id.clone(),
@@ -676,7 +702,12 @@ struct FailureOutcome {
     disposition: Option<&'static str>,
 }
 
-async fn publish_failure(pool: &PgPool, claim: &Claim, failure: FailureOutcome) -> Result<()> {
+async fn publish_failure(
+    pool: &PgPool,
+    claim: &Claim,
+    failure: FailureOutcome,
+    completions: &[postgres_translate::AuditedCompletion],
+) -> Result<()> {
     let work = &claim.work;
     let now = Utc::now();
     let retry_expires = read_retry_expires(pool, &work.id)
@@ -711,6 +742,34 @@ async fn publish_failure(pool: &PgPool, claim: &Claim, failure: FailureOutcome) 
     .bind(next_retry)
     .execute(&mut *tx)
     .await?;
+    for completion in completions {
+        let provider_call_id = completion.provider_request_id.clone().unwrap_or_else(|| {
+            format!(
+                "llm-call:{}",
+                completion.call_id.clone().unwrap_or_default()
+            )
+        });
+        sqlx::query(
+            "INSERT INTO public.content_attempt_llm_calls (id, attempt_event_id, provider_call_id, model, status, duration_ms, input_tokens, output_tokens, error_code, error_summary, created_at) VALUES ($1, $2, $3, $4, 'succeeded', $5, $6, $7, $8, $9, $10) ON CONFLICT (attempt_event_id, provider_call_id) DO NOTHING",
+        )
+        .bind(
+            completion
+                .call_id
+                .clone()
+                .unwrap_or_else(local_id::generate_local_id),
+        )
+        .bind(&claim.attempt_event_id)
+        .bind(&provider_call_id)
+        .bind(&completion.model)
+        .bind(completion.duration_ms)
+        .bind(completion.input_tokens)
+        .bind(completion.output_tokens)
+        .bind(&failure.class)
+        .bind(failure.summary.as_deref())
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
     // A retryable failure returns to `queued` with a future `next_retry_at`:
     // the claim filter already honours that timestamp, so the retry chain does
     // not depend on a second sweep and a lost sweep cannot strand the item.
@@ -761,62 +820,27 @@ async fn execute(pool: &PgPool, http: &Client, ai_config: &AiConfig, claim: &Cla
                     summary: Some(format!("invalid global source snapshot: {error}")),
                     disposition: None,
                 },
+                &[],
             )
             .await;
         }
     };
     let (system, user) = content_processing::build_prompt(&snapshot, &work.pipeline);
-    let source = format!(
-        "content_processing.global.{}.stage.content_output.role.primary",
-        work.pipeline
-    );
     let source_revision = source_revision_json(&work.source_snapshot_json);
-    let admission = ContentProviderAdmission {
-        pool,
-        work_item_id: &work.id,
-        attempt_event_id: &claim.attempt_event_id,
-        attempt_no: i64::from(work.attempt_count),
-        lease_owner: LEASE_OWNER,
-        source_hash: &work.source_hash,
-        source_revision_json: &source_revision,
-        call_ordinal_base: 0,
-    };
-    let mut completion = match postgres_translate::complete_with_audit(
-        pool,
-        http,
-        ai_config,
-        postgres_translate::CompletionRequest {
-            source: &source,
-            requested_by: None,
-            parent_task: None,
-            system: &system,
-            user: &user,
-            max_tokens: GLOBAL_MAX_TOKENS,
-        },
-        Some(&admission),
-    )
-    .await
-    {
-        Ok(completion) => completion,
-        Err(postgres_translate::CompletionFailure::LeaseLost) => return Ok(()),
-        Err(postgres_translate::CompletionFailure::Provider(failure)) => {
-            return publish_failure(
-                pool,
-                claim,
-                FailureOutcome {
-                    class: failure.class.as_str().to_owned(),
-                    summary: crate::translation_error::translation_error_summary(Some(
-                        &failure.message,
-                    )),
-                    disposition: failure.disposition,
-                },
-            )
-            .await;
-        }
-    };
+    let mut completions = Vec::new();
+    let mut attempted_models: Vec<String> = Vec::new();
+    let mut attempted_contract_fallbacks = 0_usize;
+    let mut call_ordinal_base = 0_i64;
+    let mut route_snapshot = claim.route_models.clone();
+    let mut role: Option<&str> = None;
 
-    if completion.finish_reason.as_deref() == Some("length") {
-        let recovery_admission = ContentProviderAdmission {
+    loop {
+        let source = format!(
+            "content_processing.global.{}.stage.content_output.role.{}",
+            work.pipeline,
+            role.unwrap_or("primary")
+        );
+        let admission = ContentProviderAdmission {
             pool,
             work_item_id: &work.id,
             attempt_event_id: &claim.attempt_event_id,
@@ -824,9 +848,9 @@ async fn execute(pool: &PgPool, http: &Client, ai_config: &AiConfig, claim: &Cla
             lease_owner: LEASE_OWNER,
             source_hash: &work.source_hash,
             source_revision_json: &source_revision,
-            call_ordinal_base: completion.attempts_used,
+            call_ordinal_base,
         };
-        completion = match postgres_translate::complete_with_audit(
+        let completion = match postgres_translate::complete_with_audit(
             pool,
             http,
             ai_config,
@@ -836,9 +860,11 @@ async fn execute(pool: &PgPool, http: &Client, ai_config: &AiConfig, claim: &Cla
                 parent_task: None,
                 system: &system,
                 user: &user,
-                max_tokens: LENGTH_RECOVERY_MAX_TOKENS,
+                max_tokens: GLOBAL_MAX_TOKENS,
+                route_snapshot: Some(&route_snapshot),
+                role,
             },
-            Some(&recovery_admission),
+            Some(&admission),
         )
         .await
         {
@@ -855,46 +881,134 @@ async fn execute(pool: &PgPool, http: &Client, ai_config: &AiConfig, claim: &Cla
                         )),
                         disposition: failure.disposition,
                     },
+                    &completions,
                 )
                 .await;
             }
         };
+        call_ordinal_base = call_ordinal_base.saturating_add(completion.attempts_used);
+        attempted_models.push(completion.model.clone());
+        let mut completion = completion;
+
         if completion.finish_reason.as_deref() == Some("length") {
-            return publish_failure(
+            let recovery_model = completion.model.clone();
+            completions.push(completion);
+            let recovery_source = format!(
+                "content_processing.global.{}.stage.content_output.role.length_recovery",
+                work.pipeline
+            );
+            let recovery_route = [recovery_model];
+            let recovery_admission = ContentProviderAdmission {
                 pool,
-                claim,
-                FailureOutcome {
-                    class: "output_truncated".to_owned(),
-                    summary: Some("global content output was truncated".to_owned()),
-                    disposition: None,
+                work_item_id: &work.id,
+                attempt_event_id: &claim.attempt_event_id,
+                attempt_no: i64::from(work.attempt_count),
+                lease_owner: LEASE_OWNER,
+                source_hash: &work.source_hash,
+                source_revision_json: &source_revision,
+                call_ordinal_base,
+            };
+            completion = match postgres_translate::complete_with_audit(
+                pool,
+                http,
+                ai_config,
+                postgres_translate::CompletionRequest {
+                    source: &recovery_source,
+                    requested_by: None,
+                    parent_task: None,
+                    system: &system,
+                    user: &user,
+                    max_tokens: LENGTH_RECOVERY_MAX_TOKENS,
+                    route_snapshot: Some(&recovery_route),
+                    role: Some("length_recovery"),
                 },
+                Some(&recovery_admission),
             )
-            .await;
+            .await
+            {
+                Ok(completion) => completion,
+                Err(postgres_translate::CompletionFailure::LeaseLost) => return Ok(()),
+                Err(postgres_translate::CompletionFailure::Provider(failure)) => {
+                    return publish_failure(
+                        pool,
+                        claim,
+                        FailureOutcome {
+                            class: failure.class.as_str().to_owned(),
+                            summary: crate::translation_error::translation_error_summary(Some(
+                                &failure.message,
+                            )),
+                            disposition: failure.disposition,
+                        },
+                        &completions,
+                    )
+                    .await;
+                }
+            };
+            call_ordinal_base = call_ordinal_base.saturating_add(completion.attempts_used);
+            if completion.finish_reason.as_deref() == Some("length") {
+                completions.push(completion);
+                return publish_failure(
+                    pool,
+                    claim,
+                    FailureOutcome {
+                        class: "output_truncated".to_owned(),
+                        summary: Some("global content output was truncated".to_owned()),
+                        disposition: None,
+                    },
+                    &completions,
+                )
+                .await;
+            }
+        }
+
+        match content_processing::validate_output(
+            &completion.content,
+            &snapshot.target_slots,
+            &snapshot.source_blocks,
+        ) {
+            Ok(output) => {
+                completions.push(completion);
+                return publish_ready(pool, claim, &completions, &output).await;
+            }
+            Err(error) => {
+                completions.push(completion);
+                if attempted_contract_fallbacks >= 2 {
+                    return publish_failure(
+                        pool,
+                        claim,
+                        FailureOutcome {
+                            class: "output_contract_invalid".to_owned(),
+                            summary: crate::translation_error::translation_error_summary(Some(
+                                &error.to_string(),
+                            )),
+                            disposition: None,
+                        },
+                        &completions,
+                    )
+                    .await;
+                }
+                let remaining = remaining_route_models(&claim.route_models, &attempted_models);
+                if remaining.is_empty() {
+                    return publish_failure(
+                        pool,
+                        claim,
+                        FailureOutcome {
+                            class: "output_contract_invalid".to_owned(),
+                            summary: crate::translation_error::translation_error_summary(Some(
+                                &error.to_string(),
+                            )),
+                            disposition: None,
+                        },
+                        &completions,
+                    )
+                    .await;
+                }
+                route_snapshot = remaining;
+                role = Some("fallback");
+                attempted_contract_fallbacks += 1;
+            }
         }
     }
-
-    let output = match content_processing::validate_output(
-        &completion.content,
-        &snapshot.target_slots,
-        &snapshot.source_blocks,
-    ) {
-        Ok(output) => output,
-        Err(error) => {
-            return publish_failure(
-                pool,
-                claim,
-                FailureOutcome {
-                    class: "output_contract_invalid".to_owned(),
-                    summary: crate::translation_error::translation_error_summary(Some(
-                        &error.to_string(),
-                    )),
-                    disposition: None,
-                },
-            )
-            .await;
-        }
-    };
-    publish_ready(pool, claim, &completion, &output).await
 }
 
 /// Requeue work whose worker lease expired without a terminal attempt.
@@ -1909,6 +2023,23 @@ pub(crate) async fn register_detail_request_link(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_contract_retry_stops_at_shared_cap() {
+        assert!(is_retryable("output_contract_invalid", 1));
+        assert!(!is_retryable("output_contract_invalid", 2));
+        assert!(is_retryable("output_truncated", 10));
+    }
+
+    #[test]
+    fn contract_fallback_route_skips_attempted_models() {
+        let route = vec!["m1".to_owned(), "m2".to_owned(), "m3".to_owned()];
+        assert_eq!(
+            remaining_route_models(&route, &["m1".to_owned()]),
+            vec!["m2".to_owned(), "m3".to_owned()]
+        );
+        assert!(remaining_route_models(&route, &route).is_empty());
+    }
 
     /// Round-trip the publication path against a real PostgreSQL cluster:
     /// a validated translation output becomes a readable projection, a retry
