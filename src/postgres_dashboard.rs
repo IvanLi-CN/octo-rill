@@ -1815,6 +1815,7 @@ fn feed_item_from_row(r: FeedRow, ai_enabled: bool) -> FeedItem {
         None
     };
 
+    let _ = translated;
     FeedItem {
         kind: kind.clone(),
         ts: r.ts,
@@ -1836,7 +1837,7 @@ fn feed_item_from_row(r: FeedRow, ai_enabled: bool) -> FeedItem {
         } else {
             None
         },
-        translated,
+        translated: None,
         smart,
         reactions,
     }

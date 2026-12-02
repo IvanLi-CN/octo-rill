@@ -55,7 +55,8 @@
 
 - 阶段 B MUST 使用 forward-only PostgreSQL 迁移删除共享内容表中 `pipeline='translation'` 的工作项、身份、成员、准入事件、尝试事件、LLM 调用、provider 准入、结果投影、当前投影、请求关联、翻译旧事实观察，以及成员全部属于翻译的批次与批次项。
 - 阶段 B MUST 删除仅服务翻译的遗留表：`translation_work_items`、`translation_requests`、`translation_batches`、`translation_batch_items`、`translation_attempt_events`、`translation_attempt_llm_calls`。
-- 阶段 B MUST 删除 `ai_translations` 中翻译实体（`release_detail`、`announcement_detail`、`notification` 及遗留 `release_summary`）的行，同时 MUST 保留 `release_smart`、`announcement_smart` 等润色行。
+- 阶段 B MUST 删除 `ai_translations` 中翻译实体（`release_detail`、`announcement_summary`、`announcement_detail`、`notification` 及遗留 `release_summary`）的行，同时 MUST 保留 `release_smart`、`announcement_smart` 等润色行。
+- 阶段 B MUST 删除 legacy `llm_calls` 中由翻译任务或 `translation_attempt_llm_calls` 关联的 prompt/成本审计行；润色与日报的 LLM 调用 MUST 保留。
 - 阶段 B MUST 清除翻译搜索投影并重建索引；原文与润色搜索 MUST 保持可用。
 - 阶段 B MUST 保留润色工作、润色结果投影、润色审计与非翻译 LLM 调用事实；删除条件 MUST NOT 以表名一刀切。
 - 删除前 MUST 在仓库外生成一次性导出快照；该快照 MUST NOT 提交到仓库。阶段 B 完成后翻译业务与审计历史不再可查询。
@@ -110,11 +111,11 @@
 
 ### REQ-TR-010 无残留验收
 
-- 活路径 MUST NOT 创建、读取或暴露翻译，唯一例外是阶段 B 迁移、退役墓碑、阶段 A 的 `410` 响应与历史文档。
-- 源码 grep MUST 只允许迁移、退役测试与文档命中翻译专属 kind、路由或字段；允许清单 MUST 记录在 `IMPLEMENTATION.md`。
-- 生成的 TypeScript 类型 MUST NOT 包含 `translated` 字段或 `translated` lane 取值；任务目录 MUST NOT 包含翻译任务类型。
-- 只覆盖退役翻译行为的测试 MUST 随实现删除；润色、日报、搜索原文/润色与公开 API 的测试 MUST 保留并通过。
-- 迁移夹具 MUST 验证翻译行归零、润色行完整、重复执行安全。
+- 阶段 B 完成后，活路径 MUST NOT 创建、读取或暴露翻译，唯一例外是迁移、退役墓碑、阶段 A 的 `410` 响应与历史文档。
+- 阶段 B 的源码 grep MUST 只允许迁移、退役测试与文档命中翻译专属 kind、路由或字段；允许清单 MUST 记录在 `IMPLEMENTATION.md`。
+- 阶段 B 的生成 TypeScript 类型 MUST NOT 包含 `translated` 字段或 `translated` lane 取值；任务目录 MUST NOT 包含翻译任务类型。
+- 阶段 B 只覆盖退役翻译行为的测试 MUST 随实现删除；润色、日报、搜索原文/润色与公开 API 的测试 MUST 保留并通过。
+- 阶段 B 的迁移夹具 MUST 验证翻译行归零、润色行完整、重复执行安全。
 - Inputs: 源码、生成类型、任务目录、数据库夹具、API 快照。
 - Outputs: 翻译无活路径残留；润色与日报无回归。
 

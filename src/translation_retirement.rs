@@ -90,6 +90,8 @@ mod tests {
     #[test]
     fn retired_responses_are_gone() {
         assert_eq!(retired_response().status(), StatusCode::GONE);
-        assert_eq!(retired_json().0, StatusCode::GONE);
+        let (status, Json(body)) = retired_json();
+        assert_eq!(status, StatusCode::GONE);
+        assert_eq!(body["code"], "translation_retired");
     }
 }

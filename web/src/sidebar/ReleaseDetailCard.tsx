@@ -124,7 +124,6 @@ const RELEASE_DETAIL_LANES: Array<{
 	icon: typeof FileText;
 }> = [
 	{ lane: "original", label: "原文", icon: FileText },
-	{ lane: "translated", label: "翻译", icon: Languages },
 	{ lane: "smart", label: "润色", icon: Sparkles },
 ];
 
@@ -404,7 +403,9 @@ export function ReleaseDetailCard(props: {
 			setTranslateError(null);
 			setSmartError(null);
 			if (options?.resetDisplay !== false) {
-				setSelectedLane(targetRelease.lane ?? "smart");
+				setSelectedLane(
+					targetRelease.lane === "original" ? "original" : "smart",
+				);
 				setDetail(null);
 				setDetailTargetKey(null);
 			}
@@ -454,7 +455,7 @@ export function ReleaseDetailCard(props: {
 			return;
 		}
 		loadDetail(normalizedTarget, { resetDisplay: true });
-		setSelectedLane(initialLane ?? "smart");
+		setSelectedLane(initialLane === "original" ? "original" : "smart");
 	}, [activeTargetKey, initialLane, loadDetail, normalizedTarget]);
 
 	const activeDetail = useMemo(() => {
@@ -600,7 +601,7 @@ export function ReleaseDetailCard(props: {
 						: null,
 				);
 				if (translated.status === "ready") {
-					setSelectedLane("translated");
+					setSelectedLane("smart");
 				}
 			})()
 				.catch((error) => {

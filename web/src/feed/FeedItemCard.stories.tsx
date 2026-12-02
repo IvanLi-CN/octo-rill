@@ -330,7 +330,7 @@ export const ReleaseReadingIncompatibleShowsRetry: Story = {
 };
 
 export const AnnouncementTranslatedMissing: Story = {
-	tags: ["!test"],
+	tags: ["!test", "!feed-blocked-config"],
 	render: () => (
 		<FeedItemCardPreview
 			activeLane="translated"
@@ -364,7 +364,7 @@ export const AnnouncementTranslatedMissing: Story = {
 };
 
 export const AnnouncementTranslatedError: Story = {
-	tags: ["!test"],
+	tags: ["!test", "!feed-blocked-config"],
 	render: () => (
 		<FeedItemCardPreview
 			activeLane="translated"
@@ -401,7 +401,7 @@ export const AnnouncementTranslatedError: Story = {
 };
 
 export const AnnouncementTranslatedBlockedConfig: Story = {
-	tags: ["!test"],
+	tags: ["!test", "!feed-blocked-config"],
 	render: () => (
 		<FeedItemCardPreview
 			activeLane="translated"
@@ -522,7 +522,7 @@ export const AnnouncementSmartPending: Story = {
 };
 
 export const AnnouncementTranslatedPendingInactive: Story = {
-	tags: ["!test"],
+	tags: ["!test", "!feed-blocked-config"],
 	render: () => (
 		<FeedItemCardPreview
 			activeLane="original"

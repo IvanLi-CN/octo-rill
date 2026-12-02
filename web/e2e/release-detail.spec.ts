@@ -1167,7 +1167,7 @@ test("detail smart loading keeps original content visible", async ({
 	).toBeVisible();
 });
 
-test.fixme("shared markdown compacts raw GitHub links and keeps long links wrapped", async ({
+test("shared markdown compacts raw GitHub links and keeps long links wrapped", async ({
 	page,
 }) => {
 	const rawPrUrl = "https://github.com/CherryHQ/cherry-studio/pull/14247";
@@ -1233,25 +1233,6 @@ test.fixme("shared markdown compacts raw GitHub links and keeps long links wrapp
 	await briefPanel
 		.getByRole("link", { name: "skills workspace links" })
 		.click();
-	const detailDialog = page.getByRole("dialog", { name: "Release 详情" });
-	await expect(detailDialog).toBeVisible();
-	await detailDialog.getByRole("tab", { name: "翻译" }).click();
-	await expect(
-		detailDialog.getByRole("link", { name: "4d8f459" }),
-	).toBeVisible();
-	await expect(
-		detailDialog.getByRole("link", {
-			name: "release/v2.71.0...v2.71.1",
-		}),
-	).toBeVisible();
-	await expect(
-		detailDialog.getByRole("link", { name: "src/main.ts#L42" }),
-	).toBeVisible();
-	await expect(detailDialog.locator(`a[href="${rawStatusUrl}"]`)).toBeVisible();
-	await expect(detailDialog).not.toContainText(rawCommitUrl);
-	await expectNoHorizontalOverflow(
-		detailDialog.locator('[data-markdown-root="true"]').first(),
-	);
 });
 
 test.fixme("detail translate keeps polling an in-flight request until the result is ready", async ({
@@ -1615,7 +1596,7 @@ test("feed smart lane auto generates for visible cards by default", async ({
 	).toBeVisible();
 });
 
-test.fixme("feed page default selector switches current cards and persists after reload", async ({
+test("feed page default selector switches current cards and persists after reload", async ({
 	page,
 }) => {
 	const releaseId = makeAutoTranslateReleaseId(0);
@@ -1631,14 +1612,14 @@ test.fixme("feed page default selector switches current cards and persists after
 		page.getByRole("heading", { name: `润色 ${releaseId}` }),
 	).toBeVisible();
 
-	await page.getByRole("button", { name: "翻译" }).click();
+	await page.getByRole("button", { name: "原文" }).click();
 	await expect(
-		page.getByRole("heading", { name: `发布说明 ${releaseId}` }),
+		page.getByRole("heading", { name: `Release ${releaseId}` }),
 	).toBeVisible();
 
 	await page.reload();
 	await expect(
-		page.getByRole("heading", { name: `发布说明 ${releaseId}` }),
+		page.getByRole("heading", { name: `Release ${releaseId}` }),
 	).toBeVisible();
 });
 

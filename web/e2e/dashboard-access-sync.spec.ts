@@ -932,14 +932,12 @@ test.describe("mobile dashboard shell", () => {
 			.toBe("false");
 		await page
 			.locator("[data-dashboard-mobile-lane-menu-popover]")
-			.getByRole("menuitemradio", { name: "润色" })
+			.getByRole("menuitemradio", { name: "原文" })
 			.click();
 		expect(
 			await page.locator("[data-dashboard-mobile-lane-menu-popover]").count(),
 		).toBe(0);
-		await expect(
-			page.getByRole("heading", { name: "v2.63.0 · 版本变化" }),
-		).toBeVisible();
+		await expect(page.getByRole("heading", { name: "v2.63.0" })).toBeVisible();
 		await expandedWorkband.getByRole("tab", { name: "关注" }).click();
 		await expect(laneMenuTrigger).toBeVisible();
 		await expect(laneMenuTrigger).toBeDisabled();

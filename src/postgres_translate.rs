@@ -2475,9 +2475,6 @@ pub(crate) async fn translate_work_item_for_task(
     request_id: Option<&str>,
     source: &str,
 ) -> anyhow::Result<TaskTranslationOutcome> {
-    if crate::translation_retirement::generation_retired() {
-        return Err(anyhow!("translation capability is retired"));
-    }
     let row = sqlx::query(
         "SELECT scope_user_id, kind, variant, entity_id, status, source_blocks_json, target_slots_json FROM public.translation_work_items WHERE id = $1",
     )
@@ -2494,6 +2491,9 @@ pub(crate) async fn translate_work_item_for_task(
     }
     let user_id: String = row.try_get("scope_user_id")?;
     let work_kind: String = row.try_get("kind")?;
+    if crate::translation_retirement::is_retired_kind(work_kind.as_str()) {
+        return Err(anyhow!("translation capability is retired"));
+    }
     let variant: String = row.try_get("variant")?;
     let entity_id: String = row.try_get("entity_id")?;
     let source_blocks_json: String = row.try_get("source_blocks_json")?;

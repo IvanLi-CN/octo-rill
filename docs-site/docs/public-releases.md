@@ -11,7 +11,7 @@ OctoRill 可以在未登录状态下展示公开 GitHub 仓库的 Releases。接
 
 - 在官网、文档站、公告页或产品内放一个“查看 Releases”入口。
 - 让用户打开某个公开仓库的 Release 列表或指定 tag 详情。
-- 在自己的页面中读取 OctoRill 的 Release 原文、中文翻译或润色内容后自行展示。
+- 在自己的页面中读取 OctoRill 的 Release 原文或润色内容后自行展示；翻译已退役。
 
 公开 Release 只支持 GitHub 公开仓库，不提供私有仓库、登录用户视图或非公开权限数据。
 
@@ -74,8 +74,8 @@ GET {OCTORILL_ORIGIN}/api/public/repos/{owner}/{repo}/releases/content
 
 | 参数 | 可选值 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `content` | `original`、`translated`、`polished`、`all` | `all` | 控制返回原文、中文翻译、润色内容或全部内容。 |
-| `lang` | `zh-CN` | `zh-CN` | 当前只支持中文翻译。 |
+| `content` | `original`、`polished`、`all` | `all` | 控制返回原文、润色内容或全部内容；阶段 A 传入 `translated` 返回空翻译，阶段 B 移除该值。 |
+| `lang` | `zh-CN` | `zh-CN` | 当前只支持 `zh-CN` 润色。 |
 | `limit` | `1` 到 `30` | `6` | 仅列表接口支持。 |
 | `cursor` | 上次响应的 `next_cursor` | 空 | 仅列表接口支持，用于分页。 |
 | `refresh` | `if_stale` | 空 | 仅限受信任的后端集成。首窗口携带有效 Bearer API key 时，若该仓库上次成功同步已超过 30 秒，会在返回缓存的同时附加单仓异步刷新；分页不可使用。 |
@@ -184,10 +184,10 @@ GET {OCTORILL_ORIGIN}/api/public/repos/{owner}/{repo}/releases/content
 - `is_prerelease`
 - `is_draft`
 - `is_highlighted`
-- `translated`
+- `translated`（已退役；阶段 A 恒为 `null`）
 - `smart`
 
-`translated` 是中文翻译结果；`smart` 是面向阅读的润色结果。公开页面默认展示润色，首屏同时携带原文作为缺失或失败时的立即回退；翻译在用户切换后按当前可见 Release ID 批量加载。它们可能为空，表示对应内容尚未生成或不可用。
+`translated` 是已退役的中文翻译结果；阶段 A 恒为 `null`，阶段 B 删除。`smart` 是面向阅读的润色结果。公开页面默认展示润色，首屏同时携带原文作为缺失或失败时的立即回退；翻译不再加载。它们可能为空，表示对应内容尚未生成或不可用。
 
 ## 接入前检查
 

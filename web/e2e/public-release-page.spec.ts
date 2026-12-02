@@ -2360,9 +2360,9 @@ test("public release tag keeps the shared timeline chrome stable", async ({
 	expect(listRequests).toHaveLength(1);
 	expect(listRequests[0]?.pathname).toContain("/releases");
 	expect(listRequests[0]?.searchParams.get("focus")).toBe("tag:v2.7.0");
-	await page.getByRole("button", { name: "润色" }).first().click();
+	await page.getByRole("button", { name: "原文" }).first().click();
 	await expect(
-		page.getByRole("button", { name: "润色" }).first(),
+		page.getByRole("button", { name: "原文" }).first(),
 	).toHaveAttribute("aria-pressed", "true");
 	await expectPublicChrome(page, "octo-rill", "example");
 	await expectNoHorizontalOverflow(page);

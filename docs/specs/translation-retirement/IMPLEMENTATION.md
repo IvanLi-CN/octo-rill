@@ -4,48 +4,62 @@
 
 ## Current Status
 
-- Implementation: 未开始（需求与替代合同已定，代码、迁移与数据未动）
+- Implementation: 阶段 A 核心已交付；阶段 B 未开始
 - Lifecycle: active
-- Catalog note: 阶段 A 兼容下线；阶段 B 不可逆删除
+- Catalog note: 阶段 A 停止生成、隐藏阅读 lane、旧端点 `410`；阶段 B 不可逆删除
 
 ## Implementation Coverage
 
-| Requirement | Planned surface | Current state |
+| Requirement | Surface | Current state |
 | --- | --- | --- |
-| `REQ-TR-001` | `web/src/feed/FeedItemCard.tsx`、Release/公告详情、公开 Release 页面 | 未开始 |
-| `REQ-TR-002` | sync 预热、feed 请求、重试、调度准入、任务目录 | 未开始 |
-| `REQ-TR-003` | `/api/feed`、详情、公开 Release、hydration、搜索与通用请求接口 | 未开始 |
-| `REQ-TR-004` | `migrations_pg/` forward migration、一次性导出、搜索投影清理 | 未开始 |
-| `REQ-TR-005` | `/admin/jobs`、AI records、公开仓库管理、运行参数 | 未开始 |
-| `REQ-TR-006` | 搜索投影与索引、通知翻译 API 与任务 | 未开始 |
-| `REQ-TR-007` | 润色内容回归、日报回归、公告二态 | 未开始 |
-| `REQ-TR-008` | 两阶段发布、访问日志检查、删除授权 | 未开始 |
-| `REQ-TR-009` | `GLOSSARY.md`、ADR 0027、相关 spec 与公开文档 | 需求合同已落；相关文档待阶段 A 同步 |
-| `REQ-TR-010` | 源码/类型/任务目录/测试/数据库残留检查 | 未开始 |
+| `REQ-TR-001` | feed、Release 详情、公告详情、公开 Release 与侧栏 Release 详情 lane | 阶段 A 已交付：只保留 `原文 / 润色`；持久化 `translated` 收敛到 `smart`/`original` |
+| `REQ-TR-002` | sync 预热、前台请求、重试、调度准入、任务目录 | 阶段 A 已交付：旧端点与翻译 kind `410`；sync/worker/retry/resolve 不再创建翻译工作；`*_smart` 保持原路径 |
+| `REQ-TR-003` | feed、详情、公开 Release、hydration、旧端点 | 阶段 A 已交付：`translated` 恒为 `null`；`content=translated` 返回空翻译；翻译旧端点 `410` |
+| `REQ-TR-004` | `migrations_pg/` forward migration、一次性导出、搜索投影清理 | 阶段 B 未开始；删除范围已包含 `announcement_summary` 与 legacy `llm_calls` 翻译审计 |
+| `REQ-TR-005` | `/admin/jobs`、AI records、公开仓库管理、运行参数 | 阶段 A 未完成：管理端翻译面板、计数与筛选仍待后续 PR 退役 |
+| `REQ-TR-006` | 搜索投影与索引、通知翻译 API 与任务 | 阶段 A 部分完成：通知翻译 kind 与旧端点已 `410`；搜索 `translated` lane 仍待后续 PR 清理 |
+| `REQ-TR-007` | 润色内容回归、日报回归、公告二态 | 阶段 A 保持：润色/日报路径未改语义；测试与 Storybook 已收敛 |
+| `REQ-TR-008` | 两阶段发布、访问日志检查、删除授权 | 阶段 A 已交付；阶段 B 仍需访问日志检查与主人授权 |
+| `REQ-TR-009` | 词表、ADR 0027、相关 spec、公开文档与 API Key 文档 | 阶段 A 已交付：词表/ADR/spec 已同步；公开文档与 API Key 页面标记翻译为退役 |
+| `REQ-TR-010` | 源码/类型/任务目录/测试/数据库残留检查 | 阶段 A 部分完成；阶段 B 的残留门禁与类型/测试删除待执行 |
 
 ## Verification Commands
 
-- 当前可运行：`python3 bin/spec_contract_check.py --path docs/specs/translation-retirement/SPEC.md`
-- 阶段 A 前补充：前端 lane 交互证据、API contract 测试、翻译工作零创建的 spy 测试。
-- 阶段 B 前补充：混合行数据库夹具的迁移测试、一次性导出检查、残留 grep 允许清单。
+- `python3 bin/spec_contract_check.py --path docs/specs/translation-retirement/SPEC.md`
+- `cargo test --locked --all-features`
+- `bash scripts/check-rust-source-quality.sh`
+- `cd web && bun x tsc -b && bun run lint && bun run test:storybook`
+- 阶段 B 前补充：混合行数据库夹具迁移测试、一次性导出检查、残留 grep 允许清单。
+
+## Stage-A Grep Allowlist
+
+以下位置仍保留翻译命名的历史代码、兼容字段或退役测试；阶段 B 删除：
+
+- `src/translation_retirement.rs`：阶段 A gate 与 retired kind 判定。
+- `src/postgres_translate.rs`：旧翻译端点、worker、admission gate 与退役测试。
+- `src/postgres_server.rs`：通用请求 gate、legacy retry/resolve gate、`translated: null` 兼容。
+- `src/postgres_dashboard.rs`、`src/postgres_repo_releases.rs`：历史 `translated` 读取代码与兼容隐藏。
+- `scripts/pg_seed_*_test.py`、`scripts/pg_seed_suite.sh`：已退役翻译 HTTP suite 与兼容断言。
+- `web/e2e/*`、`web/src/**/*.stories.tsx`：阶段 A 的退役测试与历史 fixture。
+- `migrations_pg/` 与 `docs/`：历史 schema、spec、ADR 与公开文档说明。
 
 ## Rollout Facts
 
-- 阶段 A：停止翻译写入、隐藏 UI、`translated` 恒为 `null`、`content=translated` 为空、翻译旧端点 `410`、文档标记 deprecated。阶段 A 必须可独立回滚。
+- 阶段 A：停止翻译写入、隐藏阅读 lane、`translated` 恒为 `null`、`content=translated` 为空、翻译旧端点 `410`。阶段 A 可独立回滚。
 - 阶段 B：删除字段、端点、任务类型与历史数据；forward-only，不可回滚；执行前必须取得主人对生产数据的明确授权。
 - 删除前一次性导出必须留在仓库外，不提交；阶段 B 后翻译成本与尝试审计不再可查。
 - 共享内容运行时、worker 并发设置与 `ai_model_context_limit` 保留，因为润色仍在用。
 
 ## Remaining Gaps
 
-- 阶段 A 的全部代码与文档变更未开始。
+- 管理端翻译面板、计数与 AI records 筛选未退役。
+- 搜索 `translated` lane 与翻译索引未清理。
 - 阶段 B 的迁移、数据删除与公开 API breaking change 未开始。
-- 相关 spec 的翻译合同尚未逐篇同步；具体清单见 `SPEC.md` 的 `REQ-TR-009`。
-- 视觉证据、API contract 测试与迁移夹具待阶段 A/B 实现时补齐。
+- 阶段 A 的 API contract 测试、视觉证据与残留门禁仍需补齐。
 
 ## Related Changes
 
-- None
+- PR #443: `feat(content): retire translation and keep polished reading`
 
 ## References
 

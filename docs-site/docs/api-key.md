@@ -5,7 +5,9 @@ description: 使用 API Key 调用 OctoRill 用户态业务接口。
 
 # API Key 与外部 API
 
-API Key 用于让外部程序调用 OctoRill 的用户态业务接口，例如读取 feed、Release、通知、日报，或触发同步、翻译与 reaction 刷新。它和网页登录态绑定到同一个用户数据范围，不提供管理员接口、登录接口或 API Key 管理接口本身。
+API Key 用于让外部程序调用 OctoRill 的用户态业务接口，例如读取 feed、Release、通知、日报，或触发同步、润色与 reaction 刷新。它和网页登录态绑定到同一个用户数据范围，不提供管理员接口、登录接口或 API Key 管理接口本身。
+
+> 翻译能力已退役：阶段 A 翻译端点返回 `410`，`translated` 为 `null`；阶段 B 删除字段与端点。润色继续使用通用内容请求接口。
 
 如果只需要展示公开 GitHub 仓库 Releases，不需要登录用户数据，请使用 [公开 Release 接入](/public-releases)。
 
@@ -54,8 +56,8 @@ API Key 管理接口只能用网页登录态调用，不能用 API Key 调用：
 | 读取 | `GET /api/starred`、`GET /api/releases`、`GET /api/releases/{release_id}/detail`、`GET /api/repos/{owner}/{repo}/releases/tag/{tag}/detail`、`GET /api/notifications`、`GET /api/briefs`、`GET /api/briefs/{brief_id}`、`GET /api/feed`、`GET /api/dashboard/updates` |
 | Reaction | `POST /api/feed/reactions/refresh`、`POST /api/release/reactions/toggle` |
 | 同步与日报生成 | `POST /api/sync/starred`、`POST /api/sync/releases`、`POST /api/sync/notifications`、`POST /api/sync/all`、`POST /api/briefs/generate`、`GET /api/tasks/{task_id}/events` |
-| 翻译 | `POST /api/translate/requests`、`GET /api/translate/requests/{request_id}`、`GET /api/translate/requests/{request_id}/stream`、`POST /api/translate/results` |
-| 旧版翻译快捷接口 | `POST /api/translate/release`、`POST /api/translate/releases/batch`、`POST /api/translate/releases/batch/stream`、`POST /api/translate/release/detail`、`POST /api/translate/release/detail/batch`、`POST /api/translate/notification`、`POST /api/translate/notifications/batch` |
+| 内容处理（润色） | `POST /api/translate/requests`、`GET /api/translate/requests/{request_id}`、`GET /api/translate/requests/{request_id}/stream`、`POST /api/translate/results` |
+| 旧版翻译快捷接口（阶段 A 返回 `410`） | `POST /api/translate/release`、`POST /api/translate/releases/batch`、`POST /api/translate/releases/batch/stream`、`POST /api/translate/release/detail`、`POST /api/translate/release/detail/batch`、`POST /api/translate/notification`、`POST /api/translate/notifications/batch` |
 
 这些接口不属于 API Key 可调用范围：`/api/me*`、`/api/reaction-token*`、`/api/auth*`、`/api/admin*`、`/auth*`。
 
@@ -131,7 +133,7 @@ Query：
 | `html_url` | string? | GitHub 页面。 |
 | `unread` | integer? | 通知未读标记。 |
 | `actor` | `FeedActor`? | 事件 actor。 |
-| `translated` | `TranslatedItem`? | 中文翻译状态。 |
+| `translated` | `null` | 中文翻译已退役；阶段 A 恒为 `null`，阶段 B 删除。 |
 | `smart` | `SmartItem`? | 阅读润色状态。 |
 | `reactions` | `ReleaseReactions`? | Release reaction 缓存。 |
 
@@ -258,9 +260,9 @@ Query：
 
 任务 SSE 可通过 `GET /api/tasks/{task_id}/events` 读取。这个接口同样支持 API Key，适合配合 `return_mode=task_id` 使用。
 
-## 翻译接口
+## 内容处理接口（翻译已退役）
 
-推荐使用通用翻译请求接口。
+翻译接口已退役。通用内容处理接口继续服务润色；翻译 kind 与旧版翻译快捷接口在阶段 A 返回 `410`。
 
 `POST /api/translate/requests`
 
@@ -272,14 +274,14 @@ Body：
 | `item` | `TranslationRequestItemInput`? | 单个请求。 |
 | `items` | `TranslationRequestItemInput[]`? | 批量请求，仅支持 `mode=async`。 |
 
-`item` 与 `items` 互斥。`kind` 只支持 `release_summary`、`release_smart`、`release_detail`、`notification`；`target_lang` 只支持 `zh-CN`。
+`item` 与 `items` 互斥。`kind` 只支持 `release_smart`、`announcement_smart`、`notification_smart`；翻译 kind 已退役；`target_lang` 只支持 `zh-CN`。
 
 `TranslationRequestItemInput`：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `producer_ref` | string | 调用方自定义引用。 |
-| `kind` | string | 翻译类型。 |
+| `kind` | string | 内容处理类型；翻译 kind 已退役。 |
 | `variant` | string | 调用方变体标识。 |
 | `entity_id` | string | Release id 或 notification thread id。 |
 | `target_lang` | string | `zh-CN`。 |
@@ -291,7 +293,7 @@ Body：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `request_id` | string | 翻译请求 id。 |
+| `request_id` | string | 内容处理请求 id。 |
 | `status` | string | `queued`、`running`、`completed`、`failed` 等。 |
 | `result` | `PublicTranslationResultItem` | 当前结果或占位结果。 |
 
@@ -346,7 +348,7 @@ Body：
 | `error_code` | string? | 错误分类。 |
 | `error_summary` | string? | 面向用户的错误摘要。 |
 | `error_detail` | string? | 详细错误。 |
-| `auto_translate` | boolean? | 是否自动翻译产生。 |
+| `auto_translate` | boolean? | 是否自动生成；翻译 lane 已退役。 |
 
 `ReleaseReactions`：
 
