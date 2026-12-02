@@ -1508,14 +1508,31 @@ struct ReleaseRevision<'a> {
     tiebreak: &'a str,
 }
 
+/// Which existing work may suppress an admission.
+///
+/// The sync/backfill sweep keeps the established variant-scoped rule: any
+/// ready/active row for a variant means the missing variants are the only work
+/// it should add. An on-demand resolve instead targets the exact current source
+/// version, so it must replace an older source for the same variant.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveScope {
+    Variant,
+    SourceHash,
+}
+
+struct ReleaseAdmission<'a> {
+    revision: ReleaseRevision<'a>,
+    fingerprint: &'a str,
+    token_estimate: i64,
+    active_scope: ActiveScope,
+}
+
 async fn admit_polish_variant(
     pool: &PgPool,
     release_id: i64,
     variant: &str,
     item: &TranslationRequestItemInput,
-    revision: ReleaseRevision<'_>,
-    fingerprint: &str,
-    token_estimate: i64,
+    admission: ReleaseAdmission<'_>,
 ) -> Result<usize> {
     let source_hash = crate::content_source_identity::source_hash_for_item(item);
     let identity = ContentWorkIdentity {
@@ -1537,40 +1554,53 @@ async fn admit_polish_variant(
     if has_projection {
         return Ok(0);
     }
-    let already_active: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.content_work_items WHERE canonical_resource_type = 'release' AND canonical_resource_id = $1 AND pipeline = 'polishing' AND variant = $2 AND target_lang = $3 AND protocol_version = $4 AND source_hash = $5 AND status IN ('queued', 'running', 'ready', 'deferred_provider', 'blocked_config'))",
-    )
-    .bind(release_id.to_string())
-    .bind(variant)
-    .bind(TARGET_LANG)
-    .bind(GLOBAL_PROTOCOL_VERSION)
-    .bind(&source_hash)
-    .fetch_one(pool)
-    .await?;
+    let already_active: bool = match admission.active_scope {
+        ActiveScope::Variant => sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM public.content_work_items WHERE canonical_resource_type = 'release' AND canonical_resource_id = $1 AND pipeline = 'polishing' AND variant = $2 AND target_lang = $3 AND protocol_version = $4 AND status IN ('queued', 'running', 'ready', 'deferred_provider', 'blocked_config'))",
+        )
+        .bind(release_id.to_string())
+        .bind(variant)
+        .bind(TARGET_LANG)
+        .bind(GLOBAL_PROTOCOL_VERSION)
+        .fetch_one(pool)
+        .await?,
+        ActiveScope::SourceHash => sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM public.content_work_items WHERE canonical_resource_type = 'release' AND canonical_resource_id = $1 AND pipeline = 'polishing' AND variant = $2 AND target_lang = $3 AND protocol_version = $4 AND source_hash = $5 AND status IN ('queued', 'running', 'ready', 'deferred_provider', 'blocked_config'))",
+        )
+        .bind(release_id.to_string())
+        .bind(variant)
+        .bind(TARGET_LANG)
+        .bind(GLOBAL_PROTOCOL_VERSION)
+        .bind(&source_hash)
+        .fetch_one(pool)
+        .await?,
+    };
     if already_active {
         return Ok(0);
     }
     let mut tx = pool.begin().await?;
-    // ADR 0015: a new source version supersedes the same variant's older work.
-    // This prevents an old queued/backoff/running attempt from publishing after
-    // the current version, and its status change makes the old attempt's
-    // publish ownership check fail as well.
-    sqlx::query(
-        "UPDATE public.content_work_items SET status = 'superseded', failure_class = NULL, next_retry_at = NULL, retry_expires_at = NULL, retry_after_at = NULL, finished_at = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = now() WHERE canonical_resource_type = 'release' AND canonical_resource_id = $1 AND pipeline = 'polishing' AND variant = $2 AND target_lang = $3 AND protocol_version = $4 AND source_hash <> $5 AND status NOT IN ('cancelled', 'superseded')",
-    )
-    .bind(release_id.to_string())
-    .bind(variant)
-    .bind(TARGET_LANG)
-    .bind(GLOBAL_PROTOCOL_VERSION)
-    .bind(&source_hash)
-    .execute(&mut *tx)
-    .await?;
+    if admission.active_scope == ActiveScope::SourceHash {
+        // ADR 0015: a new source version supersedes the same variant's older
+        // work. This prevents an old queued/backoff/running attempt from
+        // publishing after the current version, and its status change makes the
+        // old attempt's publish ownership check fail as well.
+        sqlx::query(
+            "UPDATE public.content_work_items SET status = 'superseded', failure_class = NULL, next_retry_at = NULL, retry_expires_at = NULL, retry_after_at = NULL, finished_at = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = now() WHERE canonical_resource_type = 'release' AND canonical_resource_id = $1 AND pipeline = 'polishing' AND variant = $2 AND target_lang = $3 AND protocol_version = $4 AND source_hash <> $5 AND status NOT IN ('cancelled', 'superseded')",
+        )
+        .bind(release_id.to_string())
+        .bind(variant)
+        .bind(TARGET_LANG)
+        .bind(GLOBAL_PROTOCOL_VERSION)
+        .bind(&source_hash)
+        .execute(&mut *tx)
+        .await?;
+    }
     let snapshot = serde_json::to_string(&json!({
         "source_blocks": item.source_blocks,
         "target_slots": item.target_slots,
         "source_revision": {
-            "source_observed_at": revision.observed_at,
-            "source_revision_tiebreak": revision.tiebreak,
+            "source_observed_at": admission.revision.observed_at,
+            "source_revision_tiebreak": admission.revision.tiebreak,
         },
         "evidence_snapshot_id": Value::Null,
         "evidence_status": "not_required",
@@ -1588,8 +1618,8 @@ async fn admit_polish_variant(
     .bind(&source_hash)
     .bind(GLOBAL_PROTOCOL_VERSION)
     .bind(&snapshot)
-    .bind(fingerprint)
-    .bind(token_estimate)
+    .bind(admission.fingerprint)
+    .bind(admission.token_estimate)
     .execute(&mut *tx)
     .await
     .context("admit release polishing work")?;
@@ -1761,12 +1791,15 @@ pub(crate) async fn admit_release_smart_request(
         release_id,
         request.item.variant.as_str(),
         &request.item,
-        ReleaseRevision {
-            observed_at: request.observed_at.as_deref(),
-            tiebreak: request.tiebreak.as_str(),
+        ReleaseAdmission {
+            revision: ReleaseRevision {
+                observed_at: request.observed_at.as_deref(),
+                tiebreak: request.tiebreak.as_str(),
+            },
+            fingerprint: &fingerprint,
+            token_estimate: request.token_estimate,
+            active_scope: ActiveScope::SourceHash,
         },
-        &fingerprint,
-        request.token_estimate,
     )
     .await?;
     Ok(true)
@@ -2000,9 +2033,12 @@ pub(crate) async fn admit_release_polish(
                 *release_id,
                 variant,
                 &item,
-                revision,
-                &fingerprint,
-                source.token_estimate,
+                ReleaseAdmission {
+                    revision,
+                    fingerprint: &fingerprint,
+                    token_estimate: source.token_estimate,
+                    active_scope: ActiveScope::Variant,
+                },
             )
             .await?;
         }
@@ -4045,12 +4081,15 @@ mod tests {
                 9_100,
                 "smart",
                 &item,
-                ReleaseRevision {
-                    observed_at: None,
-                    tiebreak: "tiebreak",
+                ReleaseAdmission {
+                    revision: ReleaseRevision {
+                        observed_at: None,
+                        tiebreak: "tiebreak",
+                    },
+                    fingerprint: &fingerprint,
+                    token_estimate: 16,
+                    active_scope: ActiveScope::Variant,
                 },
-                &fingerprint,
-                16,
             )
             .await?;
             assert_eq!(inserted, 1, "the truncated Release starts with smart only");
