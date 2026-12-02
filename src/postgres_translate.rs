@@ -4247,14 +4247,12 @@ mod tests {
         assert!(release_has_translatable_content(None, Some("## Notes")));
     }
 
-    /// REQ-RTR-008 functional gate: a Release sync that inserts a new Release
-    /// admits exactly one global translation work item and writes no legacy
-    /// `translation_work_items`/`translation_requests`/`translation.generate`
-    /// row for it. A second pass for the same source revision creates nothing,
-    /// which is what makes the counter meaningful.
+    /// Stage-A retirement gate: a Release sync that inserts a new Release must
+    /// not admit translation work after the capability is retired. The legacy
+    /// per-user tables and `translation.generate` tasks also stay empty.
     #[tokio::test]
     #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
-    async fn postgres_release_sync_admits_global_translation_without_legacy_rows()
+    async fn postgres_release_sync_does_not_admit_translation_after_retirement()
     -> anyhow::Result<()> {
         use sqlx::PgPool;
         let admin_url = std::env::var("TEST_PG_TRANSLATE_URL")?;
@@ -4298,19 +4296,13 @@ mod tests {
             let admitted =
                 admit_release_detail_translations(&pool, &[9001], "m1", "sync.releases.auto_translate")
                     .await;
-            assert_eq!(admitted, 1, "one new Release becomes one global work item");
+            assert_eq!(admitted, 0, "stage A retires translation admission");
             let work_items: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM public.content_work_items WHERE canonical_resource_type = 'release' AND canonical_resource_id = '9001' AND pipeline = 'translation' AND variant = 'detail'",
             )
             .fetch_one(&pool)
             .await?;
-            assert_eq!(work_items, 1, "exactly one global translation work item");
-            let status: String = sqlx::query_scalar(
-                "SELECT status FROM public.content_work_items WHERE canonical_resource_id = '9001'",
-            )
-            .fetch_one(&pool)
-            .await?;
-            assert_eq!(status, "queued", "new work is queued for the global worker");
+            assert_eq!(work_items, 0, "no global translation work item is created");
 
             let legacy_work: i64 =
                 sqlx::query_scalar("SELECT COUNT(*) FROM public.translation_work_items")
@@ -4332,13 +4324,13 @@ mod tests {
             let again =
                 admit_release_detail_translations(&pool, &[9001], "m1", "sync.releases.auto_translate")
                     .await;
-            assert_eq!(again, 0, "the same source revision admits nothing twice");
+            assert_eq!(again, 0, "retired admission stays idempotent");
             let work_items: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM public.content_work_items WHERE canonical_resource_id = '9001'",
             )
             .fetch_one(&pool)
             .await?;
-            assert_eq!(work_items, 1);
+            assert_eq!(work_items, 0);
             Ok::<_, anyhow::Error>(())
         }
         .await;
