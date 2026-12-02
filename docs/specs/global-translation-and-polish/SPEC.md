@@ -34,6 +34,8 @@ Release 的正文价值、差异依据与阅读规则由 [Release 阅读内容�
 - REQ-GTP-READING: Release polishing 在发布结果前必须满足 [Release 阅读内容与变更依据](../release-reading-content/SPEC.md) 的领域内容规则。字段非空与 provider 成功不能代替变更价值判断；正文不足时的受控差异分析及无有效变更信息结论必须在全局调度边界内承接，不得回落到 legacy writer。具体响应编码变更必须与本主题的输出合同和消费者同步演进，不能仅靠模型额外返回未声明字段。
 - REQ-GTP-OBSERVABILITY: 每次尝试审计必须记录尝试级配置指纹与路由快照、提供方调用标识、时长、令牌、成本、稳定错误码与脱敏摘要，并保持尝试到实际模型调用的精确归因。原始密钥、提示词、完整响应和未脱敏上游错误不进入常规管理读取或长期尝试审计。
 
+- REQ-GTP-OUTPUT-RETRY: 同一次尝试内，模型输出未通过业务契约时，运行时必须按尝试路由快照中尚未尝试且当前可调用的模型顺序追加调用，最多追加两个 `contract_fallback` 调用；这些调用与主调用、截断恢复调用共享同一尝试审计关联。同一工作项最多自动尝试两次；第二次仍为 `output_contract_invalid` 时必须记录终态 `failed`、停止自动重排并保留授权手动重试的既有冷却规则，不得继续按小时重排同一工作项。
+
 ## Non-goals
 
 - 不引入消息队列、第二调度器、分布式协调器或分布式缓存。
@@ -54,6 +56,8 @@ Release 的正文价值、差异依据与阅读规则由 [Release 阅读内容�
 - VER-GTP-CUTOVER: covers: REQ-GTP-CUTOVER, REQ-GTP-COMPATIBILITY。以旧事实混合、运行中旧批次、切换冻结、全局写入启用和切换版本降级到兼容版本的数据库副本验证：旧行未改变，转换无双写，兼容版本可启动且旧写入者失效，更旧版本被部署检查拒绝。
 - VER-GTP-IDENTITY-MIGRATION: covers: REQ-GTP-IDENTITY, REQ-GTP-RESULTS, REQ-GTP-CONFIGURATION, REQ-GTP-IDENTITY-MIGRATION。以同一新身份下含多个模型专属有效投影、重复工作项、请求关联和历史尝试的数据库副本验证：最近发布的有效投影成为唯一当前结果，历史关联仍可追溯；只有无源哈希匹配有效投影的阻塞身份被自动排队一次，并遵循正常调度边界；存在有效投影的阻塞项不触发模型调用。
 - VER-GTP-IDENTITY-UPGRADE-COMPATIBILITY: covers: REQ-GTP-IDENTITY-UPGRADE-COMPATIBILITY。验证兼容迁移只添加 schema 与 pending 控制记录、不回填或改变现有数据；兼容版本重复启动可打开数据库，缺少该迁移的旧二进制被拒绝；后续身份回填可暂停、重入并按阶段报告完成；回填中插入一个排序早于当前游标的工作项仍会被映射；回填未完成时 worker 不启动 provider 调用。
+
+- VER-GTP-OUTPUT-RETRY: covers: REQ-GTP-OUTPUT-RETRY, REQ-GTP-OUTPUT, REQ-GTP-OBSERVABILITY。以顺序 mock provider 验证首个模型契约失败后切换到下一个可调用模型并在同一次尝试内发布结果、两次契约失败均进入精确调用审计关联、第二次自动尝试后记录不可自动重排的终态失败，以及失败模型不可用时不伪造成功调用。
 
 ## Interfaces & Contracts
 

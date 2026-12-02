@@ -599,6 +599,8 @@ const GLOBAL_SUPERSESSION_READ_PAGE_SIZE: usize = 256;
 pub(crate) const GLOBAL_MAX_TOKENS: u32 = 3_000;
 const GLOBAL_LENGTH_RECOVERY_MAX_TOKENS: u32 = 6_000;
 const RETRY_COOLDOWN_SECS: i64 = 5 * 60;
+const OUTPUT_CONTRACT_MAX_ATTEMPTS: i64 = 2;
+const GLOBAL_CONTRACT_FALLBACK_MODELS: usize = 2;
 pub(crate) const RETRY_DELAYS_SECS: [i64; 5] = [60, 300, 900, 3600, 14_400];
 const PROVIDER_DEFER_SECS: i64 = 10 * 60;
 
@@ -4168,31 +4170,90 @@ async fn complete_global_output(
         }));
     }
 
-    let output = match validate_output(
-        &diagnostic.content,
-        &snapshot.target_slots,
-        &snapshot.source_blocks,
-    ) {
-        Ok(output) => output,
-        Err(error) => {
-            let code = if error.downcast_ref::<ReadingEvidenceUnavailable>().is_some() {
-                "reading_evidence_unavailable"
-            } else {
-                "output_contract_invalid"
-            };
-            return Err(anyhow::Error::new(OutputValidationFailure {
-                call_ids,
-                code,
-                message: error.to_string(),
-            }));
+    let mut attempted_models = vec![diagnostic.model.clone()];
+    let mut contract_fallbacks = 0_usize;
+    loop {
+        match validate_output(
+            &diagnostic.content,
+            &snapshot.target_slots,
+            &snapshot.source_blocks,
+        ) {
+            Ok(output) => {
+                return Ok(GlobalCompletion {
+                    diagnostic,
+                    output,
+                    call_ids,
+                });
+            }
+            Err(error) => {
+                if error.downcast_ref::<ReadingEvidenceUnavailable>().is_some() {
+                    return Err(anyhow::Error::new(OutputValidationFailure {
+                        call_ids,
+                        code: "reading_evidence_unavailable",
+                        message: error.to_string(),
+                    }));
+                }
+                if contract_fallbacks >= GLOBAL_CONTRACT_FALLBACK_MODELS {
+                    return Err(anyhow::Error::new(OutputValidationFailure {
+                        call_ids,
+                        code: "output_contract_invalid",
+                        message: error.to_string(),
+                    }));
+                }
+                let remaining_route_snapshot = route_snapshot
+                    .iter()
+                    .filter(|model| !attempted_models.iter().any(|attempted| attempted == *model))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if remaining_route_snapshot.is_empty() {
+                    return Err(anyhow::Error::new(OutputValidationFailure {
+                        call_ids,
+                        code: "output_contract_invalid",
+                        message: error.to_string(),
+                    }));
+                }
+                let next = request_global_completion(
+                    state,
+                    GlobalCallSpec {
+                        work,
+                        ai_config: &ai_config,
+                        system,
+                        user,
+                        max_tokens: GLOBAL_MAX_TOKENS,
+                        route_snapshot: &remaining_route_snapshot,
+                        role: "fallback",
+                        call_ordinal_counter: call_ordinal_counter.clone(),
+                    },
+                )
+                .await;
+                let next = match next {
+                    Ok(next) => next,
+                    Err(_) => {
+                        return Err(anyhow::Error::new(OutputValidationFailure {
+                            call_ids,
+                            code: "output_contract_invalid",
+                            message: error.to_string(),
+                        }));
+                    }
+                };
+                if let Some(call_id) = next.call_id.clone() {
+                    call_ids.push(call_id);
+                }
+                if next.finish_reason.as_deref() == Some("length") {
+                    return Err(anyhow::Error::new(OutputValidationFailure {
+                        call_ids,
+                        code: "output_truncated",
+                        message: "global content output was truncated".to_owned(),
+                    }));
+                }
+                if !attempted_models.iter().any(|model| model == &next.model) {
+                    attempted_models.push(next.model.clone());
+                }
+                contract_fallbacks += 1;
+                diagnostic = next;
+            }
         }
-    };
-
-    Ok(GlobalCompletion {
-        diagnostic,
-        output,
-        call_ids,
-    })
+    }
 }
 
 async fn source_exists(state: &AppState, work: &WorkRow) -> Result<bool> {
@@ -5030,6 +5091,9 @@ async fn execute(state: &AppState, work: WorkRow) -> Result<()> {
                     class.as_str(),
                     "output_contract_invalid" | "output_truncated" | "reading_evidence_unavailable"
                 );
+            let retryable = retryable
+                && !(class == "output_contract_invalid"
+                    && work.attempt_count >= OUTPUT_CONTRACT_MAX_ATTEMPTS);
             let now = Utc::now();
             let next_retry = next_retry_at_for_failure(
                 work.attempt_count,
@@ -5746,6 +5810,17 @@ mod tests {
             .unwrap();
     }
 
+    async fn set_persisted_llm_models(pool: &SqlitePool, models: &[&str]) {
+        let models = serde_json::to_string(models).expect("serialize test route models");
+        sqlx::query(
+            "INSERT INTO admin_runtime_settings (id, llm_models_json, llm_max_concurrency, translation_general_worker_concurrency, translation_dedicated_worker_concurrency, created_at, updated_at) VALUES (1, ?, 1, 1, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) ON CONFLICT(id) DO UPDATE SET llm_models_json = excluded.llm_models_json",
+        )
+        .bind(models)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
     async fn assert_retryable_failure(pool: &SqlitePool, work_id: &str, attempt_no: i64) {
         let (status, failure_class, work_next_retry, lease_owner): (
             String,
@@ -6033,6 +6108,117 @@ mod tests {
             .unwrap(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn execute_rotates_contract_failure_to_next_route_model() {
+        let pool = global_execution_pool().await;
+        seed_executable_work(&pool, "contract-rotation-work", &["title_zh"]).await;
+        set_persisted_llm_models(&pool, &["model-a", "model-b"]).await;
+        let (base_url, _, requested_models) = spawn_sequenced_test_ai_server(vec![
+            (r#"{"title_zh":""}"#, "stop"),
+            (r#"{"title_zh":"标题"}"#, "stop"),
+        ])
+        .await;
+        let mut state = global_state(pool.clone());
+        Arc::get_mut(&mut state)
+            .expect("state has a single owner")
+            .config
+            .ai
+            .as_mut()
+            .expect("AI configuration")
+            .base_url = base_url;
+
+        let work = claim_next(&state, 1)
+            .await
+            .unwrap()
+            .expect("queued work should be claimed");
+        let attempt_no = work.attempt_count;
+        execute(&state, work).await.unwrap();
+
+        assert_eq!(
+            *requested_models.lock().expect("model state lock"),
+            vec!["model-a".to_owned(), "model-b".to_owned()]
+        );
+        let status: String = sqlx::query_scalar(
+            "SELECT status FROM content_work_items WHERE id = 'contract-rotation-work'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(status, "ready");
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM content_attempt_llm_calls WHERE attempt_event_id = (SELECT id FROM content_attempt_events WHERE work_item_id = 'contract-rotation-work' AND attempt_no = ? AND event_type = 'attempt_started') AND status = 'succeeded'",
+            )
+            .bind(attempt_no)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_stops_contract_retry_after_bounded_attempts() {
+        let pool = global_execution_pool().await;
+        seed_executable_work(&pool, "contract-cap-work", &["title_zh"]).await;
+        set_persisted_llm_models(&pool, &["model-a", "model-b", "model-c", "model-d"]).await;
+        sqlx::query(
+            "UPDATE content_work_items SET attempt_count = 1 WHERE id = 'contract-cap-work'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (base_url, _, requested_models) = spawn_sequenced_test_ai_server(vec![
+            (r#"{"title_zh":""}"#, "stop"),
+            (r#"{"title_zh":""}"#, "stop"),
+            (r#"{"title_zh":""}"#, "stop"),
+        ])
+        .await;
+        let mut state = global_state(pool.clone());
+        Arc::get_mut(&mut state)
+            .expect("state has a single owner")
+            .config
+            .ai
+            .as_mut()
+            .expect("AI configuration")
+            .base_url = base_url;
+
+        let work = claim_next(&state, 1)
+            .await
+            .unwrap()
+            .expect("queued work should be claimed");
+        let attempt_no = work.attempt_count;
+        assert_eq!(attempt_no, 2);
+        execute(&state, work).await.unwrap();
+
+        assert_eq!(
+            *requested_models.lock().expect("model state lock"),
+            vec![
+                "model-a".to_owned(),
+                "model-b".to_owned(),
+                "model-c".to_owned()
+            ]
+        );
+        let (status, failure_class, next_retry_at): (String, String, Option<String>) = sqlx::query_as(
+            "SELECT status, failure_class, next_retry_at FROM content_work_items WHERE id = 'contract-cap-work'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(status, "failed");
+        assert_eq!(failure_class, "output_contract_invalid");
+        assert_eq!(next_retry_at, None);
+        let (retry_eligible, event_next_retry): (i64, Option<String>) = sqlx::query_as(
+            "SELECT retry_eligible, next_retry_at FROM content_attempt_events WHERE work_item_id = 'contract-cap-work' AND attempt_no = ? AND event_type = 'attempt_completed'",
+        )
+        .bind(attempt_no)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(retry_eligible, 0);
+        assert_eq!(event_next_retry, None);
     }
 
     #[tokio::test]
