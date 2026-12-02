@@ -41,6 +41,7 @@
 - `src/postgres_dashboard.rs`、`src/postgres_repo_releases.rs`：历史 `translated` 读取代码与兼容隐藏。
 - `src/postgres_content.rs`：共享 worker 的 `pipeline <> 'translation'` 退役过滤。
 - `src/translation_admin_types.rs`、`src/translation_error.rs`、`src/translation_runtime.rs`、`src/translation_types.rs`：共享或历史翻译命名模块。
+- `src/api.rs`、`src/translations.rs`、`src/content_processing.rs`、`src/sync.rs`、`src/search.rs`、`src/postgres_content_overlay.rs`：历史翻译生成/读取、搜索 lane 与共享内容处理兼容命名。
 - `scripts/pg_seed_*_test.py`、`scripts/pg_seed_suite.sh`：已退役翻译 HTTP suite 与兼容断言。
 - `web/e2e/*`、`web/src/**/*.stories.tsx`：阶段 A 的退役测试与历史 fixture。
 - `web/src/feed/laneOptions.ts`、`web/src/sidebar/ReleaseDetailCard.tsx`、`web/src/dashboard/AnnouncementDetailPage.tsx`、`web/src/pages/Dashboard.tsx`：持久化 lane 收敛与 `useAutoTranslate` 兼容代码。
