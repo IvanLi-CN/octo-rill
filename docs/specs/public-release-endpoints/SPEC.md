@@ -1,8 +1,10 @@
 # 公开仓库 Release 外链与 API
 
+> 翻译能力已退役：公开 API 中的 `translated` 字段、`content=translated`、翻译 hydration、翻译 selector 与翻译管理计数由 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 分阶段取代；原文、润色与公开 Release 读取契约继续有效。
+
 ## 背景 / 问题陈述
 
-第三方应用需要直接链接到 OctoRill 页面查看公开仓库更新记录，也需要通过 REST API 获取指定公开仓库的 Release 列表、详情、翻译与润色内容。
+第三方应用需要直接链接到 OctoRill 页面查看公开仓库更新记录，也需要通过 REST API 获取指定公开仓库的 Release 列表、详情与润色内容；翻译能力已退役。
 
 ## 目标 / 非目标
 
@@ -29,13 +31,13 @@
 - 仅在首次进入仓库且没有可展示的时间线数据时显示初始骨架。桌面列表与 tag 直达共用与就绪态一致的双栏轮廓：左侧为接近视口高度的目录行，右侧为不同正文高度的多张详情卡片占位；移动端保持对应的单栏轮廓。标题带、阅读器占位与就绪态应保持稳定的空间关系，不以单卡详情或纵向列表骨架冒充桌面阅读器。
 - `阅读当前版本` 是目录选中项、详情时间线焦点和显式版本链接的唯一语义。无 tag 的 `/:owner/:repo/releases` 是从最新 Release 开始的稳定浏览入口；首次加载和自然阅读不得改写它。目录的明确选择进入 `/public/:owner/:repo/releases/tag/:tag`；在显式版本链接内，详情时间线的自然阅读可以 replace 当前 tag，使可分享 URL 保持对应当前版本而不累积滚动历史。
 - 阅读当前版本的变化由路由变更、目录的明确选择和详情滚动事件驱动；虚拟列表的测量/加载完成只能继续收敛已经由这些事件启动的定位事务，不得自行创建新的选中项或滚动事务。详情时间线优先选择视口内从上到下第一张完整展示的卡片；不存在完整卡片时，选择经过可视区域约 30% 阅读线的卡片。程序化定位期间，目标卡片在落定前不得被经过视口的中间卡片替换为当前版本。
-- 页面级原文、翻译和润色切换是用户事件；lane 重渲染造成动态高度重测时，必须以当前阅读版本的稳定 `release_id` 作为详情滚动锚点，保护该卡片继续挂载并在测量稳定前保持其相对视口位置，不得因前方卡片高度变化而把当前版本推出视口。
+- 页面级原文和润色切换是用户事件；lane 重渲染造成动态高度重测时，必须以当前阅读版本的稳定 `release_id` 作为详情滚动锚点，保护该卡片继续挂载并在测量稳定前保持其相对视口位置，不得因前方卡片高度变化而把当前版本推出视口。
 - 目录必须以最小必要滚动将阅读当前版本保持在可见范围。目录项是可访问的版本链接，选中状态不得只靠颜色表达；键盘焦点、粘性标题或焦点动画不得遮挡可操作项。
 - 详情卡片的指针进入、键盘焦点和标题激活都必须把该 Release 作为当前阅读版本，并通过同一协调路径更新目录选中项；目录项尚未挂载或不在可视区域时，按稳定 `release_id` 索引挂载并以最小必要滚动露出它。指针悬浮只同步阅读状态，不改写 URL；标题激活继续使用 SPA 导航并保留该目录聚焦事务。滚轮、按下、键盘、卡片进入/聚焦和标题激活等真实用户事件优先于进行中的程序化事务，必须先取消旧动画/重试再传播当前事件；浏览器重挂载造成的静态指针重排不得覆盖明确的导航目标。
 - 当 URL 或目录明确选择一个版本时，详情时间线必须先将目标卡片载入并定位。目标卡片已完整处于可用阅读区域时不得改变当前位置；仅在目标不可见或部分可见时按最近距离滚动至完整展示，不居中、不固定顶对齐，也不强制露出前一张卡片的 `3lh`。
 - 每次 URL 或目录触发的程序化详情定位在目标卡片上播放约三秒的克制焦点提示：仅使用不改变布局的轮廓、阴影或透明度过渡，并且一次只提示一个卡片。自然滚动只更新目录选中态，不反复播放卡片动画。上述真实用户输入可中断程序化滚动；`prefers-reduced-motion` 下直接呈现最终焦点状态，不播放动画。
 - 既有 `highlight`、`highlight_start`、`highlight_end` 与 `highlight_active` 仍表达高亮上下文和导航进度，不得将版本目录或详情时间线过滤成高亮集合。tag 深链的首载必须取得目标周边的时间线窗口，避免任一栏从第一页逐页探测目标。
-- 公开列表与公开详情默认展示润色；首屏同时携带原文回退，翻译内容在用户切换后按当前可见 Release 批量读取。
+- 公开列表与公开详情默认展示润色；首屏同时携带原文回退；翻译内容随翻译退役不再读取。
 - 公开列表页顶栏使用移动端 28px、桌面端 32px 的 OctoRill 品牌字标。页面级仓库身份使用 owner/avatar 加仓库名，并与 lane selector 置于同一弹性标题带内：宽度足够时同行，无法同时容纳时 selector 整块换至下一行。列表卡片不重复展示仓库身份、card-level lane 或 GitHub 操作，阅读模式仅由页面级 selector 控制。
 - 公开 Release 列表仅在页面具有已认证用户会话、该用户 PAT 已配置并校验有效、且反应刷新接口确认该 Release 对当前用户可操作时显示表情反应。匿名访问不得请求 PAT 状态或反应数据；缺失、失效或切换失败的 PAT，以及不在当前用户 release 可见范围内的公开记录，都不得显示可操作的反应按钮。
 - 管理后台展示公开端点登记仓库、访问统计、同步状态、共享缓存数据量，并允许删除登记记录。
@@ -48,7 +50,7 @@
 - 不新增 `/repo/:owner/:repo`。
 - 不复制 Release 主数据到 public-only 表。
 - 删除公开登记记录时不清理仍被登录用户视图或其他公开登记使用的共享缓存。
-- 不新增除 `zh-CN` 以外的翻译语言。
+- 不新增 `zh-CN` 以外的语言。
 
 ## Related ADRs
 
@@ -57,7 +59,8 @@ None
 ## 接口契约
 
 - `GET /api/public/repos/{owner}/{repo}/releases`
-  - Query: `content=original|translated|polished|all`, `include_original=true|false`, `lang=zh-CN`, optional `source=page`, `limit`, `cursor`, `until_cursor`, `direction=older|newer`。
+  - Query: `content=original|polished|all`, `include_original=true|false`, `lang=zh-CN`, optional `source=page`, `limit`, `cursor`, `until_cursor`, `direction=older|newer`。
+  - 阶段 A 兼容：`content=translated` 仍被接受但返回空翻译内容；阶段 B 移除该值。
   - 离散高亮使用重复的 `highlight=tag:<tag_name>|id:<release_id>`；范围使用 `highlight_start=<selector>&highlight_end=<selector>`；可选 `highlight_active=<selector>`。
   - typed selector 的 `tag:` 值按仓库内精确 tag 匹配，`id:` 值必须为正整数。离散与范围冲突、格式错误、超过 20 个目标或范围端点缺失时不返回 400，而是返回普通最新列表与 `highlight.status=invalid`。
   - `200`: 返回共享缓存列表；高亮响应额外包含 `highlight`、`segments`、`gaps`、`previous_cursor`，列表项包含 `is_highlighted` / `is_active_highlight`。首屏完整项目最多 30 条。
@@ -72,7 +75,8 @@ None
   - `404 release_not_found_or_not_cached`: 仓库已有同步结果但指定 tag 未命中。
 
 - `GET /api/public/repos/{owner}/{repo}/releases/content`
-  - Query: `release_ids=<comma-separated ids>`，最多 30 个；`content=translated|polished`，`lang=zh-CN`。
+  - Query: `release_ids=<comma-separated ids>`，最多 30 个；`content=polished`，`lang=zh-CN`。
+  - 阶段 A 兼容：`content=translated` 返回空翻译内容；阶段 B 移除该值。
   - 只读取当前公开访问上下文中的本地共享缓存，用于虚拟视口 lane hydration；不得触发 GitHub 或 LLM 请求。
 
 - 已认证的公开 Release 列表可调用既有反应接口：
@@ -97,7 +101,7 @@ None
 
 - `GET /api/admin/public-release-repos`
   - 管理员会话 required。
-  - 返回登记仓库、访问计数、同步状态、release 数量、翻译/润色 ready/missing 数量。
+  - 返回登记仓库、访问计数、同步状态、release 数量、润色 ready/missing 数量。
 
 - `DELETE /api/admin/public-release-repos/{usage_id}`
   - 管理员会话 required。
@@ -282,7 +286,7 @@ None
   submission_gate: `pending-owner-approval`
   story_id_or_title: `public-release-highlight-discrete`
   state: `public-release-header-layout-desktop`
-  evidence_note: 验证 32px 顶栏 OctoRill 字标与右侧 GitHub 按钮保持平衡，owner/avatar 加仓库名和页面级原文/翻译/润色 selector 在同一标题行；列表卡片不重复展示仓库身份、lane 或 GitHub 操作。
+  evidence_note: 验证 32px 顶栏 OctoRill 字标与右侧 GitHub 按钮保持平衡，owner/avatar 加仓库名和页面级原文/润色 selector 在同一标题行；列表卡片不重复展示仓库身份、lane 或 GitHub 操作。
   image:
   ![公开 Release 标题带桌面布局](./assets/public-release-header-layout-desktop.png)
 
@@ -423,7 +427,7 @@ None
 - source_type: `storybook_canvas`
   story_id_or_title: `public-publicreleasepage--release-list`
   state: `public-release-list-desktop`
-  evidence_note: 验证桌面端公开列表页在标题带展示 owner/avatar、仓库名和页面级原文/翻译/润色切换器；卡片仅保留版本标题、发布时间/tag 与内容，不重复显示 repo identity、card-level lane 或 GitHub 操作。
+  evidence_note: 验证桌面端公开列表页在标题带展示 owner/avatar、仓库名和页面级原文/润色切换器；卡片仅保留版本标题、发布时间/tag 与内容，不重复显示 repo identity、card-level lane 或 GitHub 操作。
   image:
   ![公开 Release 列表页桌面端](./assets/public-release-evidence-list-desktop-v8.png)
 
@@ -437,7 +441,7 @@ None
 - source_type: `storybook_canvas`
   story_id_or_title: `public-publicreleasepage--long-repo-and-tag-detail`
   state: `public-release-detail-mobile-edge`
-  evidence_note: 验证 390px 移动端公开详情页的最终布局：页头 LOGO 高度为 28px，右上角 GitHub 按钮使用外链图标打开仓库 Releases 页面；正文区把头像、项目名、时间/tag 作为仓库信息组，超长 repo full name 最多显示两行，必要时使用保留尾部的中间省略，超长 tag 仍按既有策略处理，仓库名与日期行无额外垂直空隙；右侧小尺寸原文/翻译/润色选择器固定尺寸且右端对齐，短内容时页脚贴底并保留指向仓库根路径的 GitHub 入口，全页无横向溢出。
+  evidence_note: 验证 390px 移动端公开详情页的最终布局：页头 LOGO 高度为 28px，右上角 GitHub 按钮使用外链图标打开仓库 Releases 页面；正文区把头像、项目名、时间/tag 作为仓库信息组，超长 repo full name 最多显示两行，必要时使用保留尾部的中间省略，超长 tag 仍按既有策略处理，仓库名与日期行无额外垂直空隙；右侧小尺寸原文/润色选择器固定尺寸且右端对齐，短内容时页脚贴底并保留指向仓库根路径的 GitHub 入口，全页无横向溢出。
   image:
   ![公开 Release 详情页移动端极端文本](./assets/public-release-evidence-detail-mobile-edge-v8.png)
 
@@ -451,7 +455,7 @@ None
 - source_type: `storybook_canvas`
   story_id_or_title: `admin-publicreleaserepomanagement--default`
   state: `admin-public-release-repos-delete-confirmation`
-  evidence_note: 验证管理后台展示 ready/pending 登记仓库、API/页面访问统计、Release/翻译/润色数据量，并在删除前说明若无其他使用方会清理共享 Release 与 AI 缓存。
+  evidence_note: 验证管理后台展示 ready/pending 登记仓库、API/页面访问统计、Release/润色数据量，并在删除前说明若无其他使用方会清理共享 Release 与 AI 缓存。
   image:
   ![管理后台公开端点仓库删除确认](./assets/public-release-evidence-admin-v1.png)
 
