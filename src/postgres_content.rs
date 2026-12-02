@@ -1229,6 +1229,8 @@ async fn run_worker_loop(
     }
 }
 
+/// Owns worker scaling. Recovery is a single shared task so adding workers
+/// does not multiply lease or configuration scans.
 async fn run_supervisor(
     pool: PgPool,
     http: Client,
