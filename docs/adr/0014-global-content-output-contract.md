@@ -2,7 +2,7 @@
 
 Status: accepted
 
-The global content-processing contract uses declared target fields at the top level as the canonical content output. Before validation, the runtime may normalize only an unambiguous single Markdown code fence or single `output` envelope; it must reject unknown or ambiguous wrappers and persist only declared fields. Truncated provider responses are a separate failure class with bounded recovery. The incident itself does not get a special requeue path: work uses the existing automatic recovery policy while its retry window is open, and an authorized user retry may reopen an expired window.
+The global content-processing contract uses declared target fields at the top level as the canonical content output. Before validation, the runtime may normalize only an unambiguous single Markdown code fence or single `output` envelope; it must reject unknown or ambiguous wrappers and persist only declared fields. Truncated provider responses are a separate failure class with bounded recovery. Contract-invalid output may try at most two additional ready route models within the same attempt; after the initial attempt and one automatic retry, another contract-invalid result is terminal `failed`. The incident itself does not get a special requeue path: an authorized user retry may reopen a terminal or expired window.
 
 **Considered Options**
 

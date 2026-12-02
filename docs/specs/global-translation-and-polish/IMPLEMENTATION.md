@@ -205,6 +205,16 @@ cache match.
 
 The content-processing worker prompts for declared target fields at the JSON top level. It accepts only one optional Markdown JSON fence or one `output` object envelope before applying the existing field and Markdown validation; unknown, nested, ambiguous, duplicate-key or incomplete wrappers remain `output_contract_invalid`. A first `finish_reason=length` response receives one same-attempt recovery call with the same route and configuration snapshot and a 6,000-token limit. Before each provider call, the worker verifies and extends the current attempt lease in a SQLite writer transaction, so the primary and recovery calls each have a full execution window; an expired or superseded claim does not issue another model request. A second truncation records `output_truncated` without a third call. Every primary and recovery call is linked to the attempt, including provider-success call links for business-contract failures. The focused tests cover prompt shape, normalization, wrapped-output publication, lease renewal, bounded recovery, truncation classification and call-link persistence.
 
+When output validation fails, the worker keeps the attempt's frozen route
+snapshot and calls at most two additional currently ready models that have not
+yet produced output for this attempt. Each fallback call uses the provider
+admission guard and is linked to the same attempt; the first valid output
+publishes normally. If the primary call and both contract fallbacks fail
+`output_contract_invalid`, or no untried ready model remains, the attempt fails.
+The work item is retried at most once after the initial attempt; a second
+contract-invalid attempt is terminal `failed` with no `next_retry_at`, while
+authorized manual retry remains available under the existing cooldown.
+
 ## Completion Evidence
 
 Identity-upgrade implementation is complete only after the verification scenarios in [SPEC.md](./SPEC.md) pass against the migration-bearing compatibility build and the later migration-free identity cutover build. The release checklist must prove the database can start under the compatibility build after cutover, that migration-preceding binaries are rejected, and that compatibility migration 0084 performs no historical-data backfill.
