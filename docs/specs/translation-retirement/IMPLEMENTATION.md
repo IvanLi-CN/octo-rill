@@ -13,15 +13,15 @@
 | Requirement | Surface | Current state |
 | --- | --- | --- |
 | `REQ-TR-001` | feed、Release 详情、公告详情、公开 Release 与侧栏 Release 详情 lane | 阶段 A 已交付：只保留 `原文 / 润色`；持久化 `translated` 收敛到 `smart`/`original` |
-| `REQ-TR-002` | sync 预热、前台请求、重试、调度准入、任务目录 | 阶段 A 已交付：旧端点与翻译 kind `410`；sync/worker/retry/resolve 不再创建翻译工作；`*_smart` 保持原路径 |
-| `REQ-TR-003` | feed、详情、公开 Release、hydration、旧端点 | 阶段 A 已交付：`translated` 恒为 `null`；`content=translated` 返回空翻译；翻译旧端点 `410` |
+| `REQ-TR-002` | sync 预热、前台请求、重试、调度准入、任务目录 | 阶段 A 已交付：旧端点与翻译 kind `410`；sync/worker/retry/resolve 不再创建翻译工作；共享 worker 跳过 `pipeline='translation'`；`*_smart` 走润色执行 |
+| `REQ-TR-003` | feed、详情、公开 Release、hydration、旧端点 | 阶段 A 部分完成：`translated` 恒为 `null`；`content=translated` 返回空翻译；翻译旧端点 `410`；搜索 `translated` lane 待清理 |
 | `REQ-TR-004` | `migrations_pg/` forward migration、一次性导出、搜索投影清理 | 阶段 B 未开始；删除范围已包含 `announcement_summary` 与 legacy `llm_calls` 翻译审计 |
 | `REQ-TR-005` | `/admin/jobs`、AI records、公开仓库管理、运行参数 | 阶段 A 未完成：管理端翻译面板、计数与筛选仍待后续 PR 退役 |
 | `REQ-TR-006` | 搜索投影与索引、通知翻译 API 与任务 | 阶段 A 部分完成：通知翻译 kind 与旧端点已 `410`；搜索 `translated` lane 仍待后续 PR 清理 |
 | `REQ-TR-007` | 润色内容回归、日报回归、公告二态 | 阶段 A 保持：润色/日报路径未改语义；测试与 Storybook 已收敛 |
 | `REQ-TR-008` | 两阶段发布、访问日志检查、删除授权 | 阶段 A 已交付；阶段 B 仍需访问日志检查与主人授权 |
 | `REQ-TR-009` | 词表、ADR 0027、相关 spec、公开文档与 API Key 文档 | 阶段 A 已交付：词表/ADR/spec 已同步；公开文档与 API Key 页面标记翻译为退役 |
-| `REQ-TR-010` | 源码/类型/任务目录/测试/数据库残留检查 | 阶段 A 部分完成；阶段 B 的残留门禁与类型/测试删除待执行 |
+| `REQ-TR-010` | 源码/类型/任务目录/测试/数据库残留检查 | 阶段 B 未开始；阶段 A 允许清单已记录，阶段 B 的残留门禁与类型/测试删除待执行 |
 
 ## Verification Commands
 
@@ -39,8 +39,11 @@
 - `src/postgres_translate.rs`：旧翻译端点、worker、admission gate 与退役测试。
 - `src/postgres_server.rs`：通用请求 gate、legacy retry/resolve gate、`translated: null` 兼容。
 - `src/postgres_dashboard.rs`、`src/postgres_repo_releases.rs`：历史 `translated` 读取代码与兼容隐藏。
+- `src/postgres_content.rs`：共享 worker 的 `pipeline <> 'translation'` 退役过滤。
+- `src/translation_admin_types.rs`、`src/translation_error.rs`、`src/translation_runtime.rs`、`src/translation_types.rs`：共享或历史翻译命名模块。
 - `scripts/pg_seed_*_test.py`、`scripts/pg_seed_suite.sh`：已退役翻译 HTTP suite 与兼容断言。
 - `web/e2e/*`、`web/src/**/*.stories.tsx`：阶段 A 的退役测试与历史 fixture。
+- `web/src/feed/laneOptions.ts`、`web/src/sidebar/ReleaseDetailCard.tsx`、`web/src/dashboard/AnnouncementDetailPage.tsx`、`web/src/pages/Dashboard.tsx`：持久化 lane 收敛与 `useAutoTranslate` 兼容代码。
 - `migrations_pg/` 与 `docs/`：历史 schema、spec、ADR 与公开文档说明。
 
 ## Rollout Facts

@@ -33,6 +33,7 @@ type ApiOptions = {
 	briefWindowEnd: string;
 	briefMarkdown: string;
 	briefCreatedAt: string;
+	detailBody?: string;
 	withReactionFeed?: boolean;
 	withAutoTranslateFeed?: boolean;
 	withAutoTranslateReactions?: boolean;
@@ -715,7 +716,7 @@ async function installApiMocks(
 				tag_name: "v1.2.3",
 				previous_tag_name: "v1.2.2",
 				name: cfg.detailTitle,
-				body: "- fix A\n- fix B",
+				body: cfg.detailBody ?? "- fix A\n- fix B",
 				body_truncated: false,
 				html_url: "https://github.com/owner/repo/releases/tag/v1.2.3",
 				published_at: cfg.detailPublishedAt,
@@ -759,7 +760,7 @@ async function installApiMocks(
 					tag_name: tag,
 					previous_tag_name: "v1.2.2",
 					name: cfg.detailTitle,
-					body: "- fix A\n- fix B",
+					body: cfg.detailBody ?? "- fix A\n- fix B",
 					body_truncated: false,
 					html_url: `https://github.com/${owner}/${repo}/releases/tag/${tag}`,
 					published_at: cfg.detailPublishedAt,
@@ -1204,6 +1205,12 @@ test("shared markdown compacts raw GitHub links and keeps long links wrapped", a
 			`- 编码 compare ref 应显示为版本范围：${rawEncodedCompareUrl}`,
 			`- 长状态页链接继续保留原文并允许换行：${rawStatusUrl}`,
 		].join("\n"),
+		detailBody: [
+			`- 原始 commit autolink 会压缩成短 SHA：${rawCommitUrl}`,
+			`- 文件行号锚点应保持可读：${rawFileLineUrl}`,
+			`- 编码 compare ref 应显示为版本范围：${rawEncodedCompareUrl}`,
+			`- 长状态页链接继续保留原文并允许换行：${rawStatusUrl}`,
+		].join("\n"),
 	});
 
 	await page.goto("/?tab=briefs");
@@ -1233,6 +1240,25 @@ test("shared markdown compacts raw GitHub links and keeps long links wrapped", a
 	await briefPanel
 		.getByRole("link", { name: "skills workspace links" })
 		.click();
+	const detailDialog = page.getByRole("dialog", { name: "Release 详情" });
+	await expect(detailDialog).toBeVisible();
+	await detailDialog.getByRole("tab", { name: "原文" }).click();
+	await expect(
+		detailDialog.getByRole("link", { name: "4d8f459" }),
+	).toBeVisible();
+	await expect(
+		detailDialog.getByRole("link", {
+			name: "release/v2.71.0...v2.71.1",
+		}),
+	).toBeVisible();
+	await expect(
+		detailDialog.getByRole("link", { name: "src/main.ts#L42" }),
+	).toBeVisible();
+	await expect(detailDialog.locator(`a[href="${rawStatusUrl}"]`)).toBeVisible();
+	await expect(detailDialog).not.toContainText(rawCommitUrl);
+	await expectNoHorizontalOverflow(
+		detailDialog.locator('[data-markdown-root="true"]').first(),
+	);
 });
 
 test.fixme("detail translate keeps polling an in-flight request until the result is ready", async ({

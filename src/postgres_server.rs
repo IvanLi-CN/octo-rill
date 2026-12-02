@@ -5496,6 +5496,15 @@ async fn submit_translation_request(
             axum::Json(json!({"code": "translation_item_required"})),
         );
     };
+    if !matches!(
+        item.kind.trim(),
+        "release_smart" | "announcement_smart" | "notification_smart"
+    ) {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"code": "unsupported_content_kind"})),
+        );
+    }
     if let Some(response) =
         admit_release_detail_request(&state, &user_id, request.mode.trim(), &item).await
     {

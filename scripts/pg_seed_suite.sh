@@ -19,7 +19,7 @@ port="$PORT_BASE"
 failed=()
 passed=()
 skipped=()
-retired=(pg_seed_global_overlay_test pg_seed_translate_test)
+retired=(pg_seed_translate_test)
 for test in scripts/pg_seed_*_test.py; do
   name="$(basename "$test" .py)"
   if [[ " ${retired[*]} " == *" $name "* ]]; then

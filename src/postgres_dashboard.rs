@@ -48,13 +48,6 @@ const DASHBOARD_READABLE_SECTION_ITEM_LIMIT: usize = 30;
 const DASHBOARD_READABLE_SUPPLEMENTAL_FETCH_LIMIT: i64 = 10_000;
 const RELEASE_FEED_BODY_MAX_CHARS: usize = 3_000;
 const BRIEF_RELEASE_REF_LOCATOR_BATCH_LIMIT: usize = 300;
-const RELEASE_FEED_MARKDOWN_MISMATCH_ERROR: &str =
-    "release translation failed to preserve markdown structure";
-const RELEASE_DETAIL_MARKDOWN_MISMATCH_ERROR: &str =
-    "release detail translation failed to preserve markdown structure";
-const ANNOUNCEMENT_DETAIL_MARKDOWN_MISMATCH_ERROR: &str =
-    "announcement detail translation failed to preserve markdown structure";
-
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
@@ -1203,14 +1196,6 @@ fn release_feed_body_is_over_limit(body: Option<&str>) -> bool {
     body.replace("\r\n", "\n").trim().chars().count() > RELEASE_FEED_BODY_MAX_CHARS
 }
 
-fn release_detail_translation_ready(body: Option<&str>, summary: Option<&str>) -> bool {
-    let body_has_content = body.map(str::trim).is_some_and(|s| !s.is_empty());
-    if !body_has_content {
-        return true;
-    }
-    summary.map(str::trim).is_some_and(|s| !s.is_empty())
-}
-
 fn strip_markdown_code_fence(raw: &str) -> &str {
     let trimmed = raw.trim();
     let Some(rest) = trimmed.strip_prefix("```") else {
@@ -1335,27 +1320,6 @@ fn translation_error_metadata(
     )
 }
 
-fn translated_item(
-    status: &str,
-    title: Option<String>,
-    summary: Option<String>,
-    auto_translate: Option<bool>,
-    error_text: Option<&str>,
-) -> TranslatedItem {
-    let (error_code, error_summary, error_detail) = translation_error_metadata(error_text);
-    TranslatedItem {
-        lang: "zh-CN".to_owned(),
-        status: status.to_owned(),
-        title,
-        summary,
-        error_code,
-        error_summary,
-        error_detail,
-        request_id: None,
-        auto_translate,
-    }
-}
-
 fn smart_item(
     status: &str,
     title: Option<String>,
@@ -1375,93 +1339,6 @@ fn smart_item(
         request_id: None,
         auto_translate,
     }
-}
-
-fn translated_terminal_item(status: &str, error_text: Option<&str>) -> Option<TranslatedItem> {
-    match status {
-        "disabled" => Some(translated_item("disabled", None, None, None, None)),
-        "missing" | "error" => Some(translated_item(
-            status,
-            None,
-            None,
-            Some(false),
-            if status == "error" { error_text } else { None },
-        )),
-        "failed" => Some(translated_item(
-            "error",
-            None,
-            None,
-            Some(false),
-            error_text,
-        )),
-        "queued" | "running" | "not_applicable" | "deferred_provider" | "blocked_config"
-        | "cancelled" | "superseded" => {
-            Some(translated_item(status, None, None, Some(true), error_text))
-        }
-        _ => None,
-    }
-}
-
-fn translated_ready_item(
-    raw_title: Option<String>,
-    raw_summary: Option<String>,
-    auto_translate: Option<bool>,
-) -> Option<TranslatedItem> {
-    let (title, summary) = normalize_translation_fields(raw_title, raw_summary);
-    if title.is_none() && summary.is_none() {
-        return None;
-    }
-    Some(translated_item(
-        "ready",
-        title,
-        summary,
-        auto_translate,
-        None,
-    ))
-}
-
-fn translated_release_feed_ready_item(
-    raw_title: Option<String>,
-    raw_summary: Option<String>,
-    body: Option<&str>,
-    auto_translate: Option<bool>,
-) -> Option<TranslatedItem> {
-    let (mut title, mut summary) = normalize_translation_fields(raw_title, raw_summary);
-    let mut status = "ready";
-    let mut error_text = None;
-    if title.is_none() && summary.is_none() {
-        status = "missing";
-    }
-    if status == "ready"
-        && let (Some(src), Some(s)) = (body, summary.as_deref())
-        && !crate::markdown::markdown_structure_preserved(src, s)
-    {
-        status = "error";
-        title = None;
-        summary = None;
-        error_text = Some(RELEASE_FEED_MARKDOWN_MISMATCH_ERROR);
-    }
-    Some(translated_item(
-        status,
-        title,
-        summary,
-        if status == "error" {
-            Some(false)
-        } else {
-            auto_translate
-        },
-        error_text,
-    ))
-}
-
-fn translated_missing_item(auto_translate: bool) -> TranslatedItem {
-    translated_item(
-        "missing",
-        None,
-        None,
-        if auto_translate { None } else { Some(false) },
-        None,
-    )
 }
 
 fn smart_terminal_item(status: &str, error_text: Option<&str>) -> Option<SmartItem> {
@@ -1624,141 +1501,6 @@ fn feed_item_from_row(r: FeedRow, ai_enabled: bool) -> FeedItem {
         .clone()
         .or_else(|| discussion_key.clone());
 
-    let translated = if !ai_enabled {
-        Some(translated_item("disabled", None, None, None, None))
-    } else {
-        let current_hash = match kind.as_str() {
-            "announcement" => {
-                crate::content_source_identity::announcement_feed_translation_source_hash(
-                    r.repo_full_name.as_deref().unwrap_or(""),
-                    r.discussion_number,
-                    r.title.as_deref().unwrap_or(""),
-                    body.as_deref(),
-                )
-            }
-            _ => crate::content_source_identity::release_feed_translation_source_hash(
-                r.repo_full_name.as_deref().unwrap_or(""),
-                r.title.as_deref().unwrap_or(""),
-                body.as_deref(),
-            ),
-        };
-        let detail_current_hash = match kind.as_str() {
-            "announcement" => crate::content_source_identity::announcement_detail_source_hash(
-                r.repo_full_name.as_deref().unwrap_or(""),
-                r.discussion_number,
-                r.title.as_deref().unwrap_or(""),
-                r.release_body.as_deref().unwrap_or(""),
-            ),
-            _ => crate::content_source_identity::release_detail_source_hash(
-                r.repo_full_name.as_deref().unwrap_or(""),
-                r.title.as_deref().unwrap_or(""),
-                r.release_body.as_deref().unwrap_or(""),
-            ),
-        };
-        let refresh_in_flight = r.trans_source_hash.as_deref() != Some(current_hash.as_str())
-            && r.trans_status.as_deref() == Some("ready")
-            && matches!(
-                r.trans_work_status.as_deref(),
-                Some("queued" | "batched" | "running")
-            );
-        let detail_refresh_in_flight = r.detail_trans_source_hash.as_deref()
-            != Some(detail_current_hash.as_str())
-            && r.detail_trans_status.as_deref() == Some("ready")
-            && matches!(
-                r.detail_trans_work_status.as_deref(),
-                Some("queued" | "batched" | "running")
-            );
-        let detail_mismatch_error = if kind == "announcement" {
-            ANNOUNCEMENT_DETAIL_MARKDOWN_MISMATCH_ERROR
-        } else {
-            RELEASE_DETAIL_MARKDOWN_MISMATCH_ERROR
-        };
-
-        if r.detail_trans_source_hash.as_deref() == Some(detail_current_hash.as_str()) {
-            if let Some(status) = r.detail_trans_status.as_deref()
-                && status != "ready"
-            {
-                if kind == "release"
-                    && !body_truncated
-                    && matches!(status, "missing" | "error")
-                    && r.trans_source_hash.as_deref() == Some(current_hash.as_str())
-                    && r.trans_status.as_deref() == Some("ready")
-                {
-                    translated_release_feed_ready_item(
-                        r.trans_title.clone(),
-                        r.trans_summary.clone(),
-                        body.as_deref(),
-                        None,
-                    )
-                } else {
-                    translated_terminal_item(status, r.detail_trans_error_text.as_deref())
-                }
-            } else {
-                let (title, summary) = normalize_translation_fields(
-                    r.detail_trans_title.clone(),
-                    r.detail_trans_summary.clone(),
-                );
-                if !release_detail_translation_ready(r.release_body.as_deref(), summary.as_deref())
-                {
-                    if kind == "release"
-                        && !body_truncated
-                        && r.trans_source_hash.as_deref() == Some(current_hash.as_str())
-                        && r.trans_status.as_deref() == Some("ready")
-                    {
-                        translated_release_feed_ready_item(
-                            r.trans_title.clone(),
-                            r.trans_summary.clone(),
-                            body.as_deref(),
-                            None,
-                        )
-                    } else {
-                        Some(translated_item(
-                            "error",
-                            None,
-                            None,
-                            Some(false),
-                            Some(detail_mismatch_error),
-                        ))
-                    }
-                } else {
-                    Some(translated_item("ready", title, summary, None, None))
-                }
-            }
-        } else if detail_refresh_in_flight {
-            translated_ready_item(
-                r.detail_trans_title.clone(),
-                r.detail_trans_summary.clone(),
-                Some(true),
-            )
-            .or_else(|| Some(translated_missing_item(false)))
-        } else if r.trans_source_hash.as_deref() == Some(current_hash.as_str()) {
-            if let Some(status) = r.trans_status.as_deref()
-                && status != "ready"
-            {
-                if matches!(status, "disabled" | "error") {
-                    translated_terminal_item(status, r.trans_error_text.as_deref())
-                } else {
-                    Some(translated_missing_item(true))
-                }
-            } else if kind == "release" {
-                translated_release_feed_ready_item(
-                    r.trans_title.clone(),
-                    r.trans_summary.clone(),
-                    body.as_deref(),
-                    None,
-                )
-            } else {
-                translated_ready_item(r.trans_title.clone(), r.trans_summary.clone(), None)
-                    .or_else(|| Some(translated_missing_item(true)))
-            }
-        } else if refresh_in_flight {
-            translated_ready_item(r.trans_title.clone(), r.trans_summary.clone(), Some(true))
-                .or_else(|| Some(translated_missing_item(false)))
-        } else {
-            Some(translated_missing_item(true))
-        }
-    };
-
     let smart_current_hash = match kind.as_str() {
         "announcement" => crate::content_source_identity::announcement_smart_feed_source_hash(
             translation_entity_id
@@ -1815,7 +1557,6 @@ fn feed_item_from_row(r: FeedRow, ai_enabled: bool) -> FeedItem {
         None
     };
 
-    let _ = translated;
     FeedItem {
         kind: kind.clone(),
         ts: r.ts,

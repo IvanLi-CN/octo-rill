@@ -937,7 +937,9 @@ test.describe("mobile dashboard shell", () => {
 		expect(
 			await page.locator("[data-dashboard-mobile-lane-menu-popover]").count(),
 		).toBe(0);
-		await expect(page.getByRole("heading", { name: "v2.63.0" })).toBeVisible();
+		await expect(
+			page.getByRole("heading", { name: "v2.63.0", exact: true }),
+		).toBeVisible();
 		await expandedWorkband.getByRole("tab", { name: "关注" }).click();
 		await expect(laneMenuTrigger).toBeVisible();
 		await expect(laneMenuTrigger).toBeDisabled();

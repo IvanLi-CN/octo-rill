@@ -72,9 +72,9 @@ http://127.0.0.1:58090/auth/linuxdo/callback
 
 如果只填了一部分，后端会直接报错并拒绝启动。公网部署时，`LINUXDO_OAUTH_REDIRECT_URL` 必须和 LinuxDO Connect 后台登记的 callback 完全一致。
 
-## AI、翻译与日报
+## AI、润色与日报
 
-这些配置是可选项；不填写时，核心登录和浏览链路仍可运行，但翻译、要点整理和部分日报能力不可用或降级。
+这些配置是可选项；不填写时，核心登录和浏览链路仍可运行，但润色、要点整理和部分日报能力不可用或降级。
 
 - `AI_API_KEY`：开启 AI 能力的开关；为空时后端不会初始化 AI provider。
 - `AI_BASE_URL`：AI provider base URL。默认 `https://api.openai.com/v1/`。
@@ -89,7 +89,7 @@ http://127.0.0.1:58090/auth/linuxdo/callback
 某些值在首次启动后可以被管理员页面持久化覆盖：
 
 - LLM 并发上限
-- 翻译 worker 数量
+- 内容处理 worker 数量
 - 可选的模型输入长度上限
 - 全局日报自动出报时间
 

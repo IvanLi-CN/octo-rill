@@ -64,7 +64,7 @@ GET {OCTORILL_ORIGIN}/api/public/repos/{owner}/{repo}/releases
 GET {OCTORILL_ORIGIN}/api/public/repos/{owner}/{repo}/releases/tag/{tag}
 ```
 
-可见记录的翻译或润色批量 hydration 接口：
+可见记录的润色批量 hydration 接口：
 
 ```text
 GET {OCTORILL_ORIGIN}/api/public/repos/{owner}/{repo}/releases/content
@@ -187,7 +187,7 @@ GET {OCTORILL_ORIGIN}/api/public/repos/{owner}/{repo}/releases/content
 - `translated`（已退役；阶段 A 恒为 `null`）
 - `smart`
 
-`translated` 是已退役的中文翻译结果；阶段 A 恒为 `null`，阶段 B 删除。`smart` 是面向阅读的润色结果。公开页面默认展示润色，首屏同时携带原文作为缺失或失败时的立即回退；翻译不再加载。它们可能为空，表示对应内容尚未生成或不可用。
+`translated` 是已退役的中文翻译结果；阶段 A 恒为 `null`，阶段 B 删除。`smart` 是面向阅读的润色结果。公开页面默认展示润色，首屏同时携带原文作为缺失或失败时的立即回退；翻译不再加载。`smart` 可能为空，表示润色内容尚未生成或不可用。
 
 ## 接入前检查
 

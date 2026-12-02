@@ -283,7 +283,7 @@ Body：
 | `producer_ref` | string | 调用方自定义引用。 |
 | `kind` | string | 内容处理类型；翻译 kind 已退役。 |
 | `variant` | string | 调用方变体标识。 |
-| `entity_id` | string | Release id 或 notification thread id。 |
+| `entity_id` | string | Release id、notification thread id 或公告 discussion key。 |
 | `target_lang` | string | `zh-CN`。 |
 | `max_wait_ms` | number | 等待模式的最大等待时间，会按服务端上下限 clamp。 |
 | `source_blocks` | `{ slot, text }[]` | `slot` 可为 `title`、`excerpt`、`body_markdown`、`metadata`。 |
@@ -313,19 +313,7 @@ Body：
 
 `PublicTranslationResultItem` 字段：`producer_ref`、`entity_id`、`kind`、`variant`、`status`、`title_zh`、`summary_md`、`body_md`、`error`、`work_item_id`、`batch_id`、`error_code`、`error_summary`、`error_detail`。
 
-旧版快捷接口仍可调用：
-
-| 接口 | Body | 响应 |
-| --- | --- | --- |
-| `POST /api/translate/release` | `{ "release_id": "123" }` | `TranslateResponse` 或任务响应，支持 `return_mode`。 |
-| `POST /api/translate/release/detail` | `{ "release_id": "123" }` | `TranslateResponse` 或任务响应，支持 `return_mode`。 |
-| `POST /api/translate/notification` | `{ "thread_id": "..." }` | `TranslateResponse` 或任务响应，支持 `return_mode`。 |
-| `POST /api/translate/releases/batch` | `{ "release_ids": ["123"] }` | `TranslateBatchResponse`。 |
-| `POST /api/translate/release/detail/batch` | `{ "release_ids": ["123"] }` | `TranslateBatchResponse`。 |
-| `POST /api/translate/notifications/batch` | `{ "thread_ids": ["..."] }` | `TranslateBatchResponse`。 |
-| `POST /api/translate/releases/batch/stream` | `{ "release_ids": ["123"] }` | NDJSON stream，事件为 `item`、`done`、`error`。 |
-
-`TranslateResponse` 字段：`lang`、`status`、`title`、`summary`。`TranslateBatchResponse` 字段：`items`；每个 item 包含 `id`、`lang`、`status`、`title`、`summary`、`error`。
+旧版翻译快捷接口在阶段 A 一律返回 `410` 与 `{"code":"translation_retired"}`，不再返回 `TranslateResponse` 或 `TranslateBatchResponse`；阶段 B 移除路由。
 
 ## 通用字段
 

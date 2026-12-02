@@ -1920,6 +1920,13 @@ test("public release typed discrete highlight keeps partial targets and replaces
 			.getByTestId("public-release-page-lane")
 			.getByRole("button", { name: "翻译" }),
 	).toHaveCount(0);
+	await page
+		.getByTestId("public-release-page-lane")
+		.getByRole("button", { name: "原文" })
+		.click();
+	await expect(
+		page.getByTestId("public-release-item-public-release-5"),
+	).toContainText("Public release regression row 6.");
 	await expect(
 		page.getByTestId("public-release-item-public-release-5"),
 	).toHaveAttribute("data-highlighted", "true");
