@@ -2516,7 +2516,7 @@ async fn release_detail(
                     "published_at": row.get::<Option<String>, _>("published_at"),
                     "is_prerelease": row.get::<i64, _>("is_prerelease") != 0,
                     "is_draft": row.get::<i64, _>("is_draft") != 0,
-                    "translated": translated,
+                    "translated": crate::translation_retirement::hide_translated(translated),
                     "smart": smart
                 })),
             )
@@ -5475,6 +5475,18 @@ async fn submit_translation_request(
             axum::Json(json!({"code": "unauthorized"})),
         );
     };
+    if request
+        .item
+        .as_ref()
+        .is_some_and(|item| crate::translation_retirement::is_retired_kind(item.kind.as_str()))
+        || request.items.as_ref().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| crate::translation_retirement::is_retired_kind(item.kind.as_str()))
+        })
+    {
+        return crate::translation_retirement::retired_json();
+    }
     let Some(item) = request
         .item
         .or_else(|| request.items.and_then(|mut items| items.pop()))

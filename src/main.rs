@@ -91,6 +91,7 @@ mod static_site;
 mod sync;
 mod translation_admin_types;
 mod translation_error;
+mod translation_retirement;
 mod translation_runtime;
 mod translation_types;
 #[allow(dead_code)]

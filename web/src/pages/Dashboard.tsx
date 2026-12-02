@@ -3126,7 +3126,7 @@ export function Dashboard(props: {
 		inFlightKeys: translationInFlightKeys,
 		autoRetryingKeys: translationAutoRetryingKeys,
 	} = useAutoTranslate({
-		enabled: true,
+		enabled: false,
 		onTranslated: applyTranslationToActive,
 	});
 	const {

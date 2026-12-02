@@ -307,6 +307,9 @@ pub(super) async fn translate_releases_batch(
     session: Session,
     Json(request): Json<TranslateReleasesBatchRequest>,
 ) -> Response {
+    if crate::translation_retirement::endpoint_retired() {
+        return crate::translation_retirement::retired_response();
+    }
     let user_id = match session_user(&session).await {
         Ok(user_id) => user_id,
         Err(response) => return response,
@@ -335,6 +338,9 @@ pub(super) async fn translate_releases_batch_stream(
     session: Session,
     Json(request): Json<TranslateReleasesBatchRequest>,
 ) -> Response {
+    if crate::translation_retirement::endpoint_retired() {
+        return crate::translation_retirement::retired_response();
+    }
     let user_id = match session_user(&session).await {
         Ok(user_id) => user_id,
         Err(response) => return response,
@@ -386,6 +392,9 @@ pub(super) async fn translate_release(
     Query(query): Query<ReturnModeQuery>,
     Json(request): Json<TranslateReleaseRequest>,
 ) -> Response {
+    if crate::translation_retirement::endpoint_retired() {
+        return crate::translation_retirement::retired_response();
+    }
     let user_id = match session_user(&session).await {
         Ok(user_id) => user_id,
         Err(response) => return response,
@@ -416,6 +425,9 @@ pub(super) async fn translate_release_stream(
     Query(query): Query<ReturnModeQuery>,
     Json(request): Json<TranslateReleaseRequest>,
 ) -> Response {
+    if crate::translation_retirement::endpoint_retired() {
+        return crate::translation_retirement::retired_response();
+    }
     let user_id = match session_user(&session).await {
         Ok(user_id) => user_id,
         Err(response) => return response,
@@ -445,6 +457,9 @@ pub(super) async fn translate_release_detail(
     Query(query): Query<ReturnModeQuery>,
     Json(request): Json<TranslateReleaseDetailRequest>,
 ) -> Response {
+    if crate::translation_retirement::endpoint_retired() {
+        return crate::translation_retirement::retired_response();
+    }
     let user_id = match session_user(&session).await {
         Ok(user_id) => user_id,
         Err(response) => return response,
@@ -473,6 +488,9 @@ pub(super) async fn translate_release_detail_batch(
     session: Session,
     Json(request): Json<TranslateReleaseDetailBatchRequest>,
 ) -> Response {
+    if crate::translation_retirement::endpoint_retired() {
+        return crate::translation_retirement::retired_response();
+    }
     let user_id = match session_user(&session).await {
         Ok(user_id) => user_id,
         Err(response) => return response,
@@ -502,6 +520,9 @@ pub(super) async fn translate_notifications_batch(
     session: Session,
     Json(request): Json<TranslateNotificationsBatchRequest>,
 ) -> Response {
+    if crate::translation_retirement::endpoint_retired() {
+        return crate::translation_retirement::retired_response();
+    }
     let user_id = match session_user(&session).await {
         Ok(user_id) => user_id,
         Err(response) => return response,
@@ -530,6 +551,9 @@ pub(super) async fn translate_notification(
     Query(query): Query<ReturnModeQuery>,
     Json(request): Json<TranslateNotificationRequest>,
 ) -> Response {
+    if crate::translation_retirement::endpoint_retired() {
+        return crate::translation_retirement::retired_response();
+    }
     let user_id = match session_user(&session).await {
         Ok(user_id) => user_id,
         Err(response) => return response,
@@ -1810,6 +1834,9 @@ pub(crate) async fn admit_release_detail_translations(
     fallback_model: &str,
     producer_ref: &str,
 ) -> usize {
+    if crate::translation_retirement::generation_retired() {
+        return 0;
+    }
     let release_ids = deduped_release_ids(release_ids);
     if release_ids.is_empty() {
         return 0;
@@ -2448,6 +2475,9 @@ pub(crate) async fn translate_work_item_for_task(
     request_id: Option<&str>,
     source: &str,
 ) -> anyhow::Result<TaskTranslationOutcome> {
+    if crate::translation_retirement::generation_retired() {
+        return Err(anyhow!("translation capability is retired"));
+    }
     let row = sqlx::query(
         "SELECT scope_user_id, kind, variant, entity_id, status, source_blocks_json, target_slots_json FROM public.translation_work_items WHERE id = $1",
     )

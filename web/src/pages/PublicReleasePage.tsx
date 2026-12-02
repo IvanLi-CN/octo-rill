@@ -3418,12 +3418,7 @@ function truncatePublicReleaseListBody(body: string | null) {
 }
 
 function _ReleaseDetail({ detail }: { detail: ReleaseDetailResponse }) {
-	const initialLane =
-		detail.smart?.status === "ready"
-			? "smart"
-			: detail.translated?.status === "ready"
-				? "translated"
-				: "original";
+	const initialLane = detail.smart?.status === "ready" ? "smart" : "original";
 	const [selectedLane, setSelectedLane] = useState<FeedLane>(initialLane);
 	const feedItem = publicReleaseDetailToFeedItem(detail);
 
