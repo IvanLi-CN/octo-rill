@@ -3783,6 +3783,10 @@ pub(crate) struct CompletionRequest<'a> {
     pub system: &'a str,
     pub user: &'a str,
     pub max_tokens: u32,
+    /// The attempt's frozen route. `None` reads the current persisted route.
+    pub route_snapshot: Option<&'a [String]>,
+    /// Relation role for admission. Contract fallback calls use `fallback`.
+    pub role: Option<&'a str>,
 }
 
 pub(crate) async fn complete_with_audit(
@@ -3799,10 +3803,15 @@ pub(crate) async fn complete_with_audit(
         system,
         user,
         max_tokens,
+        route_snapshot,
+        role: role_override,
     } = request;
-    let models = route_models(pool, ai.model.as_str())
-        .await
-        .map_err(CompletionFailure::Provider)?;
+    let models = match route_snapshot {
+        Some(models) => models.to_vec(),
+        None => route_models(pool, ai.model.as_str())
+            .await
+            .map_err(CompletionFailure::Provider)?,
+    };
     let health = load_route_health(pool)
         .await
         .map_err(CompletionFailure::Provider)?;
@@ -3818,11 +3827,13 @@ pub(crate) async fn complete_with_audit(
     for (candidate_index, model) in candidates.into_iter().enumerate() {
         // The configured primary keeps its role even when health filtering
         // promotes another model to the first candidate position.
-        let role = if models.first() == Some(&model) {
-            "primary"
-        } else {
-            "fallback"
-        };
+        let role = role_override.unwrap_or_else(|| {
+            if models.first() == Some(&model) {
+                "primary"
+            } else {
+                "fallback"
+            }
+        });
         let fallback_count = i64::try_from(candidate_index).unwrap_or(i64::MAX);
         let mut retry_class: Option<crate::llm_contract::LlmFailureClass> = None;
         for model_attempt in 0..ROUTE_ATTEMPTS_PER_MODEL {
@@ -5384,6 +5395,8 @@ mod tests {
                     system: "system",
                     user: "user",
                     max_tokens: 64,
+                    route_snapshot: None,
+                    role: None,
                 },
                 None,
             )
