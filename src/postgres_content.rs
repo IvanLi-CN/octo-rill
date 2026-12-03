@@ -828,7 +828,7 @@ async fn execute(pool: &PgPool, http: &Client, ai_config: &AiConfig, claim: &Cla
 /// Requeue work whose worker lease expired without a terminal attempt.
 pub(crate) async fn recover_expired_leases(pool: &PgPool) -> Result<u64> {
     let rows = sqlx::query_as::<_, (String, i32)>(
-        "UPDATE public.content_work_items SET status = CASE WHEN retry_expires_at IS NOT NULL AND retry_expires_at::timestamptz <= now() THEN 'failed' ELSE 'queued' END, lease_owner = NULL, lease_expires_at = NULL, next_retry_at = CASE WHEN retry_expires_at IS NOT NULL AND retry_expires_at::timestamptz <= now() THEN NULL ELSE now() + interval '60 seconds' END, retry_expires_at = COALESCE(retry_expires_at::timestamptz, now() + interval '24 hours'), retry_after_at = now() + interval '60 seconds', updated_at = now() WHERE id IN (SELECT id FROM public.content_work_items WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at::timestamptz <= now() ORDER BY lease_expires_at::timestamptz LIMIT $1 FOR UPDATE SKIP LOCKED)"
+        "UPDATE public.content_work_items SET status = CASE WHEN retry_expires_at IS NOT NULL AND retry_expires_at::timestamptz <= now() THEN 'failed' ELSE 'queued' END, lease_owner = NULL, lease_expires_at = NULL, next_retry_at = CASE WHEN retry_expires_at IS NOT NULL AND retry_expires_at::timestamptz <= now() THEN NULL ELSE now() + interval '60 seconds' END, retry_expires_at = COALESCE(retry_expires_at::timestamptz, now() + interval '24 hours'), retry_after_at = now() + interval '60 seconds', updated_at = now() WHERE id IN (SELECT id FROM public.content_work_items WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at::timestamptz <= now() ORDER BY lease_expires_at::timestamptz LIMIT $1)"
     )
     .bind(RECOVERY_BATCH)
     .fetch_all(pool)
@@ -2392,12 +2392,6 @@ mod tests {
             .bind(GLOBAL_PROTOCOL_VERSION)
             .execute(&pool)
             .await?;
-            let debug_row: Option<(String, String, Option<String>, String)> = sqlx::query_as(
-                "SELECT status, pipeline, lease_expires_at::text, now()::text FROM public.content_work_items WHERE id = 'expired-work'",
-            )
-            .fetch_optional(&pool)
-            .await?;
-            eprintln!("expired-work debug: {debug_row:?}");
             let recovered = recover_expired_leases(&pool).await?;
             assert_eq!(recovered, 1, "the expired text-schema lease is recovered");
             let (expired_status, expired_next): (String, Option<String>) =
