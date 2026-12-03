@@ -14,7 +14,7 @@
 | Requirement | Surface | Current state |
 | --- | --- | --- |
 | `REQ-TR-001` | feed、Release 详情、公告详情、公开 Release 与侧栏 Release 详情 lane | 阶段 B 已交付：只保留 `原文 / 润色`；无翻译选项、触发、加载、错误或空态；持久化 `translated` 值收敛为 `smart`/`original` |
-| `REQ-TR-002` | sync 预热、前台请求、重试、调度准入、任务目录 | 阶段 B 已交付：翻译任务类型从任务目录与管理触发移除；仅翻译旧端点删除；通用内容接口只接受 `release_smart`、`announcement_smart`、`notification_smart`；`polish.backfill` 已从 `translation` 组重映射到 `operations` 组；共享 worker 只执行润色与日报 |
+| `REQ-TR-002` | sync 预热、前台请求、重试、调度准入、任务目录 | 阶段 B 已交付：翻译任务类型从任务目录与管理触发移除（共享润色执行器标识 `translation.generate` 例外，仅执行润色）；仅翻译旧端点删除；通用内容接口只接受 `release_smart`、`announcement_smart`、`notification_smart`；`polish.backfill` 已从 `translation` 组重映射到 `operations` 组；共享 worker 只执行润色与日报 |
 | `REQ-TR-003` | feed、详情、公开 Release、hydration、旧端点、搜索 | 阶段 B 已交付：`translated` 成员、`content=translated`、仅翻译旧端点与仅翻译 `lang` 语义已从实现和公开文档移除；旧端点返回 `404`；搜索不再返回 `translated` lane；API Key 与公开 Release 文档声明 breaking change |
 | `REQ-TR-004` | `migrations_pg/` forward migration、一次性导出、搜索投影清理 | 迁移已实现：按行删除 `pipeline='translation'` 与退役翻译 kind，保留 `*_smart` 工作/请求/尝试/审计；混合行夹具覆盖翻译归零、润色完整与重复执行安全。生产删除与一次性导出未执行，等待主人授权 |
 | `REQ-TR-005` | `/admin/jobs`、AI records、公开仓库管理、运行参数 | 阶段 B 已交付：翻译 worker board、翻译就绪/缺失计数、翻译任务类型、翻译 AI records 筛选与详情、`/api/admin/jobs/translations/*` 读写端点已删除；共享调度器、worker 并发与 `ai_model_context_limit` 保留；润色任务在任务中心按 `operations` 分组展示 |
@@ -22,7 +22,7 @@
 | `REQ-TR-007` | 润色内容回归、日报回归、公告二态 | 阶段 B 保持：润色/日报路径未改语义；公告与 Release 仍以润色承载唯一中文阅读版本，原文一键可达 |
 | `REQ-TR-008` | 两阶段发布、访问日志检查、删除授权 | 阶段 A 已交付且可回滚；阶段 B 为 forward-only。生产删除前的访问日志检查与主人授权尚未执行，因此本 PR 不触碰生产数据 |
 | `REQ-TR-009` | 词表、ADR 0027、相关 spec、公开文档与 API Key 文档 | 阶段 B 已交付：词表与 ADR 保持退役口径；API Key / 公开 Release 文档删除阶段 A 兼容承诺并声明破坏性变更；spec catalog 把无后续合同的翻译主题标为 `archived` |
-| `REQ-TR-010` | 源码/类型/任务目录/测试/数据库残留检查 | 阶段 B 已交付：生成 TypeScript 类型与任务目录不含 `translated` 字段、lane 或翻译任务类型；活路径残留仅限迁移、退役墓碑、退役测试与文档；允许清单与验证命令见下 |
+| `REQ-TR-010` | 源码/类型/任务目录/测试/数据库残留检查 | 阶段 B 已交付：生成 TypeScript 类型与任务目录不含 `translated` 字段、lane 或翻译执行任务类型；共享润色执行器标识 `translation.generate` 仅作为允许的运行时命名保留；活路径残留仅限迁移、退役墓碑、退役测试与文档；允许清单与验证命令见下 |
 
 ## Verification Commands
 
