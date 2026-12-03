@@ -13,7 +13,7 @@
 | Requirement | Surface | Current state |
 | --- | --- | --- |
 | `REQ-TR-001` | feed、Release 详情、公告详情、公开 Release 与侧栏 Release 详情 lane | 阶段 A 已交付：只保留 `原文 / 润色`；持久化 `translated` 收敛到 `smart`/`original` |
-| `REQ-TR-002` | sync 预热、前台请求、重试、调度准入、任务目录 | 阶段 A 已交付：旧端点与翻译 kind `410`；sync/worker/retry/resolve 不再创建翻译工作；共享 worker 跳过 `pipeline='translation'`；`*_smart` 走润色执行 |
+| `REQ-TR-002` | sync 预热、前台请求、重试、调度准入、任务目录 | 阶段 A 已交付：旧端点与翻译 kind `410`；sync/worker/retry/resolve 不再创建翻译工作；共享 worker 跳过 `pipeline='translation'`；`*_smart` 走润色执行；任务目录中的翻译专属类型待阶段 B 按 `REQ-TR-010` 移除 |
 | `REQ-TR-003` | feed、详情、公开 Release、hydration、旧端点 | 阶段 A 已交付：`translated` 恒为 `null`；`content=translated` 返回空翻译；翻译旧端点 `410`；搜索 `translated` 命中回落原文 lane |
 | `REQ-TR-004` | `migrations_pg/` forward migration、一次性导出、搜索投影清理 | 阶段 B 未开始；删除范围为混合表内的翻译行，保留 smart 工作/请求/尝试/审计；包含 `announcement_summary` 与 legacy `llm_calls` 翻译审计 |
 | `REQ-TR-005` | `/admin/jobs`、AI records、公开仓库管理、运行参数 | 阶段 A 未完成：管理端翻译面板、计数与筛选仍待后续 PR 退役 |
@@ -42,9 +42,11 @@
 - `src/postgres_content.rs`：共享 worker 的 `pipeline <> 'translation'` 退役过滤。
 - `src/translation_admin_types.rs`、`src/translation_error.rs`、`src/translation_runtime.rs`、`src/translation_types.rs`：共享或历史翻译命名模块。
 - `src/api.rs`、`src/translations.rs`、`src/content_processing.rs`、`src/sync.rs`、`src/search.rs`、`src/postgres_content_overlay.rs`：历史翻译生成/读取、搜索 lane 与共享内容处理兼容命名。
+- `src/admin_job_groups.rs`、`src/postgres_admin_jobs.rs`、`src/postgres_scheduler.rs`、`src/postgres_repo_release_worker.rs`、`src/jobs.rs`：翻译任务类型/分组、任务目录投影、调度 lane 与 sync admission 命名。
 - `scripts/pg_seed_*_test.py`、`scripts/pg_seed_suite.sh`：已退役翻译 HTTP suite 与兼容断言。
 - `web/e2e/*`、`web/src/**/*.stories.tsx`：阶段 A 的退役测试与历史 fixture。
 - `web/src/feed/laneOptions.ts`、`web/src/sidebar/ReleaseDetailCard.tsx`、`web/src/dashboard/AnnouncementDetailPage.tsx`、`web/src/pages/Dashboard.tsx`：持久化 lane 收敛与 `useAutoTranslate` 兼容代码。
+- `web/src/api.ts`、`web/src/feed/FeedItemCard.tsx`、`web/src/feed/useAutoTranslate.tsx`、`web/src/pages/PublicReleasePage.tsx`、`web/src/admin/*`：翻译类型、lane 读取、自动翻译与任务目录 UI 兼容。
 - `migrations_pg/` 与 `docs/`：历史 schema、spec、ADR 与公开文档说明。
 
 ## Rollout Facts

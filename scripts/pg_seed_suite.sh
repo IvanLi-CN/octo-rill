@@ -19,14 +19,8 @@ port="$PORT_BASE"
 failed=()
 passed=()
 skipped=()
-retired=()
 for test in scripts/pg_seed_*_test.py; do
   name="$(basename "$test" .py)"
-  if [[ " ${retired[*]} " == *" $name "* ]]; then
-    skipped+=("$name")
-    port=$((port + 1))
-    continue
-  fi
   args=(--admin-url "$PG_ADMIN_URL")
   if [ "$name" = pg_seed_import_test ]; then
     if [ -z "$PG_SEED_SCHEMA_SOURCE" ]; then
@@ -55,8 +49,6 @@ for name in "${skipped[@]:-}"; do
   fi
   if [ "$name" = pg_seed_import_test ]; then
     printf 'skipped suite: %s (PG_SEED_SCHEMA_SOURCE unset)\n' "$name"
-  else
-    printf 'skipped suite: %s (translation HTTP contract retired in stage A)\n' "$name"
   fi
 done
 printf 'suites failed: %d\n' "${#failed[@]}"

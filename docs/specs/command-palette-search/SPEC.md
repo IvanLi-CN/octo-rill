@@ -7,7 +7,7 @@
 ## Context and Scope
 
 - Context: 已登录用户需要在阅读工作区中快速找到本地缓存内容并执行常用工作区操作，同时在桌面、窄屏和头像菜单回退之间保持同一入口与阅读语义。
-- In scope: 本地缓存搜索文档、原文/翻译/润色合并结果、搜索筛选语法、可见性、用户级搜索配额、`GET /api/search`、响应式入口、命令面板、受控 actions 及结果深链。
+- In scope: 本地缓存搜索文档、原文/润色合并结果、搜索筛选语法、可见性、用户级搜索配额、`GET /api/search`、响应式入口、命令面板、受控 actions 及结果深链。
 - Out of scope: GitHub 全网搜索、GitHub 原生通知管理、完整 GitHub 客户端工作流、搜索历史持久化、无限结果分页、PAT 或 Reaction 写入、公开 Release 发布切换、管理员运行时配置以及任务调度或取消。
 
 ## Terms and Interfaces
@@ -112,7 +112,7 @@
 - 服务 MUST 在 TCP listener 绑定后通过可中断的后台 worker 分阶段建立本地投影。每个 `Background` SQLite 事务最多处理 25 个源 rowid，并提交阶段游标，使重启后可以继续且重复执行保持幂等。事务提交后必须给前台 writer 优先机会，后台连续批次间至少等待 10 ms。
 - FTS MUST 作为可重建缓存维护：FTS corpus 的 document identity MUST 通过本地 mapping table 映射到 FTS rowid，source、lane 和 metadata 维护 MUST 使用 document-specific rowid point update，不得按 `doc_id` 对 FTS corpus 做全表扫描；兼容的旧 FTS 名称可以保留为 point-update view。
 - 新 FTS corpus 在迁移后 MUST 允许为空；索引状态未达到 `ready`，或 repository metadata backfill queue 非空时，搜索 MUST 使用相同授权谓词约束下的 `LIKE` 回退，并通过当前用户的 visible-repository metadata 保持 repository rename、owner 和 canonical target 的可见性。对于 release，查询 MUST 使用当前用户对应 repo 的最新可见 metadata，不得从其他用户的 metadata 行选择名称；current metadata 为空或缺少 canonical target path 时 MUST NOT 回退到旧的 `search_documents` repository、owner、target path 或 target URL projection，canonical target 不可由当前 metadata 解析时必须省略，服务不得为了完成迁移同步重建整个 corpus。
-- repository visibility/identity/metadata 变化 MUST 进入可去重的 metadata queue；source deletion 也 MUST enqueue the affected repo，且每次新的 metadata event MUST 将该 repo 的 release rowid cursor 重置为 0；每个 `Background` SQLite 事务最多刷新 25 个 release projection rows。队列必须在进程重启、低磁盘暂停和前台 writer 竞争后继续处理；worker 在每个完成的 batch 后让出执行权，并在 ready 后继续轮询新队列。历史 source phase MUST 使用稳定的 `rowid > cursor ORDER BY rowid LIMIT 25` 访问路径，并为 repository-id 与 translation-lane lookup 提供可命中的 SQLite indexes。
+- repository visibility/identity/metadata 变化 MUST 进入可去重的 metadata queue；source deletion 也 MUST enqueue the affected repo，且每次新的 metadata event MUST 将该 repo 的 release rowid cursor 重置为 0；每个 `Background` SQLite 事务最多刷新 25 个 release projection rows。队列必须在进程重启、低磁盘暂停和前台 writer 竞争后继续处理；worker 在每个完成的 batch 后让出执行权，并在 ready 后继续轮询新队列。历史 source phase MUST 使用稳定的 `rowid > cursor ORDER BY rowid LIMIT 25` 访问路径，并为 repository-id 与 smart-lane lookup 提供可命中的 SQLite indexes。
 - worker MUST 在写入前检查数据库目录的 `statvfs` 可用空间；低于 `OCTORILL_SEARCH_INDEX_MIN_FREE_BYTES`（默认 20 GiB）时暂停并将搜索状态标记为 `paused_low_disk`，不得继续写入 FTS/WAL。低磁盘状态只在状态转换时写入；暂停和恢复的结构化日志必须包含观测空闲字节数与配置水位。索引状态 MUST 以 `building`、`ready`、`paused_low_disk` 或 `failed` 出现在搜索响应中。
 - 如果任意 backfill batch 失败，worker MUST 在记录失败前显式 rollback 当前 writer transaction，保留 phase/cursor，并将状态置为 `failed`；`failed` 是终态，worker MUST 停止且不得对同一 cursor 自动进行 5 秒重试。失败必须通过结构化日志和 `index_status = failed` 可见。
 - realtime content projection 如果基础 `search_documents` 尚未物化，MUST 将其识别为预期 deferred dependency，并在同一个 apply transaction 内清除 projection lease、写入固定 `missing_search_document` 的 `last_error` 和既有 retry schedule 后提交；不得先 rollback 再以第二个 writer transaction 记录该预期状态。真实 SQL、unsupported resource 或其他状态错误仍 MUST rollback，并复用既有 bounded recovery、`search_projection_outbox_failed` 和 terminal reactivation 机制。
@@ -172,9 +172,9 @@
 
 ### VER-CPS-009
 
-- Method: real-schema release backfill fixture with 26 source rows, forced projection failure, explicit resume, foreground writer follow-up, and `EXPLAIN QUERY PLAN` checks for visible repository and translation-lane lookups.
+- Method: real-schema release backfill fixture with 26 source rows, forced projection failure, explicit resume, foreground writer follow-up, and `EXPLAIN QUERY PLAN` checks for visible repository and smart-lane lookups.
 - covers: `REQ-CPS-013`
-- Pass condition: the first release batch projects exactly 25 rows and persists cursor 25, the next batch projects the remaining row and persists cursor 26, a failed batch leaves source projection/cursor unchanged and records `failed` only after rollback, foreground writes succeed immediately afterward, explicit resume restarts at the persisted cursor, and the repository/translation plans use the dedicated indexes.
+- Pass condition: the first release batch projects exactly 25 rows and persists cursor 25, the next batch projects the remaining row and persists cursor 26, a failed batch leaves source projection/cursor unchanged and records `failed` only after rollback, foreground writes succeed immediately afterward, explicit resume restarts at the persisted cursor, and the repository/smart plans use the dedicated indexes.
 
 ### VER-CPS-010
 

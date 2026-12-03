@@ -5487,7 +5487,7 @@ async fn submit_translation_request(
     {
         return crate::translation_retirement::retired_json();
     }
-    let Some(item) = request
+    let Some(mut item) = request
         .item
         .or_else(|| request.items.and_then(|mut items| items.pop()))
     else {
@@ -5496,8 +5496,9 @@ async fn submit_translation_request(
             axum::Json(json!({"code": "translation_item_required"})),
         );
     };
+    item.kind = item.kind.trim().to_owned();
     if !matches!(
-        item.kind.trim(),
+        item.kind.as_str(),
         "release_smart" | "announcement_smart" | "notification_smart"
     ) {
         return (

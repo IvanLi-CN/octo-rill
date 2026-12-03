@@ -44,13 +44,15 @@
 
 ### Goals
 
+> 以下翻译专属目标为历史设计记录；阶段 A 已停止翻译请求/批次。共享调度、尝试审计、采集记录与润色目标继续有效。
+
 - 新建统一翻译调度器，接收单条或多条翻译需求并按 `max_wait_ms` + token 窗口统一组批。
 - 翻译工作从 `job_tasks` 域中剥离，形成独立的 requests / work items / batches 领域模型；request 单条结果契约由后续 `translation-request-single-record` 继续收口。
 - 提供统一生产者 API，支持 `async` / `wait` / `stream` 三种交付方式。
 - 支持同一批次内混合 `release_summary`、`release_detail`、`notification`，并与后续单-request 合同兼容。
-- 在 `/admin/jobs` 新增“翻译调度”标签页，提供调度状态、请求视图、批次视图与 LLM 调用追链。
+- “翻译调度”标签页、请求视图与批次视图随翻译退役删除；采集记录、尝试审计与 LLM 调用追链保留。
 - 管理员可按发布记录查询追加式尝试事件，审计首次执行、自动恢复、手动重试及其关联批次和 LLM 调用。
-- 管理员可在“内容处理”中按 Release、公告和日报查看采集记录；列表按时间筛选并分页，详情提供对应翻译或润色的尝试历史与下钻链接。
+- 管理员可在“内容处理”中按 Release、公告和日报查看采集记录；列表按时间筛选并分页，详情提供对应润色的尝试历史与下钻链接。
 - Release 润色的所有生产者只提交调度请求，调度器是唯一可执行模型调用或写入终态润色缓存的所有者。
 - 停止为新的翻译工作创建 `translate.release*` / `translate.notification` 类 `job_tasks`。
 
@@ -91,6 +93,8 @@
 
 ## 验收标准（Acceptance Criteria）
 
+> 翻译专属的单条/批量翻译、`translation_batch` 与翻译 request 扇出验收随翻译退役失效；润色、尝试审计、采集记录与输出契约验收继续有效。
+
 - Given 生产者提交单条或多条翻译需求
   When 请求进入统一调度器
   Then 服务端创建独立 `translation_request`，并将每个 item 归并到去重 `work_item` 或缓存结果。
@@ -107,7 +111,7 @@
   When `item.max_wait_ms` 预算耗尽且所属 work item 仍未终态
   Then 请求方收到当前 request 的单结果快照，`result.status` 允许保持 `queued` 或 `running`，而不是继续同步阻塞到批次终态。
 
-- Given 翻译或润色 work item 遇到可恢复的空内容、限流或瞬态上游错误
+- Given 润色 work item 遇到可恢复的空内容、限流或瞬态上游错误
   When 错误被判定为结构化可恢复失败
   Then 调度器必须先持久化真实 `error` 状态、失败分类、尝试历史与下一次恢复时间；到期恢复器再将 request 与 work item 重新置为 `queued`。
 
@@ -125,7 +129,7 @@
 
 - Given 管理员打开“内容处理”
   When 选择 Release、公告或日报并保留默认时间范围
-  Then 分页列表按 Release 来源时间 `COALESCE(published_at, created_at, updated_at)`、公告聚合 `occurred_at` 或日报 `created_at` 显示最近 24 小时内的该类采集记录；即使 `detected_at` 为空也不得遗漏，并将其显示为“未知”；每行展示该类型需要区分记录的基础信息、发现时间，以及翻译或润色的总尝试次数、开始、上次尝试和完成时间。总尝试次数包含首次执行，尚未开始为 `0` 次；历史证据无法确定次数或时间时显示“未知”。
+  Then 分页列表按 Release 来源时间 `COALESCE(published_at, created_at, updated_at)`、公告聚合 `occurred_at` 或日报 `created_at` 显示最近 24 小时内的该类采集记录；即使 `detected_at` 为空也不得遗漏，并将其显示为“未知”；每行展示该类型需要区分记录的基础信息、发现时间，以及润色的总尝试次数、开始、上次尝试和完成时间。总尝试次数包含首次执行，尚未开始为 `0` 次；历史证据无法确定次数或时间时显示“未知”。
 
 - Given 管理员设置总尝试次数范围
   When 范围为 `0..10` 的闭区间或省略上限
@@ -137,7 +141,7 @@
 
 - Given 模型返回内容但 Release 润色输出未通过 JSON 或 schema 校验
   When 内容处理尝试完成
-  Then 模型调用记录 provider 成功，尝试记录输出契约失败与稳定错误代码；二者不得被合并为泛化的“翻译失败”。
+  Then 模型调用记录 provider 成功，尝试记录输出契约失败与稳定错误代码；二者不得被合并为泛化的“内容处理失败”。
 
 - Given 批次包含多个 work item 或润色结果复用了已有证据
   When 管理员查看某个处理尝试

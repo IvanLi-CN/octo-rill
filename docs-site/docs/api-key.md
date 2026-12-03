@@ -258,7 +258,7 @@ Query：
 
 `BriefGenerateResponse` 字段：`id`、`date`、`window_start`、`window_end`、`effective_time_zone`、`effective_local_boundary`、`release_count`、`release_ids`、`content_markdown`。
 
-任务 SSE 可通过 `GET /api/tasks/{task_id}/events` 读取。这个接口同样支持 API Key，适合配合 `return_mode=task_id` 使用。
+任务 SSE 可通过 `GET /api/tasks/{task_id}/events` 读取。这个接口同样支持 API Key；配合 `POST /api/translate/requests` 的 `mode=async` 返回的 `task_id` 使用。
 
 ## 内容处理接口（翻译已退役）
 

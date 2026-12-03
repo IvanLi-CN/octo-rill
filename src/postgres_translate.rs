@@ -2523,6 +2523,7 @@ pub(crate) async fn translate_work_item_for_task(
     }
     let user_id: String = row.try_get("scope_user_id")?;
     let work_kind: String = row.try_get("kind")?;
+    let work_kind = work_kind.trim().to_owned();
     if crate::translation_retirement::is_retired_kind(work_kind.as_str()) {
         return Err(anyhow!("translation capability is retired"));
     }
@@ -2544,7 +2545,7 @@ pub(crate) async fn translate_work_item_for_task(
     let (request_id, request_kind) = match request_row {
         Some(row) => (
             Some(row.try_get::<String, _>("id")?),
-            Some(row.try_get::<String, _>("kind")?),
+            Some(row.try_get::<String, _>("kind")?.trim().to_owned()),
         ),
         None => (None, None),
     };
@@ -2902,12 +2903,25 @@ async fn run_polish(
         )
         .await?;
     let (title, summary) = parse_json_translation(&raw);
-    let title = wants_title.then_some(title).flatten();
-    let summary = wants_body.then_some(summary).flatten();
-    if title.is_none() && summary.is_none() {
+    let title = title
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let summary = summary
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let source_has_body = target
+        .source_blocks
+        .iter()
+        .any(|block| block.slot == "body_markdown" && !block.text.trim().is_empty());
+    let title_missing = wants_title && title.is_none();
+    let body_missing = wants_body && source_has_body && summary.is_none();
+    if title_missing || body_missing || (title.is_none() && summary.is_none()) {
         return Err(LlmFailure::empty_content());
     }
-    Ok((title, summary))
+    Ok((
+        wants_title.then_some(title).flatten(),
+        wants_body.then_some(summary).flatten(),
+    ))
 }
 
 async fn run_translation(

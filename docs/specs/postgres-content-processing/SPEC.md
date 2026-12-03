@@ -7,7 +7,7 @@
 ## Context and Scope
 
 - Context: 全局翻译与润色流水线（`content_processing`）目前只有 SQLite 写入实现。PostgreSQL 运行时切换后，读路径已经从 `content_current_result_projections` 取内容，但没有任何生产者继续写入工作项、尝试事件和结果投影，导致切换后的内容面停更。
-- In scope: PostgreSQL 原生的全局内容 admission、claim/lease、provider 调用、输出契约、结果投影发布、失败恢复、调度接线与自动生产入口；覆盖 Release 翻译、Release 润色/阅读、公告与通知的翻译/润色。Release 与公告读侧沿用 `postgres_content_overlay` 的投影；通知当前走翻译请求/读取链路而不是该 overlay，其读取适配属于本主题范围。
+- In scope: PostgreSQL 原生的全局内容 admission、claim/lease、provider 调用、输出契约、结果投影发布、失败恢复、调度接线与自动生产入口；覆盖 Release 润色/阅读、公告与通知的润色。Release 与公告读侧沿用 `postgres_content_overlay` 的投影；翻译 pipeline 与通知翻译读取随退役删除。
 - Out of scope: 修改既有 prompt 与输出字段契约；日报生成；重新设计管理端读模型；SQLite 历史数据回填。
 - 删除退役 SQLite 运行时代码、schema 收敛与共用核心抽取由 [`../sqlite-runtime-retirement/SPEC.md`](../sqlite-runtime-retirement/SPEC.md) 拥有；本主题只拥有功能等价与读侧真实状态。
 
@@ -58,10 +58,10 @@
 
 ### REQ-PGCP-006
 
-- Exactly one writer MUST own global content projections after cutover; the runtime MUST NOT double-write SQLite and PostgreSQL, and legacy `translation.generate` auto-enqueue MUST be retired only after the covered pipelines publish equivalents.
+- Exactly one writer MUST own global content projections after cutover; the runtime MUST NOT double-write SQLite and PostgreSQL. Legacy translation auto-enqueue MUST be retired; `translation.generate` remains only for stage-A smart/polish delivery and MUST NOT create translation work.
 - Inputs: `content_processing_control` 模式与部署迁移。
 - Outputs: 单一写入者、无重复投影、可审计的回滚边界。
-- This requirement amends [`REQ-PGR-009`](../postgresql-runtime/SPEC.md) for the covered pipelines: after equivalence is proven, `translation.generate` auto-enqueue is retired instead of continuing beside the global runtime. Until then both paths remain, and no pipeline may double-publish a projection.
+- This requirement amends [`REQ-PGR-009`](../postgresql-runtime/SPEC.md) for the covered pipelines: legacy translation auto-enqueue is retired instead of continuing beside the global runtime. `translation.generate` is retained only as the stage-A smart/polish delivery task; no pipeline may double-publish a projection.
 
 ### REQ-PGCP-007
 
@@ -147,7 +147,7 @@
 
 - Method: 在切换窗口内同时观察 SQLite 写入者状态、PostgreSQL 投影发布与自动入队来源。
 - covers: `REQ-PGCP-006`, `REQ-PGR-009`
-- Pass condition: 同一身份只有 PostgreSQL 写入者发布投影，legacy `translation.generate` 自动入队在覆盖后停止且没有双写。
+- Pass condition: 同一身份只有 PostgreSQL 写入者发布投影，legacy translation 自动入队停止，`translation.generate` 仅服务 smart/polish 且没有双写。
 
 ### VER-PGCP-008
 
