@@ -1,15 +1,17 @@
-import { createLazyFileRoute, getRouteApi } from "@tanstack/react-router";
+import { createLazyFileRoute, Navigate } from "@tanstack/react-router";
 
-import { AdminJobsRoutePage } from "./-helpers";
-
-const routeApi = getRouteApi("/admin/jobs/translations");
+import { validateAdminJobsSearch } from "@/admin/jobsRouteState";
 
 export const Route = createLazyFileRoute("/admin/jobs/translations")({
 	component: AdminJobsTranslationsRouteComponent,
 });
 
 function AdminJobsTranslationsRouteComponent() {
-	const search = routeApi.useSearch();
-
-	return <AdminJobsRoutePage primaryTab="translations" search={search} />;
+	return (
+		<Navigate
+			to="/admin/jobs/ai-records"
+			search={validateAdminJobsSearch({})}
+			replace
+		/>
+	);
 }

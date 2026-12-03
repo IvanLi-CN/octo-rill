@@ -91,10 +91,7 @@ function statusText(value: string | null | undefined) {
 
 function cellLabel(cell: AdminCollectionActivityCell) {
 	const repository = cell.repository ? `${cell.repository}，` : "";
-	const translation = cell.translation_status
-		? `，翻译 ${statusText(cell.translation_status)}`
-		: "";
-	return `${cell.title}，${repository}来源时间 ${formatTime(cell.source_time)}，综合状态 ${STATUS_LABELS[cell.composite_status]}${translation}，润色 ${statusText(cell.polish_status)}`;
+	return `${cell.title}，${repository}来源时间 ${formatTime(cell.source_time)}，综合状态 ${STATUS_LABELS[cell.composite_status]}，润色 ${statusText(cell.polish_status)}`;
 }
 
 function StatusLegend({ neutralCount }: { neutralCount: number }) {
@@ -189,7 +186,7 @@ function makeGridModel(
 							cell.repository ? cell.repository : "无仓库",
 							`来源时间 ${formatTime(cell.source_time)}`,
 							`综合状态 ${STATUS_LABELS[cell.composite_status]}`,
-							`翻译 ${statusText(cell.translation_status)} · 润色 ${statusText(cell.polish_status)}`,
+							`润色 ${statusText(cell.polish_status)}`,
 						],
 					},
 				}),

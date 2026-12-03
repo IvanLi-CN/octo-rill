@@ -50,13 +50,12 @@ const DATETIME_FORMATTER = new Intl.DateTimeFormat(undefined, {
 });
 
 const TASK_COLORS = {
-	翻译: "#3b82f6",
 	同步: "#6366f1",
 	日报: "#10b981",
 	运维: "#f59e0b",
 } as const;
 
-const TASK_GROUPS = ["translation", "sync", "briefs", "operations"] as const;
+const TASK_GROUPS = ["sync", "briefs", "operations"] as const;
 
 const STATUS_COLORS = {
 	queued: "#f59e0b",
@@ -489,12 +488,9 @@ export function AdminDashboard() {
 		() =>
 			(data?.trend_points ?? []).map((item) => ({
 				label: item.label,
-				翻译: item.translations_total,
 				同步: item.sync_total,
 				日报: item.briefs_total,
 				运维: item.operations_total,
-				翻译部分成功: item.translations_partial,
-				翻译业务失败: item.translations_business_failed,
 				同步部分成功: item.sync_partial,
 				同步业务失败: item.sync_business_failed,
 				日报部分成功: item.briefs_partial,
@@ -588,8 +584,7 @@ export function AdminDashboard() {
 						<div>
 							<CardTitle>运营总览</CardTitle>
 							<CardDescription>
-								展示用户规模、今日活跃与翻译 / 同步 / 日报 /
-								运维四条链路的关键指标。
+								展示用户规模、今日活跃与同步 / 日报 / 运维三条链路的关键指标。
 							</CardDescription>
 						</div>
 						<div className="flex flex-wrap items-center gap-2">
@@ -1010,13 +1005,6 @@ export function AdminDashboard() {
 						<CardContent className="space-y-3">
 							<div className="grid gap-3">
 								<TaskLaneCard
-									label="翻译"
-									value={data?.summary.ongoing_by_task.translations ?? 0}
-									description="发布翻译批任务"
-									borderClass="border-l-sky-500"
-									dotClass="bg-sky-500"
-								/>
-								<TaskLaneCard
 									label="同步"
 									value={data?.summary.ongoing_by_task.sync ?? 0}
 									description="星标、Release 与通知同步"
@@ -1181,12 +1169,6 @@ export function AdminDashboard() {
 							<TrendSnapshotStrip
 								items={[
 									{
-										label: "翻译",
-										value: formatCount(latestTrendPoint?.translations_total),
-										description: `部分成功 ${formatCount(latestTrendPoint?.translations_partial)} · 业务失败 ${formatCount(latestTrendPoint?.translations_business_failed)}`,
-										dotClass: "bg-sky-500",
-									},
-									{
 										label: "同步",
 										value: formatCount(latestTrendPoint?.sync_total),
 										description: `部分成功 ${formatCount(latestTrendPoint?.sync_partial)} · 业务失败 ${formatCount(latestTrendPoint?.sync_business_failed)}`,
@@ -1213,24 +1195,6 @@ export function AdminDashboard() {
 								<ResponsiveContainer width="100%" height="100%">
 									<AreaChart data={trendChartData}>
 										<defs>
-											<linearGradient
-												id="admin-dashboard-translate"
-												x1="0"
-												y1="0"
-												x2="0"
-												y2="1"
-											>
-												<stop
-													offset="5%"
-													stopColor={TASK_COLORS.翻译}
-													stopOpacity={0.24}
-												/>
-												<stop
-													offset="95%"
-													stopColor={TASK_COLORS.翻译}
-													stopOpacity={0}
-												/>
-											</linearGradient>
 											<linearGradient
 												id="admin-dashboard-sync"
 												x1="0"
@@ -1305,14 +1269,6 @@ export function AdminDashboard() {
 											tick={{ fill: "#78716c", fontSize: 12 }}
 										/>
 										<Tooltip content={<ChartTooltip />} />
-										<Area
-											type="monotone"
-											dataKey="翻译"
-											stroke={TASK_COLORS.翻译}
-											fill="url(#admin-dashboard-translate)"
-											strokeWidth={2}
-											isAnimationActive={false}
-										/>
 										<Area
 											type="monotone"
 											dataKey="同步"
