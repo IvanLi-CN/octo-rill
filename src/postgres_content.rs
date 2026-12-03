@@ -785,13 +785,20 @@ async fn publish_failure(
     } else {
         "failed"
     };
+    // A terminal failure keeps the documented manual-retry cooldown. Retryable
+    // failures already carry their scheduled backoff in `next_retry_at`.
+    let retry_after = if status == "failed" {
+        Some(now + chrono::Duration::seconds(POLISH_RETRY_COOLDOWN_SECS))
+    } else {
+        next_retry
+    };
     sqlx::query(
         "UPDATE public.content_work_items SET status = $2, failure_class = $3, next_retry_at = $4, retry_expires_at = COALESCE(retry_expires_at::timestamptz, $5), retry_after_at = $4, finished_at = $6, lease_owner = NULL, lease_expires_at = NULL, updated_at = $6 WHERE id = $1",
     )
     .bind(&work.id)
     .bind(status)
     .bind(&failure.class)
-    .bind(next_retry)
+    .bind(retry_after)
     .bind(retry_expires)
     .bind(now)
     .execute(&mut *tx)
@@ -1986,12 +1993,16 @@ pub(crate) async fn admit_announcement_smart_work(
     Ok(true)
 }
 
+/// Five-minute cooldown shared with the SQLite manual-retry contract.
+const POLISH_RETRY_COOLDOWN_SECS: i64 = 5 * 60;
+
 /// Requeue one terminal failed polishing item for an explicit caller retry.
 ///
 /// `retry_on_error` is the caller's manual retry signal. Only the exact failed
 /// identity is reopened; `superseded`/`cancelled` stay strict terminals per
-/// ADR 0015. The reset mirrors the quota requeue so the next claim looks like a
-/// normal retry and the worker owns the new attempt.
+/// ADR 0015. A terminal failure observes the five-minute cooldown stamped by
+/// `complete_content_failure`; the reset clears it so the next claim looks like
+/// a normal retry and the worker owns the new attempt.
 pub(crate) async fn retry_polishing_work(
     pool: &PgPool,
     canonical_resource_type: &str,
@@ -2001,7 +2012,7 @@ pub(crate) async fn retry_polishing_work(
 ) -> Result<bool> {
     let mut tx = pool.begin().await?;
     let work_item_id = sqlx::query_scalar::<_, String>(
-        "SELECT id FROM public.content_work_items WHERE canonical_resource_type = $1 AND canonical_resource_id = $2 AND pipeline = 'polishing' AND variant = $3 AND target_lang = $4 AND protocol_version = $5 AND source_hash = $6 AND status = 'failed' ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE",
+        "SELECT id FROM public.content_work_items WHERE canonical_resource_type = $1 AND canonical_resource_id = $2 AND pipeline = 'polishing' AND variant = $3 AND target_lang = $4 AND protocol_version = $5 AND source_hash = $6 AND status = 'failed' AND (retry_after_at IS NULL OR retry_after_at::timestamptz <= now()) ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE",
     )
     .bind(canonical_resource_type)
     .bind(canonical_resource_id)
@@ -3403,7 +3414,7 @@ mod tests {
             .fetch_one(&pool)
             .await?;
             sqlx::query(
-                "UPDATE public.content_work_items SET status = 'failed', failure_class = 'rate_limited' WHERE id = $1",
+                "UPDATE public.content_work_items SET status = 'failed', failure_class = 'rate_limited', retry_after_at = now() + interval '5 minutes' WHERE id = $1",
             )
             .bind(&work_item_id)
             .execute(&pool)
@@ -3426,7 +3437,18 @@ mod tests {
             assert_eq!(failure.error_summary.as_deref(), Some("上游请求被限流"));
 
             assert!(
-                retry_polishing_work(&pool, "release", "42", variant, &second_hash).await?
+                !retry_polishing_work(&pool, "release", "42", variant, &second_hash).await?,
+                "an explicit retry inside the cooldown is rejected"
+            );
+            sqlx::query(
+                "UPDATE public.content_work_items SET retry_after_at = now() - interval '1 second' WHERE id = $1",
+            )
+            .bind(&work_item_id)
+            .execute(&pool)
+            .await?;
+            assert!(
+                retry_polishing_work(&pool, "release", "42", variant, &second_hash).await?,
+                "the retry is accepted once the cooldown elapses"
             );
             let retried = crate::postgres_content_overlay::read_polishing_state(
                 &pool, overlay, "release", "42", variant, &second_hash,

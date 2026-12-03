@@ -1646,6 +1646,12 @@ pub(crate) async fn load_announcement_smart_source(
         discussion_number,
     )
     .await?;
+    // The feed row is the caller's authorization to polish this discussion.
+    // A live GitHub read alone must not create global work for a discussion the
+    // user's feed never admitted.
+    let Some(cached) = cached else {
+        return Ok(None);
+    };
     let resolved = match fetch_live_announcement_detail_for_user(
         state,
         user_id,
@@ -1661,22 +1667,14 @@ pub(crate) async fn load_announcement_smart_source(
             title: source.title,
             body: source.body,
         }),
-        Ok(None) => cached,
-        Err(error) if cached.is_some() => {
+        Ok(None) => Some(cached),
+        Err(error) => {
             warn!(
                 %error,
                 discussion_key,
                 "announcement polish live source failed; using the cached row"
             );
-            cached
-        }
-        Err(error) => {
-            warn!(
-                %error,
-                discussion_key,
-                "announcement polish source is unavailable"
-            );
-            None
+            Some(cached)
         }
     };
     store_announcement_smart_source(user_id, &cache_key, resolved.clone());

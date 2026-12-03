@@ -6366,8 +6366,8 @@ async fn resolve_announcement_smart_item(
 /// Read-only snapshot for a kind this runtime does not generate on demand.
 ///
 /// A request id supplied by the caller is reported with the row's current
-/// status; without one the item is `disabled` so the reader falls back to the
-/// original text instead of showing a failure.
+/// status; without one the item stays `missing` so the reader keeps the
+/// original text instead of claiming AI translation is unavailable.
 async fn legacy_translation_item(
     pool: &sqlx::PgPool,
     user_id: &str,
@@ -6375,7 +6375,6 @@ async fn legacy_translation_item(
     request_ids: &std::collections::HashMap<String, String>,
 ) -> Result<Value, crate::error::ApiError> {
     let mut out = base_translation_item(item);
-    out["status"] = json!("disabled");
     let Some(request_id) = request_ids.get(item.producer_ref.as_str()) else {
         return Ok(out);
     };
