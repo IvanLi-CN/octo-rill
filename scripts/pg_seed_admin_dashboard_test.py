@@ -255,7 +255,7 @@ def main():
             check('llm.top_reason', body['llm_health']['top_failure_reasons'],
                   [{'label': '429 rate limit', 'count': 2}])
             check('llm.top_sources', body['llm_health']['top_failure_sources'],
-                  [{'label': 'summary', 'count': 1}, {'label': 'polish', 'count': 1}])
+                  [{'label': 'polish', 'count': 1}, {'label': 'summary', 'count': 1}])
             check('llm.last_failure_at_present', isinstance(body['llm_health']['last_failure_at'], str), True)
 
             check('window_meta.selected', body['window_meta']['selected_window'], '7d')
