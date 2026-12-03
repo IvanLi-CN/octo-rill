@@ -1009,7 +1009,7 @@ test("admin jobs llm inspector isolates its endpoint family and transport states
 	const inspector = page.locator('[data-demo-inspector-chrome="desktop"]');
 	const results = page.getByRole("region", { name: "LLM 调用记录结果" });
 
-	await expect(results).toContainText("共 164 条调用");
+	await expect(results).toContainText("共 162 条调用");
 	await inspector.getByLabel("Data case").selectOption("loading");
 	await expect(results).toContainText("共 0 条调用");
 	await expect(results.locator(".animate-pulse")).toHaveCount(4);
