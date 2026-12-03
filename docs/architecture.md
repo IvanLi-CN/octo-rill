@@ -25,7 +25,7 @@ OctoRill 当前由 4 个长期维护面组成：
 - GitHub / LinuxDO OAuth 回调
 - Passkey challenge 与验证
 - GitHub 数据同步与派生视图
-- 内容处理请求、批次执行与日报生成；翻译阶段 A 已停止生成
+- 内容处理请求、批次执行与日报生成；翻译已退役，内容处理只服务润色
 - 管理员运行时配置与后台任务观测
 - 容器 stdout 结构化日志、request-id 贯通与运行期排障入口
 - 独立、默认关闭的 Prometheus/OpenMetrics exporter；Grafana、固定查询 CLI 与监控 Compose 位于 `ops/observability/`
@@ -100,7 +100,7 @@ Rust 源码质量独立于服务业务测试，由 `scripts/check-rust-source-qu
 - `src/github.rs`：GitHub API 访问与上游数据转换
 - `src/sync.rs`：同步流程、可见范围与相关派生
 - `src/briefs.rs`：日报窗口、brief 内容组织与落库
-- `src/translations.rs`：历史内容处理兼容层（翻译阶段 A 已停止生成）
+- `src/translations.rs`：历史翻译实现兼容层（活路径已无翻译读取或写入）
 - `src/ai.rs`：LLM 调度与相关运行控制
 
 这些模块共同支撑 Dashboard 的 release、social、brief 和润色阅读能力。

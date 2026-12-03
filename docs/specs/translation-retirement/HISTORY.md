@@ -6,7 +6,8 @@
 
 - Lifecycle: active。
 - 本主题取代翻译能力的长期合同，不取代润色内容语义或共享内容处理运行时。
-- 阶段 A 是兼容退役，可回滚；阶段 B 是 forward-only 删除，不可回滚。
+- 阶段 A 是兼容退役，可回滚；阶段 B 是 forward-only 删除，不可回滚。阶段 B 的公开 wire、端点、管理面、任务类型与搜索 lane 已删除，阶段 A 的 `null` / `410` 兼容不再保留。
+- 生产数据删除未随实现执行；必须取得主人对生产数据的明确授权，并在删除前完成访问日志检查与仓库外一次性导出。
 
 ## Replacements / Background
 
@@ -24,10 +25,13 @@
   - `release-translation-input-budget-runtime` 的翻译分块预算；`ai_model_context_limit` 作为共享运行参数保留。
   - `admin-job-detail-observability` 中的翻译批次详情。
 - 词表变化：翻译标为退役能力，新增二态阅读模型，润色成为唯一中文阅读版本。决策背景见 [ADR 0027](../../adr/0027-retire-translation-capability.md)。
+- 阶段 B 替换完成：`translated` 字段、`content=translated`、仅翻译旧端点、管理端翻译端点与任务类型、翻译搜索 lane 均已移除；通用内容接口只接受润色 kind，`polish.backfill` 重映射到 `operations` 任务组。
+- Catalog 生命周期：`translation-worker-board` 与 `release-translation-input-budget-runtime` 无后续合同，标为 `archived`；`translation-scheduler` 保留共享调度、尝试审计与采集记录合同，继续 `active`；`release-feed-body-translation` 与 `admin-jobs-runtime-worker-settings` 的后继链接改指当前有效主题，避免指向已归档条目。
 
 ## Related Changes
 
-- None. 阶段 A/B 的 PR、迁移版本与兼容窗口在此记录。
+- PR #443: `feat(content): retire translation and keep polished reading`（阶段 A 兼容退役）。
+- 阶段 B（本分支，PR 待开）：不可逆删除的公开破坏性变更；迁移已实现但生产数据删除与一次性导出未执行，需主人显式授权。
 
 ## References
 

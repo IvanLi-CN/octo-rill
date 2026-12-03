@@ -11,7 +11,7 @@ OctoRill 可以在未登录状态下展示公开 GitHub 仓库的 Releases。接
 
 - 在官网、文档站、公告页或产品内放一个“查看 Releases”入口。
 - 让用户打开某个公开仓库的 Release 列表或指定 tag 详情。
-- 在自己的页面中读取 OctoRill 的 Release 原文或润色内容后自行展示；翻译已退役。
+- 在自己的页面中读取 OctoRill 的 Release 原文或润色内容后自行展示；翻译已完全退役，响应不含翻译字段。
 
 公开 Release 只支持 GitHub 公开仓库，不提供私有仓库、登录用户视图或非公开权限数据。
 
@@ -52,6 +52,8 @@ const href = `${origin}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}
 
 ## API 接入
 
+阶段 B 的破坏性变更：响应不再包含 `translated` 成员，`content=translated` 不再接受，仅翻译的旧端点已删除并返回 `404`。没有阶段 A 的 `null`/空内容兼容。
+
 列表接口：
 
 ```text
@@ -74,7 +76,7 @@ GET {OCTORILL_ORIGIN}/api/public/repos/{owner}/{repo}/releases/content
 
 | 参数 | 可选值 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `content` | `original`、`polished`、`all` | `all` | 控制返回原文、润色内容或全部内容；阶段 A 传入 `translated` 返回空翻译，阶段 B 移除该值。 |
+| `content` | `original`、`polished`、`all` | `all` | 控制返回原文、润色内容或全部内容；`translated` 已移除，传入返回 `400 bad_request`。 |
 | `lang` | `zh-CN` | `zh-CN` | 当前只支持 `zh-CN` 润色。 |
 | `limit` | `1` 到 `30` | `6` | 仅列表接口支持。 |
 | `cursor` | 上次响应的 `next_cursor` | 空 | 仅列表接口支持，用于分页。 |
@@ -184,10 +186,9 @@ GET {OCTORILL_ORIGIN}/api/public/repos/{owner}/{repo}/releases/content
 - `is_prerelease`
 - `is_draft`
 - `is_highlighted`
-- `translated`（已退役；阶段 A 恒为 `null`）
 - `smart`
 
-`translated` 是已退役的中文翻译结果；阶段 A 恒为 `null`，阶段 B 删除。`smart` 是面向阅读的润色结果。公开页面默认展示润色，首屏同时携带原文作为缺失或失败时的立即回退；翻译不再加载。`smart` 可能为空，表示润色内容尚未生成或不可用。
+`smart` 是唯一的中文阅读版本（润色）。翻译已完全退役：响应不再有 `translated` 成员，也没有恒为 `null` 或空字符串的兼容字段。公开页面默认展示润色，首屏同时携带原文作为缺失或失败时的立即回退。`smart` 可能为空，表示润色内容尚未生成或不可用。
 
 ## 接入前检查
 
