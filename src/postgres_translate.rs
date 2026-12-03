@@ -31,18 +31,18 @@ const SMART_POLISH_SYSTEM: &str = "你是严谨的技术内容润色助手。只
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TargetKind {
-    ReleaseSmart,
-    AnnouncementSmart,
-    NotificationSmart,
+    Release,
+    Announcement,
+    Notification,
 }
 
 impl TargetKind {
     /// Shared work item identity for polished reading.
     fn work_kind(self) -> &'static str {
         match self {
-            Self::ReleaseSmart => "release_smart",
-            Self::AnnouncementSmart => "announcement_smart",
-            Self::NotificationSmart => "notification_smart",
+            Self::Release => "release_smart",
+            Self::Announcement => "announcement_smart",
+            Self::Notification => "notification_smart",
         }
     }
 }
@@ -549,9 +549,9 @@ fn task_target_kind(work_kind: &str, request_kind: Option<&str>) -> Option<Targe
 
 fn smart_target_kind(kind: &str) -> Option<TargetKind> {
     match kind {
-        "release_smart" => Some(TargetKind::ReleaseSmart),
-        "announcement_smart" => Some(TargetKind::AnnouncementSmart),
-        "notification_smart" => Some(TargetKind::NotificationSmart),
+        "release_smart" => Some(TargetKind::Release),
+        "announcement_smart" => Some(TargetKind::Announcement),
+        "notification_smart" => Some(TargetKind::Notification),
         _ => None,
     }
 }
@@ -830,7 +830,6 @@ fn route_candidates(
 
 /// Size chunks for the smallest context among the currently usable candidates
 /// so a fallback model cannot receive a request larger than its input limit.
-
 async fn record_model_failure(
     pool: &PgPool,
     model: &str,
@@ -1882,15 +1881,15 @@ mod tests {
     fn smart_kinds_route_to_the_polish_target() {
         assert_eq!(
             task_target_kind("release_smart", Some("release_smart")),
-            Some(TargetKind::ReleaseSmart)
+            Some(TargetKind::Release)
         );
         assert_eq!(
             task_target_kind("announcement_smart", Some("announcement_smart")),
-            Some(TargetKind::AnnouncementSmart)
+            Some(TargetKind::Announcement)
         );
         assert_eq!(
             task_target_kind("notification_smart", None),
-            Some(TargetKind::NotificationSmart)
+            Some(TargetKind::Notification)
         );
         assert_eq!(
             task_target_kind("release_detail", Some("release_detail")),
@@ -1910,7 +1909,7 @@ mod tests {
             &blocks,
             &serde_json::json!(["title_zh", "summary_md"]).to_string(),
             "feed_card",
-            TargetKind::ReleaseSmart,
+            TargetKind::Release,
         );
         assert_eq!(target.variant, "feed_card");
         assert_eq!(target.source_blocks.len(), 3);
@@ -1960,7 +1959,7 @@ mod tests {
                 "work-a",
                 Some("request-a"),
                 "user-a",
-                TargetKind::ReleaseSmart,
+                TargetKind::Release,
                 "smart",
                 "release-a",
                 now,

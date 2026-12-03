@@ -2011,14 +2011,14 @@ async fn resolve_stream_cursors(pool: &PgPool, last_event_id: Option<&str>) -> S
     let Some(last_event_id) = last_event_id else {
         return cursors;
     };
-    if let Some(event_id) = last_event_id.strip_prefix("job-") {
-        if let Some(cursor) = job_cursor_by_id(pool, event_id).await {
-            cursors.job = cursor;
-        }
-    } else if let Some(event_id) = last_event_id.strip_prefix("llm-") {
-        if let Some(cursor) = llm_cursor_by_id(pool, event_id).await {
-            cursors.llm = cursor;
-        }
+    if let Some(event_id) = last_event_id.strip_prefix("job-")
+        && let Some(cursor) = job_cursor_by_id(pool, event_id).await
+    {
+        cursors.job = cursor;
+    } else if let Some(event_id) = last_event_id.strip_prefix("llm-")
+        && let Some(cursor) = llm_cursor_by_id(pool, event_id).await
+    {
+        cursors.llm = cursor;
     }
     cursors
 }

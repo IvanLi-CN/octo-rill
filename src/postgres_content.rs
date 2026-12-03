@@ -1998,9 +1998,6 @@ pub(crate) async fn sync_linked_request_status(
     Ok(())
 }
 
-/// Register the requester link that makes a caller-facing request row a view
-/// of global work instead of a second writer.
-
 #[cfg(test)]
 mod tests {
     use super::*;
