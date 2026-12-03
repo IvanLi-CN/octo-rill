@@ -157,7 +157,7 @@ INSERT INTO public.content_batches (
      'general', 1, 1, 10, 'completed', '2026-01-01T00:00:00Z',
      '2026-01-01T00:00:00Z'),
     ('cb-polish', 'smart', 'zh-CN', 'v1', 'model', 'scheduled', 'general', 1,
-     1, 10, 'completed', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+     1, 10, 'completed', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
     ('cb-mixed', 'mixed', 'zh-CN', 'v1', 'model', 'scheduled', 'general', 2,
      2, 20, 'completed', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
 
@@ -168,7 +168,7 @@ INSERT INTO public.content_batch_items (
     ('cbi-translation', 'cb-translation', 'cwi-translation', 0, 1, 10,
      'ready', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
     ('cbi-polish', 'cb-polish', 'cwi-polish', 0, 1, 10, 'ready',
-     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
     ('cbi-mixed-translation', 'cb-mixed', 'cwi-translation', 0, 1, 10,
      'ready', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
     ('cbi-mixed-polish', 'cb-mixed', 'cwi-polish', 1, 1, 10, 'ready',
