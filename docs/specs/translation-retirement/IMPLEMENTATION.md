@@ -16,7 +16,7 @@
 | `REQ-TR-002` | sync 预热、前台请求、重试、调度准入、任务目录 | 阶段 A 已交付：旧端点与翻译 kind `410`；sync/worker/retry/resolve 不再创建翻译工作；共享 worker 跳过 `pipeline='translation'`；`*_smart` 走润色执行；任务目录中的翻译专属类型待阶段 B 按 `REQ-TR-010` 移除 |
 | `REQ-TR-003` | feed、详情、公开 Release、hydration、旧端点 | 阶段 A 已交付：`translated` 恒为 `null`；`content=translated` 返回空翻译；翻译旧端点 `410`；搜索 `translated` 命中回落原文 lane |
 | `REQ-TR-004` | `migrations_pg/` forward migration、一次性导出、搜索投影清理 | 阶段 B 未开始；删除范围为混合表内的翻译行，保留 smart 工作/请求/尝试/审计；包含 `announcement_summary` 与 legacy `llm_calls` 翻译审计 |
-| `REQ-TR-005` | `/admin/jobs`、AI records、公开仓库管理、运行参数 | 阶段 A 未完成：管理端翻译面板、计数与筛选仍待后续 PR 退役 |
+| `REQ-TR-005` | `/admin/jobs`、AI records、公开仓库管理、运行参数 | 阶段 A 已交付：翻译调度页/tab 重定向到内容处理；仪表盘翻译 lane 计数、采集活动翻译状态、AI records 翻译筛选与尝试详情已移除；润色与共享运行时设置保留 |
 | `REQ-TR-006` | 搜索投影与索引、通知翻译 API 与任务 | 阶段 A 部分完成：通知翻译 kind 与旧端点已 `410`；搜索 `translated` lane 已回落原文，翻译搜索文档清理仍待阶段 B |
 | `REQ-TR-007` | 润色内容回归、日报回归、公告二态 | 阶段 A 保持：润色/日报路径未改语义；测试与 Storybook 已收敛 |
 | `REQ-TR-008` | 两阶段发布、访问日志检查、删除授权 | 阶段 A 已交付；阶段 B 仍需访问日志检查与主人授权 |
@@ -58,10 +58,9 @@
 
 ## Remaining Gaps
 
-- 管理端翻译面板、计数与 AI records 筛选未退役。
 - 翻译搜索文档与索引清理未完成；`translated` 命中已在阶段 A 回落原文 lane。
 - 阶段 B 的迁移、数据删除与公开 API breaking change 未开始。
-- 阶段 A 的视觉证据与残留门禁仍需补齐。
+- 阶段 A 的视觉证据与残留门禁仍需补齐；管理端只读翻译 API 与任务目录翻译类型的删除留阶段 B。
 
 ## Related Changes
 

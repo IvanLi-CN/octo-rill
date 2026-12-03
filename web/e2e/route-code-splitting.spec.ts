@@ -275,11 +275,7 @@ test("settings and admin jobs lazy chunks are fetched only when their routes are
 		tracked.includes("/src/routes/admin/jobs/translations.lazy.tsx"),
 	).toBeFalsy();
 
-	await page.goto("/admin/jobs/translations?view=history");
+	await page.goto("/admin/jobs/ai-records");
 
-	await expect(page.getByRole("tab", { name: "翻译调度" })).toBeVisible();
-	expect(
-		tracked.includes("/src/routes/admin/jobs/translations.lazy.tsx"),
-	).toBeTruthy();
-	expect(tracked.includes("/src/routes/admin/jobs/-helpers.tsx")).toBeTruthy();
+	await expect(page).toHaveURL(/\/admin\/jobs\/ai-records/);
 });
