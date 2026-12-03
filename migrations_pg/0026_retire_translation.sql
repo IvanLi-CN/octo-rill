@@ -139,6 +139,23 @@ WHERE pipeline = 'translation';
 --    A call is doomed when it belongs to a retired batch or when a retired work
 --    item recorded it on an attempt. Audit rows for those calls are removed
 --    first so the evidence never dangles.
+-- Shared content-pipeline translation calls are audited by source, not by
+-- the legacy batch or attempt-link relations. Delete their evidence first.
+DELETE FROM public.llm_call_events
+WHERE call_id IN (
+    SELECT id FROM public.llm_calls
+    WHERE source LIKE 'content_processing.global.translation.%'
+);
+
+DELETE FROM public.llm_diagnostic_access_audit
+WHERE call_id IN (
+    SELECT id FROM public.llm_calls
+    WHERE source LIKE 'content_processing.global.translation.%'
+);
+
+DELETE FROM public.llm_calls
+WHERE source LIKE 'content_processing.global.translation.%';
+
 DELETE FROM public.llm_call_events event
 WHERE event.call_id IN (
     SELECT c.id

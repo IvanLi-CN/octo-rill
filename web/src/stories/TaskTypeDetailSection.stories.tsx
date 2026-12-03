@@ -1005,7 +1005,7 @@ export const WithRelatedLlmCalls: Story = {
 			{
 				id: "llm-call-story-1",
 				status: "failed",
-				source: "job.api.translate_release",
+				source: "job.api.summarize_release_smart",
 				model: "gpt-4o-mini",
 				requested_by: TARGET_USER_ID,
 				parent_task_id: "task-sync.releases",
@@ -1206,20 +1206,10 @@ export const BriefRefreshContent: Story = {
 	},
 };
 
-export const TranslateRelease: Story = {
+export const SmartReleaseBatch: Story = {
 	args: {
 		detail: buildDetail(
-			"translate.release",
-			{ user_id: TARGET_USER_ID, release_id: "290836643" },
-			{ status: "ready" },
-		),
-	},
-};
-
-export const TranslateReleaseBatch: Story = {
-	args: {
-		detail: buildDetail(
-			"translate.release.batch",
+			"summarize.release.smart.batch",
 			{
 				user_id: TARGET_USER_ID,
 				release_ids: ["290836643", "290822914", "290757276"],
@@ -1286,26 +1276,6 @@ export const TranslateReleaseBatch: Story = {
 					},
 				},
 			},
-		),
-	},
-};
-
-export const TranslateReleaseDetail: Story = {
-	args: {
-		detail: buildDetail(
-			"translate.release_detail",
-			{ user_id: TARGET_USER_ID, release_id: "290836643" },
-			{ status: "ready" },
-		),
-	},
-};
-
-export const TranslateNotification: Story = {
-	args: {
-		detail: buildDetail(
-			"translate.notification",
-			{ user_id: TARGET_USER_ID, thread_id: "thread-1234" },
-			{ status: "ready" },
 		),
 	},
 };

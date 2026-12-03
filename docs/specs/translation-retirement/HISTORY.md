@@ -31,7 +31,7 @@
 ## Related Changes
 
 - PR #443: `feat(content): retire translation and keep polished reading`（阶段 A 兼容退役）。
-- 阶段 B（本分支，PR 待开）：不可逆删除的公开破坏性变更；迁移已实现但生产数据删除与一次性导出未执行，需主人显式授权。
+- 阶段 B（PR #448）：不可逆删除的公开破坏性变更；迁移已实现但生产数据删除与一次性导出未执行，需主人显式授权。
 
 ## References
 

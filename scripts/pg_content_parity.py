@@ -56,6 +56,7 @@ def main():
         f"WHERE p.canonical_resource_type = 'release' AND p.pipeline = 'polishing' "
         f"AND p.variant = 'smart_public' "
         f"AND v.user_id = '{user_id}' "
+        f"AND COALESCE(v.is_private::text, '0') IN ('0', 'false') "
         f"ORDER BY r.release_id DESC LIMIT {int(args.sample)}",
     ).splitlines()
     release_ids = [value for value in release_ids if value]

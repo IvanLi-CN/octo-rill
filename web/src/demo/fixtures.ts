@@ -906,7 +906,6 @@ function buildPublicReleaseList(): PublicReleaseListResponse {
 				"| Surface | Result |",
 				"| --- | --- |",
 				"| Original | available |",
-				"| Translated | ready or on demand |",
 				"| Polished | ready or on demand |",
 			);
 		}
@@ -1239,7 +1238,7 @@ function buildHistoricalLlmCalls(
 						status,
 						source:
 							model === "gpt-5-mini"
-								? "job.api.summarize_release"
+								? "job.api.summarize_release_smart"
 								: model === "gpt-4.1-mini"
 									? "scheduler.polish.deadline"
 									: "brief.summary.backfill",
@@ -1605,7 +1604,7 @@ function buildAdminJobs(): DemoJobsModel {
 		{
 			id: "llm-call-1",
 			status: "running",
-			source: "job.api.translate_release",
+			source: "job.api.summarize_release_smart",
 			model: "gpt-5-mini",
 			requested_by: ADMIN_USER_ID,
 			parent_task_id: "task-sync-subscriptions",

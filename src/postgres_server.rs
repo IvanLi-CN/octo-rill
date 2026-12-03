@@ -4645,6 +4645,26 @@ async fn submit_translation_request(
             axum::Json(json!({"code": "unauthorized"})),
         );
     };
+    let supported_kind = |kind: &str| {
+        matches!(
+            kind.trim(),
+            "release_smart" | "announcement_smart" | "notification_smart"
+        )
+    };
+    if request
+        .item
+        .as_ref()
+        .is_some_and(|item| !supported_kind(&item.kind))
+        || request
+            .items
+            .as_ref()
+            .is_some_and(|items| items.iter().any(|item| !supported_kind(&item.kind)))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"code": "unsupported_content_kind"})),
+        );
+    }
     let Some(mut item) = request
         .item
         .or_else(|| request.items.and_then(|mut items| items.pop()))
@@ -4655,15 +4675,6 @@ async fn submit_translation_request(
         );
     };
     item.kind = item.kind.trim().to_owned();
-    if !matches!(
-        item.kind.as_str(),
-        "release_smart" | "announcement_smart" | "notification_smart"
-    ) {
-        return (
-            StatusCode::BAD_REQUEST,
-            axum::Json(json!({"code": "unsupported_content_kind"})),
-        );
-    }
     let now = Utc::now();
     let work_item_id = local_id::generate_local_id();
     let request_id = local_id::generate_local_id();

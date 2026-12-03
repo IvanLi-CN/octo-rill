@@ -16,7 +16,7 @@ API Key 用于让外部程序调用 OctoRill 的用户态业务接口，例如�
 本版本是 forward-only 的破坏性变更，不提供回滚，也不保留阶段 A 的空值兼容：
 
 - `FeedItem`、`ReleaseDetailResponse` 与公开 Release 响应不再返回 `translated` 成员；没有恒为 `null` 的替代字段。
-- 公开 hydration 的 `content=translated` 已移除；`content` 只接受 `original`、`polished`、`all`。
+- 公开 hydration 的 `content` 只接受 `polished`；列表/详情接口接受 `original`、`polished`、`all`。`content=translated` 已移除。
 - 仅翻译的旧快捷端点（`/api/translate/release*`、`/api/translate/notification*` 等）路由已删除，调用返回 `404`。
 - 通用内容接口只接受 `release_smart`、`announcement_smart`、`notification_smart`；其它 kind（含已退役翻译 kind）返回 `400 unsupported_content_kind`。
 - 搜索不再匹配翻译文本，也不返回 `translated` lane；原文与润色命中保持可用。

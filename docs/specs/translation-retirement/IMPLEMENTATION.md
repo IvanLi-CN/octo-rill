@@ -69,7 +69,7 @@ rg -n '"translated"|matched_lane' web/src src
 ## Related Changes
 
 - PR #443: `feat(content): retire translation and keep polished reading`（阶段 A）
-- 阶段 B：本分支（PR 待开），删除公开翻译 wire、端点、管理面、任务类型与搜索 lane，并实现 forward-only 删除迁移
+- 阶段 B：PR #448，删除公开翻译 wire、端点、管理面、任务类型与搜索 lane，并实现 forward-only 删除迁移
 
 ## References
 

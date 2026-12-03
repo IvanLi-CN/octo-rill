@@ -76,7 +76,7 @@ GET {OCTORILL_ORIGIN}/api/public/repos/{owner}/{repo}/releases/content
 
 | 参数 | 可选值 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `content` | `original`、`polished`、`all` | `all` | 控制返回原文、润色内容或全部内容；`translated` 已移除，传入返回 `400 bad_request`。 |
+| `content` | `polished` | 必填 | hydration 只返回润色内容；其它值返回 `400 bad_request`。 |
 | `lang` | `zh-CN` | `zh-CN` | 当前只支持 `zh-CN` 润色。 |
 | `limit` | `1` 到 `30` | `6` | 仅列表接口支持。 |
 | `cursor` | 上次响应的 `next_cursor` | 空 | 仅列表接口支持，用于分页。 |

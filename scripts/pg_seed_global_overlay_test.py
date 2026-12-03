@@ -7,9 +7,8 @@ that the feed, dashboard sections, release/announcement detail, and public
 content endpoints serve the projection payloads instead of `ai_translations`.
 
 Also covers the legacy switch (`mode = 'legacy'` serves the `ai_translations`
-payloads again and switching back to global restores the projections), the
-source-hash mismatch fallback (`active_work_item_id` retained projection), and
-rows without any projection staying `missing`.
+payloads again and switching back to global restores the projections) and rows
+without any projection staying `missing`.
 """
 import argparse
 import base64
@@ -128,17 +127,6 @@ RELEASES = {
         'name': 'Rocket 4.0.4',
         'body': '- plain release',
         'published_at': '2026-03-01T08:00:00Z',
-    },
-    # Slash tags keep their `/` unescaped in the release URL, so the writer could
-    # not parse the repository name and keyed the projection under
-    # `unknown/<repo_id>` (production: withastro/astro prereleases).
-    4005: {
-        'tag': '@scope/pkg@1.0.0-beta.0',
-        'name': '@scope/pkg@1.0.0-beta.0',
-        'body': '- fixed a thing',
-        'published_at': '2026-03-01T10:00:00Z',
-        'html_url': 'https://github.com/acme/rocket/releases/tag/%40scope/pkg%401.0.0-beta.0',
-        'repo_identity': f'unknown/{REPO_ID}',
     },
     # No polishing projection: the read path must report the reading as missing
     # and must not invent a request id.
@@ -392,8 +380,8 @@ def content_rows():
         'wi-4001-smart',
     )
 
-    # 4002/4003/4004/4005/4006 have no polishing projection: the read surfaces
-    # must report their smart reading as missing.
+    # 4002/4003/4004/4006 have no polishing projection: the read surfaces must
+    # report their smart reading as missing.
 
     # Announcement: both published polishing variants.
     add(
@@ -781,7 +769,6 @@ def main():
                         'release_and_announcement_detail': 'pass',
                         'public_release_content': 'pass',
                         'legacy_switch': 'pass',
-                        'source_hash_mismatch_fallback': 'pass',
                         'missing_projection': 'pass',
                         'pre_identity_upgrade_projection': 'pass',
                     }

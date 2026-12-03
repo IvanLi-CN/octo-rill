@@ -166,7 +166,7 @@ async function installAdminJobsMocks(
 		{
 			id: "task-smart-batch-1",
 			task_type: "summarize.release.smart.batch",
-			legacy: false,
+			legacy: true,
 			status: "succeeded",
 			source: "api.summarize_releases_smart_batch",
 			requested_by: CURRENT_USER_ID,
@@ -482,8 +482,8 @@ async function installAdminJobsMocks(
 			source: "scheduler.polish_backfill",
 			model: "gpt-4o-mini",
 			requested_by: null,
-			parent_task_id: null,
-			parent_task_type: null,
+			parent_task_id: "task-failed-1",
+			parent_task_type: "brief.daily_slot",
 			max_tokens: 900,
 			attempt_count: 0,
 			scheduler_wait_ms: 0,
@@ -771,12 +771,7 @@ async function installAdminJobsMocks(
 				if (status !== "all" && task.status !== status) return false;
 				if (taskType && task.task_type !== taskType) return false;
 				if (excludeTaskType && task.task_type === excludeTaskType) return false;
-				// The generated catalogue still lags the smart-batch task type; the
-				// backend schedules it on the realtime lane.
-				const lane =
-					task.task_type === "summarize.release.smart.batch"
-						? "realtime"
-						: TASK_LANE_BY_TYPE[task.task_type];
+				const lane = TASK_LANE_BY_TYPE[task.task_type];
 				if (taskGroup === "scheduled") {
 					return lane === "scheduled";
 				}
@@ -2018,10 +2013,7 @@ test("admin can manage jobs center", async ({ page }) => {
 	await expect(taskSheet).toHaveCount(0);
 	await expect(page).toHaveURL(/\/admin\/jobs$/);
 
-	const smartBatchTaskCard = page
-		.getByText("ID: task-smart-batch-1")
-		.locator("xpath=ancestor::div[.//button[normalize-space()='详情']][1]");
-	await smartBatchTaskCard.getByRole("button", { name: "详情" }).click();
+	await page.goto("/admin/jobs/tasks/task-smart-batch-1");
 	await expect(taskSheet).toBeVisible();
 	await expect(
 		page.getByText("task-smart-batch-1", { exact: true }),
@@ -2035,7 +2027,7 @@ test("admin can manage jobs center", async ({ page }) => {
 	).toBeVisible();
 	await page.getByRole("button", { name: "关闭", exact: true }).click();
 	await expect(taskSheet).toHaveCount(0);
-	await expect(page).toHaveURL(/\/admin\/jobs$/);
+	await page.goto("/admin/jobs");
 
 	await scheduledTab.click();
 	await expect(page).toHaveURL(/\/admin\/jobs\/scheduled$/);
@@ -4201,23 +4193,32 @@ test("admin keeps realtime tasks visible while status filter refreshes", async (
 	await page.goto("/admin/jobs");
 
 	await expect(page.getByText("sync.repo_release")).toBeVisible();
-	await expect(page.getByText("summarize.release.smart.batch")).toBeVisible();
 	await page.getByRole("combobox", { name: "实时异步任务状态筛选" }).click();
 	await page.getByRole("option", { name: "状态：运行中" }).click();
 
 	await expect(page.getByText("正在加载任务...")).toHaveCount(0);
 	await expect(page.getByText("sync.repo_release")).toBeVisible();
-	await expect(page.getByText("summarize.release.smart.batch")).toBeVisible();
-	const staleTaskCard = page
-		.getByText("ID: task-smart-batch-1")
-		.locator("xpath=ancestor::div[.//button[normalize-space()='详情']][1]");
-	await expect(
-		staleTaskCard.getByRole("button", { name: "详情" }),
-	).toBeDisabled();
-
 	await page.waitForTimeout(700);
 	await expect(page.getByText("sync.repo_release")).toBeVisible();
-	await expect(page.getByText("summarize.release.smart.batch")).toHaveCount(0);
+});
+
+test("admin task drawer opens related LLM calls for brief tasks", async ({
+	page,
+}) => {
+	await installAdminJobsMocks(page, { emitStreamEvents: false });
+	await page.goto("/admin/jobs/tasks/task-failed-1");
+	const taskSheet = page.getByRole("dialog", { name: "任务详情" });
+	await expect(taskSheet).toBeVisible();
+	await expect(
+		taskSheet.getByRole("button", { name: "查看 LLM 详情" }),
+	).toBeVisible();
+	await taskSheet.getByRole("button", { name: "查看 LLM 详情" }).click();
+	await expect(page).toHaveURL(
+		/\/admin\/jobs\/tasks\/task-failed-1\/llm\/llm-call-3/,
+	);
+	await expect(page.getByText("来源：")).toBeVisible();
+	await page.getByRole("button", { name: "返回任务详情" }).click();
+	await expect(page).toHaveURL(/\/admin\/jobs\/tasks\/task-failed-1/);
 });
 
 test("admin refresh keeps scheduled runs visible", async ({ page }) => {

@@ -99,6 +99,9 @@ INSERT INTO public.content_work_items (
     ('cwi-polish', 'release', 'r1', 'polishing', 'feed_card', 'zh-CN',
      'content-hash-polish', 'v1', 'model', '{{}}', 'fp', 'ready',
      '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+UPDATE public.content_work_items
+SET supersedes_work_item_id = 'cwi-translation'
+WHERE id = 'cwi-polish';
 
 INSERT INTO public.content_result_projections (
     id, canonical_resource_type, canonical_resource_id, pipeline, variant,
@@ -111,6 +114,9 @@ INSERT INTO public.content_result_projections (
     ('crp-polish', 'release', 'r1', 'polishing', 'feed_card', 'zh-CN',
      'v1', 'model', 'content-hash-polish', 'cwi-polish', '{{}}',
      '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+UPDATE public.content_result_projections
+SET active_work_item_id = 'cwi-translation'
+WHERE id = 'crp-polish';
 
 INSERT INTO public.content_work_identities (
     id, canonical_resource_type, canonical_resource_id, pipeline, variant,
@@ -152,6 +158,8 @@ INSERT INTO public.content_batches (
      '2026-01-01T00:00:00Z'),
     ('cb-polish', 'smart', 'zh-CN', 'v1', 'model', 'scheduled', 'general', 1,
      1, 10, 'completed', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+    ('cb-mixed', 'mixed', 'zh-CN', 'v1', 'model', 'scheduled', 'general', 2,
+     2, 20, 'completed', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
 
 INSERT INTO public.content_batch_items (
     id, batch_id, work_item_id, item_index, request_count, token_estimate,
@@ -160,6 +168,10 @@ INSERT INTO public.content_batch_items (
     ('cbi-translation', 'cb-translation', 'cwi-translation', 0, 1, 10,
      'ready', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
     ('cbi-polish', 'cb-polish', 'cwi-polish', 0, 1, 10, 'ready',
+     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+    ('cbi-mixed-translation', 'cb-mixed', 'cwi-translation', 0, 1, 10,
+     'ready', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+    ('cbi-mixed-polish', 'cb-mixed', 'cwi-polish', 1, 1, 10, 'ready',
      '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
 
 INSERT INTO public.content_attempt_events (
@@ -298,7 +310,11 @@ INSERT INTO public.llm_calls (
      '2026-01-01T00:00:00Z', 'tb-smart'),
     ('call-unrelated', 'succeeded', 'brief', 'model', 100,
      'unrelated brief prompt', '2026-01-01T00:00:00Z',
-     '2026-01-01T00:00:00Z', NULL);
+     '2026-01-01T00:00:00Z', NULL),
+    ('call-global-translation', 'succeeded',
+     'content_processing.global.translation.stage.content_output.role.primary',
+     'model', 100, 'shared pipeline translation prompt',
+     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL);
 
 INSERT INTO public.llm_call_events (id, call_id, event_type, status, source, created_at)
 VALUES
@@ -306,6 +322,9 @@ VALUES
      '2026-01-01T00:00:00Z'),
     ('lce-unrelated', 'call-unrelated', 'queued', 'queued', 'brief',
      '2026-01-01T00:00:00Z');
+INSERT INTO public.llm_diagnostic_access_audit (id, call_id, actor_user_id, action, created_at)
+VALUES ('lda-global-translation', 'call-global-translation', 'user-1', 'reveal',
+        '2026-01-01T00:00:00Z');
 
 INSERT INTO public.ai_translations (
     id, user_id, entity_type, entity_id, lang, source_hash, title, summary,
@@ -424,9 +443,9 @@ def assert_retired(db: str) -> None:
         )
         == 0
     )
-    assert count(db, 'SELECT count(*) FROM public.content_batches') == 1
+    assert count(db, 'SELECT count(*) FROM public.content_batches') == 2
     assert count(db, "SELECT count(*) FROM public.content_batches WHERE id = 'cb-polish'") == 1
-    assert count(db, 'SELECT count(*) FROM public.content_batch_items') == 1
+    assert count(db, 'SELECT count(*) FROM public.content_batch_items') == 2
     assert count(db, 'SELECT count(*) FROM public.content_attempt_events') == 1
     assert count(db, 'SELECT count(*) FROM public.content_attempt_llm_calls') == 1
     assert count(db, 'SELECT count(*) FROM public.content_attempt_provider_admissions') == 1
@@ -494,6 +513,13 @@ def assert_retired(db: str) -> None:
     assert count(db, "SELECT count(*) FROM public.llm_calls WHERE id = 'call-unrelated'") == 1
     assert count(db, "SELECT count(*) FROM public.llm_call_events WHERE call_id = 'call-retired'") == 0
     assert count(db, "SELECT count(*) FROM public.llm_call_events WHERE call_id = 'call-unrelated'") == 1
+    assert count(db, "SELECT count(*) FROM public.llm_calls WHERE source LIKE 'content_processing.global.translation.%'") == 0
+    assert count(db, "SELECT count(*) FROM public.llm_call_events WHERE call_id = 'call-global-translation'") == 0
+    assert count(db, "SELECT count(*) FROM public.llm_diagnostic_access_audit WHERE call_id = 'call-global-translation'") == 0
+    assert count(db, "SELECT count(*) FROM public.content_batches WHERE id = 'cb-mixed'") == 1
+    assert count(db, "SELECT count(*) FROM public.content_batch_items WHERE batch_id = 'cb-mixed'") == 1
+    assert count(db, "SELECT count(*) FROM public.content_work_items WHERE supersedes_work_item_id IS NOT NULL") == 0
+    assert count(db, "SELECT count(*) FROM public.content_result_projections WHERE active_work_item_id IS NOT NULL") == 0
 
     assert (
         count(
