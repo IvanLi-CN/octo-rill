@@ -40,7 +40,10 @@
 //! not state a change keeps only the established `smart` summary contract; a
 //! public reader never falls back to that legacy variant.
 
-use std::time::Duration;
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -1534,6 +1537,20 @@ async fn admit_polish_variant(
     item: &TranslationRequestItemInput,
     admission: ReleaseAdmission<'_>,
 ) -> Result<usize> {
+    let mut tx = pool.begin().await?;
+    let inserted =
+        admit_polish_variant_in_tx(&mut tx, release_id, variant, item, admission).await?;
+    tx.commit().await?;
+    Ok(inserted)
+}
+
+async fn admit_polish_variant_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    release_id: i64,
+    variant: &str,
+    item: &TranslationRequestItemInput,
+    admission: ReleaseAdmission<'_>,
+) -> Result<usize> {
     let source_hash = crate::content_source_identity::source_hash_for_item(item);
     let identity = ContentWorkIdentity {
         canonical_resource_type: "release".to_owned(),
@@ -1549,7 +1566,7 @@ async fn admit_polish_variant(
         "SELECT EXISTS(SELECT 1 FROM public.content_current_result_projections WHERE identity_id = $1)",
     )
     .bind(&identity_id)
-    .fetch_one(pool)
+    .fetch_one(&mut **tx)
     .await?;
     if has_projection {
         return Ok(0);
@@ -1562,7 +1579,7 @@ async fn admit_polish_variant(
         .bind(variant)
         .bind(TARGET_LANG)
         .bind(GLOBAL_PROTOCOL_VERSION)
-        .fetch_one(pool)
+        .fetch_one(&mut **tx)
         .await?,
         ActiveScope::SourceHash => sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM public.content_work_items WHERE canonical_resource_type = 'release' AND canonical_resource_id = $1 AND pipeline = 'polishing' AND variant = $2 AND target_lang = $3 AND protocol_version = $4 AND source_hash = $5 AND status IN ('queued', 'running', 'ready', 'deferred_provider', 'blocked_config'))",
@@ -1572,13 +1589,12 @@ async fn admit_polish_variant(
         .bind(TARGET_LANG)
         .bind(GLOBAL_PROTOCOL_VERSION)
         .bind(&source_hash)
-        .fetch_one(pool)
+        .fetch_one(&mut **tx)
         .await?,
     };
     if already_active {
         return Ok(0);
     }
-    let mut tx = pool.begin().await?;
     if admission.active_scope == ActiveScope::SourceHash {
         // ADR 0015: a new source version supersedes the same variant's older
         // work. This prevents an old queued/backoff/running attempt from
@@ -1592,7 +1608,7 @@ async fn admit_polish_variant(
         .bind(TARGET_LANG)
         .bind(GLOBAL_PROTOCOL_VERSION)
         .bind(&source_hash)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
     let snapshot = serde_json::to_string(&json!({
@@ -1620,7 +1636,7 @@ async fn admit_polish_variant(
     .bind(&snapshot)
     .bind(admission.fingerprint)
     .bind(admission.token_estimate)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .context("admit release polishing work")?;
     if inserted.rows_affected() == 0 {
@@ -1635,7 +1651,7 @@ async fn admit_polish_variant(
         .bind(TARGET_LANG)
         .bind(GLOBAL_PROTOCOL_VERSION)
         .bind(&source_hash)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
         if matches!(
             terminal.as_deref(),
@@ -1649,7 +1665,6 @@ async fn admit_polish_variant(
             );
         }
     }
-    tx.commit().await?;
     Ok(usize::try_from(inserted.rows_affected()).unwrap_or(0))
 }
 
@@ -1666,19 +1681,28 @@ struct ReleasePolishSource {
     actionable: bool,
 }
 
-async fn load_release_polish_source(
-    pool: &PgPool,
+async fn load_release_polish_source<'e, E>(
+    executor: E,
     release_id: i64,
-) -> Result<Option<ReleasePolishSource>> {
+) -> Result<Option<ReleasePolishSource>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     let Some(row) = sqlx::query(
         "SELECT repo_id, html_url, tag_name, name, body, updated_at, detected_at FROM public.repo_releases WHERE release_id = $1",
     )
     .bind(release_id)
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await?
     else {
         return Ok(None);
     };
+    release_polish_source_from_row(&row)
+}
+
+fn release_polish_source_from_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<Option<ReleasePolishSource>> {
     let repo_id: i64 = row.try_get("repo_id")?;
     let html_url: String = row.try_get("html_url")?;
     let tag_name: String = row.try_get("tag_name")?;
@@ -1731,28 +1755,15 @@ async fn load_release_polish_source(
     }))
 }
 
-/// Canonical request one on-demand Release polishing ask is built from.
-///
-/// Building the item once keeps the resolve path's hash, retry target and
-/// admission target identical; a second `repo_releases` read could observe a
-/// different body between them.
-pub(crate) struct ReleaseSmartRequest {
-    pub item: TranslationRequestItemInput,
-    pub source_hash: String,
-    pub observed_at: Option<String>,
-    pub tiebreak: String,
-    pub token_estimate: i64,
-}
-
-/// Load the server-derived item for one Release polishing variant.
+/// Canonical source hash for one Release polishing variant.
 ///
 /// Returns `None` when the Release has no readable text or its published text
 /// cannot ground an audience reading.
-pub(crate) async fn load_release_smart_request(
+pub(crate) async fn release_smart_source_hash(
     pool: &PgPool,
     release_id: i64,
     variant: &str,
-) -> Result<Option<ReleaseSmartRequest>> {
+) -> Result<Option<String>> {
     let Some(source) = load_release_polish_source(pool, release_id).await? else {
         return Ok(None);
     };
@@ -1760,49 +1771,99 @@ pub(crate) async fn load_release_smart_request(
         return Ok(None);
     }
     let item = release_polish_item(release_id, variant, &source.base_blocks);
-    let source_hash = crate::content_source_identity::source_hash_for_item(&item);
-    Ok(Some(ReleaseSmartRequest {
-        item,
-        source_hash,
-        observed_at: source.observed_at,
-        tiebreak: source.tiebreak,
-        token_estimate: source.token_estimate,
-    }))
+    Ok(Some(crate::content_source_identity::source_hash_for_item(
+        &item,
+    )))
 }
 
-/// Admit the canonical item loaded by [`load_release_smart_request`].
+/// Load the canonical source hashes for one resolve batch in a single query.
+pub(crate) async fn load_release_smart_requests(
+    pool: &PgPool,
+    specs: &[(i64, String)],
+) -> Result<HashMap<(i64, String), String>> {
+    if specs.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let release_ids: Vec<i64> = specs
+        .iter()
+        .map(|(id, _)| *id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let rows = sqlx::query(
+        "SELECT release_id, repo_id, html_url, tag_name, name, body, updated_at, detected_at FROM public.repo_releases WHERE release_id = ANY($1)",
+    )
+    .bind(&release_ids)
+    .fetch_all(pool)
+    .await?;
+    let mut sources = HashMap::new();
+    for row in rows {
+        let release_id: i64 = row.try_get("release_id")?;
+        if let Some(source) = release_polish_source_from_row(&row)? {
+            sources.insert(release_id, source);
+        }
+    }
+    let mut hashes = HashMap::new();
+    for (release_id, variant) in specs {
+        let Some(source) = sources.get(release_id) else {
+            continue;
+        };
+        if variant != "smart" && !source.actionable {
+            continue;
+        }
+        let item = release_polish_item(*release_id, variant, &source.base_blocks);
+        let source_hash = crate::content_source_identity::source_hash_for_item(&item);
+        hashes.insert((*release_id, variant.clone()), source_hash);
+    }
+    Ok(hashes)
+}
+
+/// Admit the current source version for one Release polishing variant.
 ///
 /// The sync sweep admits a Release's whole variant set; an on-demand request
-/// names exactly one reading audience. Returns `false` when no model route is
-/// configured.
+/// names exactly one reading audience. The source and identity are rebuilt
+/// inside the admission transaction, so a caller whose snapshot went stale can
+/// never supersede a newer source version. Returns the hash actually admitted.
 pub(crate) async fn admit_release_smart_request(
     pool: &PgPool,
     release_id: i64,
-    request: &ReleaseSmartRequest,
+    variant: &str,
     fallback_model: &str,
-) -> Result<bool> {
+) -> Result<Option<String>> {
     let route_models = postgres_translate::route_models_for_runtime(pool, fallback_model).await?;
     if route_models.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let fingerprint = configuration_fingerprint(&route_models);
-    admit_polish_variant(
-        pool,
+    let mut tx = pool.begin().await?;
+    let Some(source) = load_release_polish_source(&mut *tx, release_id).await? else {
+        tx.rollback().await?;
+        return Ok(None);
+    };
+    if variant != "smart" && !source.actionable {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    let item = release_polish_item(release_id, variant, &source.base_blocks);
+    let source_hash = crate::content_source_identity::source_hash_for_item(&item);
+    admit_polish_variant_in_tx(
+        &mut tx,
         release_id,
-        request.item.variant.as_str(),
-        &request.item,
+        variant,
+        &item,
         ReleaseAdmission {
             revision: ReleaseRevision {
-                observed_at: request.observed_at.as_deref(),
-                tiebreak: request.tiebreak.as_str(),
+                observed_at: source.observed_at.as_deref(),
+                tiebreak: source.tiebreak.as_str(),
             },
             fingerprint: &fingerprint,
-            token_estimate: request.token_estimate,
+            token_estimate: source.token_estimate,
             active_scope: ActiveScope::SourceHash,
         },
     )
     .await?;
-    Ok(true)
+    tx.commit().await?;
+    Ok(Some(source_hash))
 }
 
 /// Admit one on-demand announcement polishing request as global content work.
@@ -1858,16 +1919,10 @@ pub(crate) async fn admit_announcement_smart_work(
         tx.commit().await?;
         return Ok(true);
     }
-    sqlx::query(
-        "UPDATE public.content_work_items SET status = 'superseded', failure_class = NULL, next_retry_at = NULL, retry_expires_at = NULL, retry_after_at = NULL, finished_at = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = now() WHERE canonical_resource_type = 'announcement' AND canonical_resource_id = $1 AND pipeline = 'polishing' AND variant = $2 AND target_lang = $3 AND protocol_version = $4 AND source_hash <> $5 AND status NOT IN ('cancelled', 'superseded')",
-    )
-    .bind(item.entity_id.as_str())
-    .bind(item.variant.as_str())
-    .bind(item.target_lang.as_str())
-    .bind(GLOBAL_PROTOCOL_VERSION)
-    .bind(&source_hash)
-    .execute(&mut *tx)
-    .await?;
+    // Announcement readers look up projections by exact identity hash, so two
+    // source versions coexist without overwriting each other. Superseding here
+    // would let a stale caller retire the current version; extra old work is
+    // harmless, a wrongly retired current version is not.
     let snapshot = serde_json::to_string(&json!({
         "source_blocks": item.source_blocks,
         "target_slots": item.target_slots,
@@ -3199,6 +3254,11 @@ mod tests {
             CREATE TABLE public.content_attempt_provider_admissions(id text PRIMARY KEY, attempt_event_id text NOT NULL, work_item_id text NOT NULL, attempt_no bigint NOT NULL, call_ordinal bigint NOT NULL, relation_role text NOT NULL, source_hash text NOT NULL, source_revision_json text NOT NULL DEFAULT '{}', admitted_at text NOT NULL, UNIQUE (attempt_event_id, call_ordinal));
             INSERT INTO public.repo_releases(release_id, repo_id, html_url, tag_name, name, body, updated_at)
               VALUES (42, 7, 'https://github.com/acme/demo/releases/tag/v1', 'v1', 'v1', 'Release notes body', '2026-11-24T00:00:00Z');
+            CREATE TABLE public.user_release_visible_repos(user_id text NOT NULL, repo_id bigint NOT NULL, full_name text, is_private bigint, updated_at text);
+            INSERT INTO public.user_release_visible_repos(user_id, repo_id, full_name, is_private, updated_at) VALUES ('user-1', 7, 'acme/demo', 0, now()::text);
+            CREATE TABLE public.public_repo_release_usage(repo_id bigint, access_kind text, last_sync_status text);
+            CREATE TABLE public.briefs(id text PRIMARY KEY, user_id text NOT NULL);
+            CREATE TABLE public.brief_release_memberships(brief_id text NOT NULL, release_id bigint NOT NULL);
             CREATE TABLE public.translation_work_items(id text PRIMARY KEY, dedupe_key text UNIQUE NOT NULL, scope_user_id text NOT NULL, kind text NOT NULL, variant text NOT NULL, entity_id text NOT NULL, target_lang text NOT NULL, protocol_version text NOT NULL, model_profile text NOT NULL, source_hash text NOT NULL, source_blocks_json text NOT NULL, target_slots_json text NOT NULL, token_estimate integer NOT NULL, deadline_at text NOT NULL, status text NOT NULL, result_status text, title_zh text, summary_md text, body_md text, error_text text, cache_hit bigint NOT NULL DEFAULT 0, batch_id text, retry_count bigint NOT NULL DEFAULT 0, created_at text NOT NULL, started_at text, finished_at text, updated_at text NOT NULL);
             CREATE TABLE public.translation_requests(id text PRIMARY KEY, mode text NOT NULL, source text NOT NULL, request_origin text NOT NULL, requested_by text, scope_user_id text NOT NULL, producer_ref text NOT NULL, kind text NOT NULL, variant text NOT NULL, entity_id text NOT NULL, target_lang text NOT NULL, max_wait_ms integer NOT NULL, source_hash text NOT NULL, source_blocks_json text NOT NULL, target_slots_json text NOT NULL, work_item_id text, status text NOT NULL, result_status text, title_zh text, summary_md text, body_md text, error_text text, created_at text NOT NULL, started_at text, finished_at text, updated_at text NOT NULL, UNIQUE (mode, request_origin, scope_user_id, producer_ref, kind, variant, entity_id, target_lang, source_hash));
             "#,
@@ -3256,12 +3316,21 @@ mod tests {
             )
             .execute(&pool)
             .await?;
-            let first_request = load_release_smart_request(&pool, 42, variant)
+            let first_hash = release_smart_source_hash(&pool, 42, variant)
                 .await?
-                .expect("actionable text has a canonical request");
-            let first_hash = first_request.source_hash.clone();
-            assert!(admit_release_smart_request(&pool, 42, &first_request, "m1").await?);
-            assert!(admit_release_smart_request(&pool, 42, &first_request, "m1").await?);
+                .expect("actionable text has a canonical hash");
+            assert_eq!(
+                admit_release_smart_request(&pool, 42, variant, "m1")
+                    .await?
+                    .as_deref(),
+                Some(first_hash.as_str())
+            );
+            assert_eq!(
+                admit_release_smart_request(&pool, 42, variant, "m1")
+                    .await?
+                    .as_deref(),
+                Some(first_hash.as_str())
+            );
             let overlay = crate::postgres_content_overlay::OverlayState::load(&pool).await;
             let state = crate::postgres_content_overlay::read_polishing_state(
                 &pool, overlay, "release", "42", variant, &first_hash,
@@ -3277,12 +3346,16 @@ mod tests {
             )
             .execute(&pool)
             .await?;
-            let second_request = load_release_smart_request(&pool, 42, variant)
+            let second_hash = release_smart_source_hash(&pool, 42, variant)
                 .await?
-                .expect("edited text has a canonical request");
-            let second_hash = second_request.source_hash.clone();
+                .expect("edited text has a canonical hash");
             assert_ne!(first_hash, second_hash);
-            assert!(admit_release_smart_request(&pool, 42, &second_request, "m1").await?);
+            assert_eq!(
+                admit_release_smart_request(&pool, 42, variant, "m1")
+                    .await?
+                    .as_deref(),
+                Some(second_hash.as_str())
+            );
             let count: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*)::bigint FROM public.content_work_items WHERE canonical_resource_type = 'release' AND canonical_resource_id = '42' AND pipeline = 'polishing' AND variant = $1",
             )
@@ -3456,20 +3529,91 @@ mod tests {
                 source_blocks: Vec::new(),
                 target_slots: Vec::new(),
             };
+            sqlx::query(
+                "UPDATE public.repo_releases SET body = 'Added nested virtualization support.' WHERE release_id = 42",
+            )
+            .execute(&pool)
+            .await?;
+            let release_item = translations::TranslationRequestItemInput {
+                producer_ref: "feed.smart:release:42".to_owned(),
+                kind: "release_smart".to_owned(),
+                variant: "feed_card".to_owned(),
+                entity_id: "42".to_owned(),
+                target_lang: "zh-CN".to_owned(),
+                max_wait_ms: 500,
+                source_blocks: Vec::new(),
+                target_slots: vec!["title_zh".to_owned(), "body_md".to_owned()],
+            };
+            let request_items = vec![item, release_item];
+            let request_ids = std::collections::HashMap::new();
+            let announcement_sources = std::collections::HashMap::new();
+            let batch = crate::postgres_server::ResolveBatch {
+                user_id: "user-1",
+                overlay,
+                request_ids: &request_ids,
+                announcement_sources: &announcement_sources,
+                retry_on_error: false,
+                fallback_model: "m1",
+            };
             let body = crate::postgres_server::resolve_translation_items(
                 &pool,
-                "user-1",
-                overlay,
-                std::slice::from_ref(&item),
-                &std::collections::HashMap::new(),
-                false,
-                "m1",
+                &request_items,
+                &batch,
             )
             .await?;
             assert!(body.get("resolved").is_none());
             let items = body["items"].as_array().expect("items array");
-            assert_eq!(items.len(), 1, "one request item must produce one result");
+            assert_eq!(items.len(), 2, "one request item must produce one result");
             assert_eq!(items[0]["status"], "disabled");
+            let release_result = items
+                .iter()
+                .find(|item| item["producer_ref"] == "feed.smart:release:42")
+                .expect("the release item is resolved");
+            assert_eq!(release_result["status"], "queued");
+            assert_eq!(release_result["kind"], "release_smart");
+
+            // A terminal failure is requeued when the caller asks for a retry.
+            let work_item_id: String = sqlx::query_scalar(
+                "SELECT id FROM public.content_work_items WHERE canonical_resource_type = 'release' AND canonical_resource_id = '42' AND pipeline = 'polishing' AND variant = 'smart_public'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            sqlx::query(
+                "UPDATE public.content_work_items SET status = 'failed', failure_class = 'rate_limited' WHERE id = $1",
+            )
+            .bind(&work_item_id)
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO public.content_attempt_events (id, work_item_id, attempt_no, trigger, event_type, result_status, error_code, error_summary, failure_class, retry_eligible, created_at) VALUES ($1, $2, 1, 'initial', 'attempt_completed', 'failed', 'rate_limited', '上游请求被限流', 'rate_limited', 1, now()::text)",
+            )
+            .bind(local_id::generate_local_id())
+            .bind(&work_item_id)
+            .execute(&pool)
+            .await?;
+            let retried = crate::postgres_server::resolve_translation_items(
+                &pool,
+                &[translations::TranslationRequestItemInput {
+                    producer_ref: "feed.smart:release:42".to_owned(),
+                    kind: "release_smart".to_owned(),
+                    variant: "feed_card".to_owned(),
+                    entity_id: "42".to_owned(),
+                    target_lang: "zh-CN".to_owned(),
+                    max_wait_ms: 500,
+                    source_blocks: Vec::new(),
+                    target_slots: vec!["title_zh".to_owned(), "body_md".to_owned()],
+                }],
+                &crate::postgres_server::ResolveBatch {
+                    user_id: "user-1",
+                    overlay,
+                    request_ids: &request_ids,
+                    announcement_sources: &announcement_sources,
+                    retry_on_error: true,
+                    fallback_model: "m1",
+                },
+            )
+            .await?;
+            assert_eq!(retried["items"][0]["status"], "queued");
             Ok(())
         }
         .await;
