@@ -708,6 +708,11 @@ pub(crate) async fn read_polishing_state(
         return Ok(None);
     };
     let status: String = row.try_get("status")?;
+    if status == "superseded" {
+        // A superseded row is an older source version, never current state; the
+        // caller must re-enter admission for the exact identity.
+        return Ok(None);
+    }
     let work_item_id: String = row.try_get("id")?;
     let failure = if matches!(status.as_str(), "failed" | "blocked_config") {
         let event = sqlx::query(
@@ -774,24 +779,17 @@ pub(crate) async fn read_polishing_states(
     if specs.is_empty() {
         return Ok(HashMap::new());
     }
+    // Multi-argument `unnest` zips by position. Keep all three arrays in
+    // `specs` order; per-column deduplication would pair unrelated triples.
     let resource_ids: Vec<String> = specs
         .iter()
         .map(|(resource_id, _, _)| resource_id.clone())
-        .collect::<std::collections::HashSet<_>>()
-        .into_iter()
         .collect();
     let variants: Vec<String> = specs
         .iter()
         .map(|(_, variant, _)| variant.clone())
-        .collect::<std::collections::HashSet<_>>()
-        .into_iter()
         .collect();
-    let source_hashes: Vec<String> = specs
-        .iter()
-        .map(|(_, _, hash)| hash.clone())
-        .collect::<std::collections::HashSet<_>>()
-        .into_iter()
-        .collect();
+    let source_hashes: Vec<String> = specs.iter().map(|(_, _, hash)| hash.clone()).collect();
 
     let mut projections: HashMap<PolishingStateKey, Value> = HashMap::new();
     if state.identity_upgrade_complete {
@@ -877,6 +875,9 @@ pub(crate) async fn read_polishing_states(
                 .ok()
                 .flatten(),
         );
+        if candidate.1 == "superseded" {
+            continue;
+        }
         match work.get(&key) {
             Some(existing)
                 if polishing_status_rank(&existing.1) <= polishing_status_rank(&candidate.1) => {}

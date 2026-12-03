@@ -5940,6 +5940,7 @@ struct ReleaseResolveRow {
     repo_id: i64,
     full_name: Option<String>,
     brief_visible: bool,
+    audience_public: bool,
 }
 
 struct ReleaseResolveBatch {
@@ -5961,7 +5962,7 @@ async fn load_release_resolve_rows(
         return Ok(std::collections::HashMap::new());
     }
     let rows = sqlx::query(
-        "SELECT r.release_id, r.repo_id, sr.full_name, EXISTS(SELECT 1 FROM public.brief_release_memberships m JOIN public.briefs b ON b.id = m.brief_id WHERE b.user_id = $1 AND m.release_id = r.release_id) AS brief_visible FROM public.repo_releases r LEFT JOIN public.user_release_visible_repos sr ON sr.user_id = $1 AND sr.repo_id = r.repo_id WHERE r.release_id = ANY($2)",
+        "SELECT r.release_id, r.repo_id, sr.full_name, EXISTS(SELECT 1 FROM public.brief_release_memberships m JOIN public.briefs b ON b.id = m.brief_id WHERE b.user_id = $1 AND m.release_id = r.release_id) AS brief_visible, (EXISTS(SELECT 1 FROM public.user_release_visible_repos v WHERE v.user_id = $1 AND v.repo_id = r.repo_id AND COALESCE(v.is_private::text, '0') IN ('0', 'false')) OR EXISTS(SELECT 1 FROM public.public_repo_release_usage u WHERE u.repo_id = r.repo_id AND u.access_kind IN ('github_public', 'private_owner_published') AND u.last_sync_status <> 'inaccessible')) AS audience_public FROM public.repo_releases r LEFT JOIN public.user_release_visible_repos sr ON sr.user_id = $1 AND sr.repo_id = r.repo_id WHERE r.release_id = ANY($2)",
     )
     .bind(user_id)
     .bind(release_ids)
@@ -5981,6 +5982,7 @@ async fn load_release_resolve_rows(
                     .map_err(crate::error::ApiError::internal)?,
                 full_name: row.try_get("full_name").ok().flatten(),
                 brief_visible: row.try_get("brief_visible").unwrap_or(false),
+                audience_public: row.try_get("audience_public").unwrap_or(false),
             },
         );
     }
@@ -6000,16 +6002,16 @@ async fn prepare_release_resolve_batch(
         .collect();
     let rows = load_release_resolve_rows(pool, user_id, &release_ids).await?;
     let mut audiences = std::collections::HashMap::new();
-    let repos: std::collections::HashSet<i64> = rows
-        .values()
-        .filter(|row| row.full_name.is_some() || row.brief_visible)
-        .map(|row| row.repo_id)
-        .collect();
-    for repo_id in repos {
-        let audience = crate::postgres_content_overlay::release_audience(pool, user_id, repo_id)
-            .await
-            .map_err(crate::error::ApiError::internal)?;
-        audiences.insert(repo_id, audience);
+    for row in rows.values() {
+        if row.full_name.is_none() && !row.brief_visible {
+            continue;
+        }
+        let audience = if row.audience_public {
+            crate::postgres_content_overlay::ReleaseAudience::Public
+        } else {
+            crate::postgres_content_overlay::ReleaseAudience::Authorized
+        };
+        audiences.insert(row.repo_id, audience);
     }
     let specs: Vec<(i64, String)> = items
         .iter()

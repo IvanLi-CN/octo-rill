@@ -1653,10 +1653,25 @@ async fn admit_polish_variant_in_tx(
         .bind(&source_hash)
         .fetch_optional(&mut **tx)
         .await?;
-        if matches!(
-            terminal.as_deref(),
-            Some("failed" | "cancelled" | "superseded")
-        ) {
+        if terminal.as_deref() == Some("superseded") {
+            // The same content became current again after an edit/revert. No
+            // active row for this exact identity exists (checked above), so
+            // reopening it cannot retire a newer version.
+            let reopened = sqlx::query(
+                "UPDATE public.content_work_items SET status = 'queued', failure_class = NULL, next_retry_at = NULL, retry_expires_at = NULL, retry_after_at = NULL, finished_at = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = now() WHERE canonical_resource_type = 'release' AND canonical_resource_id = $1 AND pipeline = 'polishing' AND variant = $2 AND target_lang = $3 AND protocol_version = $4 AND source_hash = $5 AND model_profile = 'postgres-default' AND status = 'superseded'",
+            )
+            .bind(release_id.to_string())
+            .bind(variant)
+            .bind(TARGET_LANG)
+            .bind(GLOBAL_PROTOCOL_VERSION)
+            .bind(&source_hash)
+            .execute(&mut **tx)
+            .await?;
+            if reopened.rows_affected() > 0 {
+                return Ok(1);
+            }
+        }
+        if matches!(terminal.as_deref(), Some("failed" | "cancelled")) {
             tracing::debug!(
                 release_id = %release_id,
                 variant,
@@ -3419,6 +3434,42 @@ mod tests {
             .await?
             .expect("retried identity is readable");
             assert_eq!(retried.status, "queued");
+
+            // Reverting the body makes the first source current again. Its row
+            // was superseded by the edit, so admission must reopen it instead
+            // of leaving the card in a terminal superseded state.
+            sqlx::query(
+                "UPDATE public.repo_releases SET body = 'Added nested virtualization support.' WHERE release_id = 42",
+            )
+            .execute(&pool)
+            .await?;
+            let reverted_hash = release_smart_source_hash(&pool, 42, variant)
+                .await?
+                .expect("reverted text has a canonical hash");
+            assert_eq!(reverted_hash, first_hash);
+            assert_eq!(
+                admit_release_smart_request(&pool, 42, variant, "m1")
+                    .await?
+                    .as_deref(),
+                Some(first_hash.as_str())
+            );
+            let reopened: String = sqlx::query_scalar(
+                "SELECT status FROM public.content_work_items WHERE canonical_resource_type = 'release' AND canonical_resource_id = '42' AND pipeline = 'polishing' AND variant = $1 AND source_hash = $2",
+            )
+            .bind(variant)
+            .bind(&first_hash)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                reopened, "queued",
+                "the current content reopens its superseded identity"
+            );
+            let reverted = crate::postgres_content_overlay::read_polishing_state(
+                &pool, overlay, "release", "42", variant, &first_hash,
+            )
+            .await?
+            .expect("reopened identity is readable");
+            assert_eq!(reverted.status, "queued");
             Ok(())
         }
         .await;
@@ -3534,7 +3585,12 @@ mod tests {
             )
             .execute(&pool)
             .await?;
-            let release_item = translations::TranslationRequestItemInput {
+            sqlx::query(
+                "INSERT INTO public.repo_releases (release_id, repo_id, html_url, tag_name, name, body, updated_at) VALUES (43, 7, 'https://github.com/acme/demo/releases/tag/v43', 'v43', 'v43', 'Fixed a startup crash on Windows.', '2026-11-24T00:00:00Z')",
+            )
+            .execute(&pool)
+            .await?;
+            let release_item_42 = translations::TranslationRequestItemInput {
                 producer_ref: "feed.smart:release:42".to_owned(),
                 kind: "release_smart".to_owned(),
                 variant: "feed_card".to_owned(),
@@ -3544,7 +3600,17 @@ mod tests {
                 source_blocks: Vec::new(),
                 target_slots: vec!["title_zh".to_owned(), "body_md".to_owned()],
             };
-            let request_items = vec![item, release_item];
+            let release_item_43 = translations::TranslationRequestItemInput {
+                producer_ref: "feed.smart:release:43".to_owned(),
+                kind: "release_smart".to_owned(),
+                variant: "feed_card".to_owned(),
+                entity_id: "43".to_owned(),
+                target_lang: "zh-CN".to_owned(),
+                max_wait_ms: 500,
+                source_blocks: Vec::new(),
+                target_slots: vec!["title_zh".to_owned(), "body_md".to_owned()],
+            };
+            let request_items = vec![item, release_item_42.clone(), release_item_43.clone()];
             let request_ids = std::collections::HashMap::new();
             let announcement_sources = std::collections::HashMap::new();
             let batch = crate::postgres_server::ResolveBatch {
@@ -3563,7 +3629,7 @@ mod tests {
             .await?;
             assert!(body.get("resolved").is_none());
             let items = body["items"].as_array().expect("items array");
-            assert_eq!(items.len(), 2, "one request item must produce one result");
+            assert_eq!(items.len(), 3, "one request item must produce one result");
             assert_eq!(items[0]["status"], "disabled");
             let release_result = items
                 .iter()
@@ -3571,38 +3637,38 @@ mod tests {
                 .expect("the release item is resolved");
             assert_eq!(release_result["status"], "queued");
             assert_eq!(release_result["kind"], "release_smart");
+            let release_43 = items
+                .iter()
+                .find(|item| item["producer_ref"] == "feed.smart:release:43")
+                .expect("the second release item is resolved");
+            assert_eq!(release_43["status"], "queued");
 
-            // A terminal failure is requeued when the caller asks for a retry.
-            let work_item_id: String = sqlx::query_scalar(
-                "SELECT id FROM public.content_work_items WHERE canonical_resource_type = 'release' AND canonical_resource_id = '42' AND pipeline = 'polishing' AND variant = 'smart_public'",
-            )
-            .fetch_one(&pool)
-            .await?;
-            sqlx::query(
-                "UPDATE public.content_work_items SET status = 'failed', failure_class = 'rate_limited' WHERE id = $1",
-            )
-            .bind(&work_item_id)
-            .execute(&pool)
-            .await?;
-            sqlx::query(
-                "INSERT INTO public.content_attempt_events (id, work_item_id, attempt_no, trigger, event_type, result_status, error_code, error_summary, failure_class, retry_eligible, created_at) VALUES ($1, $2, 1, 'initial', 'attempt_completed', 'failed', 'rate_limited', '上游请求被限流', 'rate_limited', 1, now()::text)",
-            )
-            .bind(local_id::generate_local_id())
-            .bind(&work_item_id)
-            .execute(&pool)
-            .await?;
+            // Fail both release works. The batched retry must requeue both,
+            // proving the multi-item state read hits every requested identity.
+            for release_id in ["42", "43"] {
+                let work_item_id: String = sqlx::query_scalar(
+                    "SELECT id FROM public.content_work_items WHERE canonical_resource_type = 'release' AND canonical_resource_id = $1 AND pipeline = 'polishing' AND variant = 'smart_public'",
+                )
+                .bind(release_id)
+                .fetch_one(&pool)
+                .await?;
+                sqlx::query(
+                    "UPDATE public.content_work_items SET status = 'failed', failure_class = 'rate_limited' WHERE id = $1",
+                )
+                .bind(&work_item_id)
+                .execute(&pool)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO public.content_attempt_events (id, work_item_id, attempt_no, trigger, event_type, result_status, error_code, error_summary, failure_class, retry_eligible, created_at) VALUES ($1, $2, 1, 'initial', 'attempt_completed', 'failed', 'rate_limited', '上游请求被限流', 'rate_limited', 1, now()::text)",
+                )
+                .bind(local_id::generate_local_id())
+                .bind(&work_item_id)
+                .execute(&pool)
+                .await?;
+            }
             let retried = crate::postgres_server::resolve_translation_items(
                 &pool,
-                &[translations::TranslationRequestItemInput {
-                    producer_ref: "feed.smart:release:42".to_owned(),
-                    kind: "release_smart".to_owned(),
-                    variant: "feed_card".to_owned(),
-                    entity_id: "42".to_owned(),
-                    target_lang: "zh-CN".to_owned(),
-                    max_wait_ms: 500,
-                    source_blocks: Vec::new(),
-                    target_slots: vec!["title_zh".to_owned(), "body_md".to_owned()],
-                }],
+                &[release_item_42, release_item_43],
                 &crate::postgres_server::ResolveBatch {
                     user_id: "user-1",
                     overlay,
@@ -3613,7 +3679,17 @@ mod tests {
                 },
             )
             .await?;
-            assert_eq!(retried["items"][0]["status"], "queued");
+            let retried_items = retried["items"].as_array().expect("items array");
+            assert_eq!(retried_items.len(), 2);
+            for result in retried_items {
+                assert_eq!(result["status"], "queued");
+            }
+            let work_items: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*)::bigint FROM public.content_work_items WHERE canonical_resource_type = 'release' AND canonical_resource_id IN ('42', '43') AND pipeline = 'polishing' AND variant = 'smart_public'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(work_items, 2, "batched polling must not admit duplicates");
             Ok(())
         }
         .await;
