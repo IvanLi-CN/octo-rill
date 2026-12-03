@@ -194,7 +194,6 @@ function aiRecordFiltersKey(filters: AiRecordRouteFilters | undefined) {
 		filters.preset,
 		filters.from,
 		filters.before,
-		filters.translationStatus,
 		filters.polishStatus,
 		filters.attemptMin,
 		filters.attemptMax,
@@ -561,7 +560,7 @@ function CollectionEmptyState({
 		? "没有符合条件的记录"
 		: `当前时间范围暂无${isBrief ? "日报" : tab === "notification" ? "通知" : "采集记录"}`;
 	const description = hasFilters
-		? "调整翻译、润色或尝试次数筛选后再试一次。"
+		? "调整润色或尝试次数筛选后再试一次。"
 		: `扩大时间范围或稍后刷新，${isBrief ? "日报" : tab === "notification" ? "通知" : "采集记录"}会在有新结果时显示在这里。`;
 
 	return (
@@ -834,10 +833,9 @@ function CollectionTable({
 			>
 				<colgroup>
 					{!isBrief ? <col className="w-[14%]" /> : null}
-					<col className={isBrief ? "w-[30%]" : "w-[19%]"} />
+					<col className={isBrief ? "w-[30%]" : "w-[24%]"} />
 					<col className={isBrief ? "w-[24%]" : "w-[14%]"} />
-					{!isBrief ? <col className="w-[24%]" /> : null}
-					<col className={isBrief ? "w-[38%]" : "w-[24%]"} />
+					<col className={isBrief ? "w-[32%]" : "w-[34%]"} />
 					<col className="w-14" />
 				</colgroup>
 				<TableHeader>
@@ -858,7 +856,6 @@ function CollectionTable({
 								) : null}
 							</div>
 						</TableHead>
-						{!isBrief ? <TaskSummaryHeader label="翻译" /> : null}
 						<TaskSummaryHeader label="润色" />
 						<TableHead className="text-right">
 							<span className="sr-only">详情</span>
@@ -904,9 +901,6 @@ function CollectionTable({
 									) : null}
 								</div>
 							</TableCell>
-							{!isBrief && item.translation ? (
-								<TaskSummaryCell summary={item.translation} />
-							) : null}
 							<TaskSummaryCell summary={item.polish} />
 							<TableCell className="text-right">
 								<Button
@@ -996,12 +990,7 @@ function CompactRecordList({
 							<span>发现 {formatDateTime(item.detected_at, "未知")}</span>
 						) : null}
 					</div>
-					<div
-						className={`mt-4 grid gap-3 ${tab === "brief" ? "grid-cols-1" : "grid-cols-2"}`}
-					>
-						{item.translation ? (
-							<CompactTask label="翻译" summary={item.translation} />
-						) : null}
+					<div className="mt-4 grid grid-cols-1 gap-3">
 						<CompactTask label="润色" summary={item.polish} />
 					</div>
 				</button>
@@ -1045,8 +1034,7 @@ function AttemptDetail({
 		<div className="space-y-5">
 			<div className="flex flex-wrap items-center gap-2">
 				<span className="font-medium text-sm">
-					{attempt.pipeline === "translation" ? "翻译" : "润色"} · 第{" "}
-					{attempt.attempt_no} 次
+					润色 · 第 {attempt.attempt_no} 次
 				</span>
 				<RecordStatus status={attempt.status} />
 			</div>
@@ -1120,7 +1108,10 @@ function RecordDetail({
 	detail: AdminCollectionRecordDetail;
 	onOpenAttempt: (id: string) => void;
 }) {
-	const { record, attempts } = detail;
+	const { record } = detail;
+	const attempts = detail.attempts.filter(
+		(attempt) => attempt.pipeline === "polish",
+	);
 	return (
 		<div className="space-y-5">
 			<div className="space-y-1">
@@ -1134,9 +1125,6 @@ function RecordDetail({
 						: `${record.kind === "release" ? "发布" : record.kind === "notification" ? "更新" : "发生"}：${formatDateTime(record.occurred_at, "未记录")} · 发现：${formatDateTime(record.detected_at, "未知")}`}
 				</p>
 			</div>
-			{record.translation ? (
-				<ProcessingSummary label="翻译" summary={record.translation} />
-			) : null}
 			<ProcessingSummary label="润色" summary={record.polish} />
 			<section className="space-y-3">
 				<div className="flex items-center justify-between gap-3">
@@ -1166,14 +1154,13 @@ function RecordDetail({
 								<button
 									key={attempt.id}
 									type="button"
-									aria-label={`查看${attempt.pipeline === "translation" ? "翻译" : "润色"}第 ${attempt.attempt_no} 次尝试详情`}
+									aria-label={`查看润色第 ${attempt.attempt_no} 次尝试详情`}
 									className="flex w-full items-start justify-between gap-3 py-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
 									onClick={() => onOpenAttempt(attempt.id)}
 								>
 									<span className="min-w-0">
 										<span className="block font-medium text-sm">
-											{attempt.pipeline === "translation" ? "翻译" : "润色"} ·
-											第 {attempt.attempt_no} 次
+											润色 · 第 {attempt.attempt_no} 次
 										</span>
 										<span className="text-muted-foreground mt-1 block truncate text-xs">
 											{models.join(" · ") || "未关联模型调用"}
@@ -1251,9 +1238,6 @@ export function AiOperationsRecordsSection({
 			? { from: initialFilters.from, before: initialFilters.before }
 			: initialRange(),
 	);
-	const [translationStatuses, setTranslationStatuses] = useState<
-		AiRecordStatus[]
-	>(initialFilters.translationStatus);
 	const [polishStatuses, setPolishStatuses] = useState<AiRecordStatus[]>(
 		initialFilters.polishStatus,
 	);
@@ -1352,7 +1336,6 @@ export function AiOperationsRecordsSection({
 				before:
 					next.before ??
 					(preset === "custom" ? range.before : currentFilters.before),
-				translationStatus: translationStatuses,
 				polishStatus: polishStatuses,
 				attemptMin: attemptRange.min,
 				attemptMax: attemptRange.max,
@@ -1369,7 +1352,6 @@ export function AiOperationsRecordsSection({
 			preset,
 			routeFilters,
 			tab,
-			translationStatuses,
 		],
 	);
 	const routeFiltersKey = aiRecordFiltersKey(routeFilters);
@@ -1383,7 +1365,6 @@ export function AiOperationsRecordsSection({
 		if (routeFilters.from && routeFilters.before) {
 			setRange({ from: routeFilters.from, before: routeFilters.before });
 		}
-		setTranslationStatuses(routeFilters.translationStatus);
 		setPolishStatuses(routeFilters.polishStatus);
 		setAttemptRange({
 			min: routeFilters.attemptMin,
@@ -1406,7 +1387,6 @@ export function AiOperationsRecordsSection({
 		appliedAttemptRange.min,
 		appliedAttemptRange.max,
 		polishStatuses,
-		translationStatuses,
 	]);
 	const appliedPageFilterKeyRef = useRef(pageFilterKey);
 	const listParams = useMemo(() => {
@@ -1422,9 +1402,6 @@ export function AiOperationsRecordsSection({
 		if (appliedAttemptRange.max !== null) {
 			params.set("attempt_max", String(appliedAttemptRange.max));
 		}
-		if (translationStatuses.length > 0 && tab !== "brief") {
-			params.set("translation_status", translationStatuses.join(","));
-		}
 		if (polishStatuses.length > 0) {
 			params.set("polish_status", polishStatuses.join(","));
 		}
@@ -1437,7 +1414,6 @@ export function AiOperationsRecordsSection({
 		selectedRange.before,
 		selectedRange.from,
 		tab,
-		translationStatuses,
 	]);
 	const listParamsKey = listParams.toString();
 	const listQueryKey = `${contentDemoIdentity}|${tab}?${listParamsKey}`;
@@ -1991,14 +1967,12 @@ export function AiOperationsRecordsSection({
 		}
 	};
 	const hasFilters =
-		translationStatuses.length > 0 ||
 		polishStatuses.length > 0 ||
 		attemptRange.min > 0 ||
 		attemptRange.max !== null ||
 		preset === "custom";
 	const clearFilters = () => {
 		const nextRange = initialRange();
-		setTranslationStatuses([]);
 		setPolishStatuses([]);
 		setAttemptRange(DEFAULT_ATTEMPT_RANGE);
 		setPreset("24h");
@@ -2007,7 +1981,6 @@ export function AiOperationsRecordsSection({
 			preset: "24h",
 			from: "",
 			before: "",
-			translationStatus: [],
 			polishStatus: [],
 			attemptMin: 0,
 			attemptMax: null,
@@ -2100,17 +2073,6 @@ export function AiOperationsRecordsSection({
 					<fieldset className="flex flex-wrap items-center gap-3 rounded-lg border border-border/70 bg-muted/30 p-2 sm:p-3">
 						<legend className="sr-only">处理状态筛选</legend>
 						<div className="flex min-w-0 flex-wrap items-center gap-2">
-							{tab !== "brief" ? (
-								<StatusFilterMenu
-									label="翻译"
-									value={translationStatuses}
-									onChange={(value) => {
-										setTranslationStatuses(value);
-										commitFilters({ translationStatus: value });
-									}}
-									disabled={loading}
-								/>
-							) : null}
 							<StatusFilterMenu
 								label="润色"
 								value={polishStatuses}

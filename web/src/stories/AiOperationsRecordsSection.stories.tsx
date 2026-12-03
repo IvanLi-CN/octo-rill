@@ -652,7 +652,7 @@ export const FilterChangeReadFailure: Story = {
 					});
 				}
 				if (url.pathname === "/api/admin/jobs/ai-records/release") {
-					if (url.searchParams.has("translation_status")) {
+					if (url.searchParams.has("polish_status")) {
 						return new Response(
 							JSON.stringify({
 								ok: false,
@@ -693,9 +693,9 @@ export const FilterChangeReadFailure: Story = {
 		const canvas = within(canvasElement);
 		const page = within(canvasElement.ownerDocument.body);
 		await waitFor(() => expect(canvas.getByRole("table")).toBeVisible());
-		await userEvent.click(canvas.getByRole("button", { name: "翻译筛选" }));
+		await userEvent.click(canvas.getByRole("button", { name: "润色筛选" }));
 		await userEvent.click(page.getByRole("checkbox", { name: "失败" }));
-		await userEvent.click(canvas.getByRole("button", { name: "翻译筛选" }));
+		await userEvent.click(canvas.getByRole("button", { name: "润色筛选" }));
 		await waitFor(() =>
 			expect(
 				page.getByRole("heading", { name: "记录暂时无法读取" }),
@@ -703,7 +703,7 @@ export const FilterChangeReadFailure: Story = {
 		);
 		expect(canvas.queryByRole("table")).toBeNull();
 		expect(
-			canvas.getByRole("button", { name: "翻译筛选" }).textContent,
+			canvas.getByRole("button", { name: "润色筛选" }).textContent,
 		).toContain("1 项已选");
 	},
 };

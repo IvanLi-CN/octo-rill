@@ -6351,7 +6351,7 @@ export function JobManagement({
 				className="space-y-4"
 			>
 				<div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-					<TabsList className="grid !h-[72px] w-full grid-cols-3 auto-rows-[32px] sm:grid-cols-4 lg:!h-auto lg:grid-cols-7 xl:inline-flex xl:w-auto">
+					<TabsList className="grid !h-[72px] w-full grid-cols-3 auto-rows-[32px] sm:grid-cols-4 lg:!h-auto lg:grid-cols-6 xl:inline-flex xl:w-auto">
 						<TabsTrigger
 							value="realtime"
 							className="!h-8 font-mono text-[11px] sm:text-xs"
@@ -6381,12 +6381,6 @@ export function JobManagement({
 							className="!h-8 font-mono text-[11px] sm:text-xs"
 						>
 							LLM调度
-						</TabsTrigger>
-						<TabsTrigger
-							value="translations"
-							className="!h-8 font-mono text-[11px] sm:text-xs"
-						>
-							翻译调度
 						</TabsTrigger>
 						<TabsTrigger
 							value="ai_records"

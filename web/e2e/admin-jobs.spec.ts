@@ -3149,17 +3149,7 @@ test("admin jobs tabs are URL-driven and support deep links plus history", async
 	await page.goto("/admin/jobs/translations", {
 		waitUntil: "domcontentloaded",
 	});
-	await expect(page).toHaveURL(/\/admin\/jobs\/translations\?view=queue$/);
-	await expect(page.getByRole("heading", { name: "需求队列" })).toBeVisible();
-	await page.getByRole("tab", { name: "任务记录" }).click();
-	await expect(page).toHaveURL(/\/admin\/jobs\/translations\?view=history$/);
-	await expect(page.getByRole("heading", { name: "任务记录" })).toBeVisible();
-	await page.goBack({ waitUntil: "commit" });
-	await expect(page).toHaveURL(/\/admin\/jobs\/translations\?view=queue$/);
-	await expect(page.getByRole("heading", { name: "需求队列" })).toBeVisible();
-	await page.goForward({ waitUntil: "commit" });
-	await expect(page).toHaveURL(/\/admin\/jobs\/translations\?view=history$/);
-	await expect(page.getByRole("heading", { name: "任务记录" })).toBeVisible();
+	await expect(page).toHaveURL(/\/admin\/jobs\/ai-records/);
 
 	await page.goto("/admin/jobs/llm", { waitUntil: "domcontentloaded" });
 	await expect(page).toHaveURL(/\/admin\/jobs\/llm$/);
@@ -3271,8 +3261,8 @@ test("content processing audit shows retry state, model, error, and call detail"
 		record,
 		attempts: [
 			{
-				id: "work-translation-1:1",
-				pipeline: "translation",
+				id: "work-polish-1:1",
+				pipeline: "polish",
 				attempt_no: 1,
 				trigger: "automatic_recovery",
 				status: "retry_scheduled",
@@ -3287,8 +3277,8 @@ test("content processing audit shows retry state, model, error, and call detail"
 				llm_calls: [llmCall],
 			},
 			{
-				id: "work-translation-1:2",
-				pipeline: "translation",
+				id: "work-polish-1:2",
+				pipeline: "polish",
 				attempt_no: 2,
 				trigger: "automatic_recovery",
 				status: "queued",
@@ -3324,12 +3314,6 @@ test("content processing audit shows retry state, model, error, and call detail"
 	await expect(
 		recordsTable.getByText("v2.31.0", { exact: true }),
 	).toBeVisible();
-	await page.getByRole("button", { name: "翻译筛选" }).click();
-	await page.getByRole("checkbox", { name: "排队中" }).check();
-	await expect
-		.poll(() => listRequests.at(-1)?.searchParams.get("translation_status"))
-		.toBe("queued");
-	await page.getByRole("checkbox", { name: "排队中" }).uncheck();
 	const recordTypeTabs = page
 		.getByRole("tabpanel", { name: "内容处理" })
 		.getByRole("tablist");
@@ -3373,7 +3357,6 @@ test("content processing audit shows retry state, model, error, and call detail"
 	await page.getByRole("button", { name: "查看 v2.31.0 详情" }).click();
 	const recordSheet = page.getByRole("dialog", { name: "记录详情" });
 	await expect(recordSheet).toBeVisible();
-	await expect(recordSheet.getByText("尝试 2 次")).toBeVisible();
 	await expect(recordSheet.getByText("尝试 1 次")).toBeVisible();
 	await expect(
 		recordSheet.getByText("gpt-4o-mini", { exact: true }),
@@ -3381,7 +3364,7 @@ test("content processing audit shows retry state, model, error, and call detail"
 	await expect(recordSheet.getByText("Markdown 结构校验失败")).toBeVisible();
 	await expect(
 		recordSheet
-			.getByRole("button", { name: "查看翻译第 2 次尝试详情" })
+			.getByRole("button", { name: "查看润色第 2 次尝试详情" })
 			.getByText("排队中", { exact: true }),
 	).toBeVisible();
 	await recordSheet.getByRole("button", { name: "关闭", exact: true }).click();
@@ -3391,7 +3374,7 @@ test("content processing audit shows retry state, model, error, and call detail"
 	await page.getByRole("button", { name: "查看 v2.31.0 详情" }).click();
 	await expect(recordSheet).toBeVisible();
 
-	await page.getByRole("button", { name: "查看翻译第 1 次尝试详情" }).click();
+	await page.getByRole("button", { name: "查看润色第 1 次尝试详情" }).click();
 	await expect(page.getByRole("dialog", { name: "尝试详情" })).toBeVisible();
 	const llmButton = page
 		.getByText("gpt-4o-mini", { exact: true })
@@ -3402,7 +3385,7 @@ test("content processing audit shows retry state, model, error, and call detail"
 	).toBeVisible();
 	await expect(page.getByText("mock llm failed")).toBeVisible();
 	await expect(page).toHaveURL(
-		/\/admin\/jobs\/ai-records\/release\/release-audit-1\?ai_attempt=work-translation-1%3A1&ai_llm=llm-call-1$/,
+		/\/admin\/jobs\/ai-records\/release\/release-audit-1\?ai_attempt=work-polish-1%3A1&ai_llm=llm-call-1$/,
 	);
 });
 
@@ -3475,10 +3458,10 @@ test("collection activity handoff keeps the selected map and list state", async 
 		`[data-activity-cell-id="${activityCellId}"]`,
 	);
 	await expect(activityCell).toBeVisible();
-	await page.getByRole("button", { name: "翻译筛选" }).click();
+	await page.getByRole("button", { name: "润色筛选" }).click();
 	await page.getByRole("checkbox", { name: "排队中" }).check();
 	await expect
-		.poll(() => listRequests.at(-1)?.searchParams.get("translation_status"))
+		.poll(() => listRequests.at(-1)?.searchParams.get("polish_status"))
 		.toBe("queued");
 	await page.keyboard.press("Escape");
 	await page.getByRole("button", { name: "下一页" }).click();
@@ -3496,8 +3479,10 @@ test("collection activity handoff keeps the selected map and list state", async 
 	await activityCell.click();
 	const recordSheet = page.getByRole("dialog", { name: "记录详情" });
 	await expect(recordSheet).toBeVisible();
-	await expect(recordSheet.getByText("尝试 0 次")).toBeVisible();
-	await expect(recordSheet.getByText("上次尝试 未尝试")).toBeVisible();
+	await expect(
+		recordSheet.getByRole("heading", { name: "润色" }),
+	).toBeVisible();
+	await expect(recordSheet.getByText("尝试 1 次")).toBeVisible();
 	await expect(page).toHaveURL(
 		/\/admin\/jobs\/ai-records\/release\/release-grid-21/,
 	);
@@ -3524,7 +3509,7 @@ test("collection activity handoff keeps the selected map and list state", async 
 	await expect
 		.poll(() => listRequests.at(-1)?.searchParams.get("page"))
 		.toBe("2");
-	await expect(page.getByRole("button", { name: "翻译筛选" })).toContainText(
+	await expect(page.getByRole("button", { name: "润色筛选" })).toContainText(
 		"1 项已选",
 	);
 	await expect
@@ -3745,7 +3730,7 @@ test("content processing empty state explains filter recovery", async ({
 		return route.fallback();
 	});
 
-	await page.goto("/admin/jobs/ai-records?ai_translation_status=failed", {
+	await page.goto("/admin/jobs/ai-records?ai_polish_status=failed", {
 		waitUntil: "domcontentloaded",
 	});
 	const emptyState = page.locator('[data-collection-empty-state="true"]');
@@ -3869,7 +3854,7 @@ test("content processing hides the previous query after a filter read failure", 
 		if (url.pathname !== "/api/admin/jobs/ai-records/release") {
 			return route.fallback();
 		}
-		if (url.searchParams.get("translation_status") === "failed") {
+		if (url.searchParams.get("polish_status") === "failed") {
 			return json(
 				route,
 				{
@@ -3889,14 +3874,14 @@ test("content processing hides the previous query after a filter read failure", 
 	await expect(recordsTable.getByText("v2.33.0", { exact: true })).toHaveCount(
 		1,
 	);
-	await page.getByRole("button", { name: "翻译筛选" }).click();
+	await page.getByRole("button", { name: "润色筛选" }).click();
 	await page.getByRole("checkbox", { name: "失败" }).check();
 
 	await expect(
 		page.getByRole("heading", { name: "记录暂时无法读取" }),
 	).toHaveCount(1);
 	await expect(page.getByRole("table")).toHaveCount(0);
-	await expect(page.getByRole("button", { name: "翻译筛选" })).toContainText(
+	await expect(page.getByRole("button", { name: "润色筛选" })).toContainText(
 		"1 项已选",
 	);
 });
@@ -5021,58 +5006,6 @@ test("admin refresh keeps existing jobs and llm calls visible", async ({
 	await expect(page.getByText("LLM 调度更新中...")).toHaveCount(0);
 });
 
-test("admin can inspect translation scheduler", async ({ page }) => {
-	await installAdminJobsMocks(page);
-
-	await page.goto("/admin/jobs");
-	await page.getByRole("tab", { name: "翻译调度" }).click({ force: true });
-	await expect(page.getByRole("heading", { name: "翻译调度" })).toBeVisible();
-	await expect(page.getByText("工作者板")).toBeVisible();
-	await expect(page.getByText("W4 · 用户专用")).toBeVisible();
-	const auditInput = page.getByLabel("发布记录 ID");
-	await auditInput.fill("290978079");
-	await page.getByRole("button", { name: "查询发布记录重试审计" }).click();
-	await expect(page.getByText("已安排重试").first()).toBeVisible();
-	await expect(page.getByText("自动重试").first()).toBeVisible();
-	await expect(page.getByText("Markdown 结构校验失败").first()).toBeVisible();
-	await page.getByRole("button", { name: "打开 W4 · 用户专用 详情" }).click();
-	await expect(page.getByRole("heading", { name: "工作者详情" })).toBeVisible();
-	await expect(page.getByText("translation-worker-4")).toBeVisible();
-	await page.getByRole("button", { name: "关闭" }).click();
-	await expect(page.getByRole("heading", { name: "工作者详情" })).toHaveCount(
-		0,
-	);
-	await expect(page.getByRole("tab", { name: "需求队列" })).toBeVisible();
-	const translationRequestRow = page
-		.getByText("feed.auto_translate:release:290978079")
-		.locator("xpath=ancestor::tr[1]");
-	await expect(translationRequestRow).toBeVisible();
-	await translationRequestRow.getByRole("button", { name: "详情" }).click();
-	await expect(
-		page.getByRole("heading", { name: "翻译请求详情" }),
-	).toBeVisible();
-	const requestDialog = page.getByLabel("翻译请求详情");
-	await expect(
-		requestDialog.getByText("release_detail · feed_body", { exact: true }),
-	).toBeVisible();
-	await expect(
-		requestDialog.getByText(
-			"entity 290978079 · producer_ref feed.auto_translate:release:290978079",
-		),
-	).toBeVisible();
-	await page.getByRole("button", { name: "查看批次" }).click();
-	await expect(
-		page.getByRole("heading", { name: "翻译批次详情" }),
-	).toBeVisible();
-	await expect(page.getByText("translation.scheduler.deadline")).toBeVisible();
-	await page.getByRole("button", { name: "打开 LLM 详情" }).click();
-	const llmDialog = page.getByRole("dialog", { name: "LLM 调用详情" });
-	await expect(
-		llmDialog.getByRole("heading", { name: "LLM 调用详情" }),
-	).toBeVisible();
-	await expect(llmDialog.getByText("llm-translation-1")).toBeVisible();
-});
-
 test("admin can update llm runtime settings from settings dialog", async ({
 	page,
 }) => {
@@ -5129,119 +5062,6 @@ test("admin refreshes llm scheduler via shared sse stream", async ({
 	await expect(
 		page.getByText("并发上限 5 · 可用 4 · 输入 1,047,576 tokens"),
 	).toBeVisible();
-});
-
-test("admin can update translation worker counts from settings dialog", async ({
-	page,
-}) => {
-	await installAdminJobsMocks(page);
-	await page.goto("/admin/jobs");
-	await page.getByRole("tab", { name: "翻译调度" }).click({ force: true });
-
-	const settingsButton = page.getByRole("button", {
-		name: "配置翻译 worker 数量",
-	});
-	await expect(settingsButton).toBeVisible();
-	await page.getByRole("tab", { name: "任务记录" }).click();
-	await expect(settingsButton).toBeVisible();
-	await settingsButton.click();
-
-	const dialog = page.getByRole("dialog", { name: "配置翻译 worker 数量" });
-	await expect(dialog).toBeVisible();
-	const generalInput = dialog.getByLabel("通用 worker 数量");
-	const dedicatedInput = dialog.getByLabel("用户专用 worker 数量");
-	await expect(generalInput).toHaveValue("3");
-	await expect(dedicatedInput).toHaveValue("1");
-	await generalInput.fill("0");
-	await dialog.getByRole("button", { name: "保存设置" }).click();
-	await expect(
-		dialog.getByText("通用 worker 数量必须是大于 0 的整数。"),
-	).toBeVisible();
-	await generalInput.fill("5");
-	await dedicatedInput.fill("2");
-	await dialog.getByRole("button", { name: "保存设置" }).click();
-	await expect(dialog).toHaveCount(0);
-	await expect(
-		page.getByText(
-			"目标配置为 5 个通用 worker 与 2 个用户专用 worker；下方展示实时槽位状态。",
-		),
-	).toBeVisible();
-	await expect(page.getByText("W7 · 用户专用")).toBeVisible();
-});
-
-test("translation worker drawer closes when resize removes the selected worker", async ({
-	page,
-}) => {
-	await installAdminJobsMocks(page);
-	await page.goto("/admin/jobs");
-	await page.getByRole("tab", { name: "翻译调度" }).click({ force: true });
-
-	await page.getByRole("button", { name: "打开 W3 · 通用 详情" }).click();
-	await expect(page.getByRole("heading", { name: "工作者详情" })).toBeVisible();
-	await expect(page.getByText("translation-worker-3")).toBeVisible();
-
-	await page.evaluate(() => {
-		const button = document.querySelector<HTMLButtonElement>(
-			'button[aria-label="配置翻译 worker 数量"]',
-		);
-		if (!button) {
-			throw new Error("translation settings button not found");
-		}
-		button.click();
-	});
-	const dialog = page.getByRole("dialog", { name: "配置翻译 worker 数量" });
-	await dialog.getByLabel("通用 worker 数量").fill("2");
-	await dialog.getByLabel("用户专用 worker 数量").fill("1");
-	await dialog.getByRole("button", { name: "保存设置" }).click();
-
-	await expect(dialog).toHaveCount(0);
-	await expect(page.getByRole("heading", { name: "工作者详情" })).toHaveCount(
-		0,
-	);
-	await expect(page.getByText("W3 · 通用")).toHaveCount(0);
-});
-
-test("admin refreshes translation scheduler via shared sse stream", async ({
-	page,
-}) => {
-	await installAdminJobsMocks(page, {
-		emitTranslationEvents: true,
-		delayRules: [
-			{
-				pathname: "/api/admin/jobs/translations/status",
-				afterCount: 1,
-				times: 1,
-				delayMs: 1200,
-			},
-			{
-				pathname: "/api/admin/jobs/translations/requests",
-				afterCount: 1,
-				times: 1,
-				delayMs: 1200,
-			},
-			{
-				pathname: "/api/admin/jobs/translations/batches",
-				afterCount: 1,
-				times: 1,
-				delayMs: 1200,
-			},
-		],
-	});
-
-	await page.goto("/admin/jobs");
-	await page.getByRole("tab", { name: "翻译调度" }).click({ force: true });
-	await expect(page.getByText("W4 · 用户专用")).toBeVisible();
-	const dedicatedWorkerCard = page
-		.getByText("W4 · 用户专用")
-		.locator("xpath=ancestor::div[.//*[normalize-space()='已工作时长']][1]");
-	const queuedRequestRow = page
-		.getByText("feed.auto_translate:release:290978079")
-		.locator("xpath=ancestor::tr[1]");
-	await expect(queuedRequestRow.getByText("已完成")).toBeVisible();
-	await expect(dedicatedWorkerCard.getByText("idle")).toBeVisible();
-	await page.getByRole("tab", { name: "任务记录" }).click();
-	await expect(page.getByRole("cell", { name: "deadline" })).toBeVisible();
-	await expect(page.getByRole("cell", { name: "W4" }).last()).toBeVisible();
 });
 
 test("admin jobs keeps header utilities inline on tablet widths", async ({
@@ -5313,47 +5133,6 @@ test("admin jobs keeps header utilities inline on tablet widths", async ({
 			expect(layout.loginRight).toBeLessThanOrEqual(layout.rowRight + 1);
 		});
 	}
-});
-
-test("admin translation scheduler falls back to single-line mobile lists", async ({
-	page,
-}) => {
-	await page.setViewportSize({ width: 390, height: 844 });
-	await installAdminJobsMocks(page);
-
-	await page.goto("/admin/jobs");
-	await expect(
-		page.locator("[data-app-meta-footer-hidden='false']"),
-	).toHaveCount(1);
-	await page.getByRole("tab", { name: "翻译调度" }).click({ force: true });
-	await expect(page.getByText("工作者板")).toBeVisible();
-	await expect(page.getByText("W4 · 用户专用")).toBeVisible();
-	await expect(
-		page.getByText("release_detail · feed_body · entity 290978079"),
-	).toBeVisible();
-
-	await page.evaluate(() => window.scrollTo(0, 900));
-	await page.waitForTimeout(120);
-	await expect(
-		page.locator("[data-app-meta-footer-hidden='true']"),
-	).toHaveCount(1);
-	await expect(page.locator("[data-admin-header-compact='true']")).toHaveCount(
-		1,
-	);
-
-	await page.evaluate(() => window.scrollTo(0, 360));
-	await page.waitForTimeout(120);
-	await expect(page.locator("[data-admin-header-compact='true']")).toHaveCount(
-		0,
-	);
-	await page.getByRole("tab", { name: "任务记录" }).click();
-	await expect(page.getByText("W4 · 请求 1 · work items 1")).toBeVisible();
-
-	await page.evaluate(() => window.scrollTo(0, 0));
-	await page.waitForTimeout(120);
-	await expect(
-		page.locator("[data-app-meta-footer-hidden='false']"),
-	).toHaveCount(1);
 });
 
 test("skipped subscription workflow renders skipped semantics", async ({
