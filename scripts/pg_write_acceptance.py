@@ -103,50 +103,6 @@ SKIPPED = [
         'classification': 'external', 'reason': 'translation result resolution calls the LLM provider',
     },
     {
-        'method': 'POST', 'route': '/translate/releases/batch',
-        'classification': 'external', 'reason': 'batch translation calls the LLM provider inline',
-    },
-    {
-        'method': 'POST', 'route': '/translate/releases/batch/stream',
-        'classification': 'external', 'reason': 'streaming batch translation calls the LLM provider',
-    },
-    {
-        'method': 'POST', 'route': '/translate/release',
-        'classification': 'external', 'reason': 'release translation calls the LLM provider inline',
-    },
-    {
-        'method': 'POST', 'route': '/translate/release/stream',
-        'classification': 'external', 'reason': 'streaming release translation calls the LLM provider',
-    },
-    {
-        'method': 'POST', 'route': '/api/translate/releases/batch',
-        'classification': 'external', 'reason': 'batch translation calls the LLM provider inline',
-    },
-    {
-        'method': 'POST', 'route': '/api/translate/releases/batch/stream',
-        'classification': 'external', 'reason': 'streaming batch translation calls the LLM provider',
-    },
-    {
-        'method': 'POST', 'route': '/api/translate/release',
-        'classification': 'external', 'reason': 'release translation calls the LLM provider inline',
-    },
-    {
-        'method': 'POST', 'route': '/api/translate/release/detail/batch',
-        'classification': 'external', 'reason': 'detail translation calls the LLM provider inline',
-    },
-    {
-        'method': 'POST', 'route': '/api/translate/release/detail',
-        'classification': 'external', 'reason': 'detail translation calls the LLM provider inline',
-    },
-    {
-        'method': 'POST', 'route': '/api/translate/notifications/batch',
-        'classification': 'external', 'reason': 'notification translation calls the LLM provider inline',
-    },
-    {
-        'method': 'POST', 'route': '/api/translate/notification',
-        'classification': 'external', 'reason': 'notification translation calls the LLM provider inline',
-    },
-    {
         'method': 'POST', 'route': '/api/webhooks/github/releases',
         'classification': 'external',
         'reason': 'postgres_webhook::receive is the GitHub webhook receiver',
@@ -215,16 +171,6 @@ SKIPPED = [
         'method': 'POST', 'route': '/api/admin/jobs/realtime/{task_id}/retry',
         'classification': 'scope',
         'reason': 'would requeue a production task outside the probe-owned task',
-    },
-    {
-        'method': 'PATCH', 'route': '/api/admin/jobs/translations/runtime-config',
-        'classification': 'scope',
-        'reason': 'translation scheduler settings write; not in the approved mutation set',
-    },
-    {
-        'method': 'PATCH', 'route': '/admin/jobs/translations/runtime-config',
-        'classification': 'scope',
-        'reason': 'translation scheduler settings write; not in the approved mutation set',
     },
     {
         'method': 'DELETE', 'route': '/api/me/passkeys/{passkey_id}',

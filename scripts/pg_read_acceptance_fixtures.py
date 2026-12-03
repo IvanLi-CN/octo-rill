@@ -6,7 +6,7 @@
 no imported production copy, so this script writes the smallest complete data
 set that makes each parameterized route exercisable: one admin, one visible
 repository with a release, a brief, a finished task, an LLM call, a migration
-operation, a translation request/batch and the cron/config singleton rows.
+operation, a smart translation request and the cron/config singleton rows.
 
 Opaque identifiers are deterministic so a failure is reproducible; the session
 cookie is created by `octo-rill-validation-session` against the same database.
@@ -36,7 +36,6 @@ BRIEF_ID = 'ci-read-brief'
 TASK_ID = 'ci-read-task'
 CALL_ID = 'ci-read-call'
 REQUEST_ID = 'ci-read-request'
-BATCH_ID = 'ci-read-batch'
 USAGE_ID = 'ci-read-usage'
 API_KEY_ID = 'ci-read-api-key'
 PASSKEY_ID = 'ci-read-passkey'
@@ -145,20 +144,11 @@ def seed(url, log_path):
         " max_wait_ms, source_hash, source_blocks_json, target_slots_json, status,"
         " result_status, title_zh, created_at, updated_at)"
         f" VALUES ('{REQUEST_ID}', 'async', 'ci', 'system', '{ADMIN_ID}', '{ADMIN_ID}',"
-        f" 'ci-ref', 'release_summary', 'default', '{RELEASE_ID}', 'zh-CN', 1000,"
+        f" 'release.smart.scheduler:{RELEASE_ID}', 'release_smart', 'feed_card',"
+        f" '{RELEASE_ID}', 'zh-CN', 0,"
         " 'ci-hash', '[]', '[]', 'completed', 'ready', 'CI 标题', now(), now())"
         " ON CONFLICT (id) DO NOTHING"
     )
-
-    statements.append(
-        "INSERT INTO public.translation_batches (id, partition_key, protocol_version,"
-        " model_profile, target_lang, trigger_reason, worker_slot, request_count,"
-        " item_count, estimated_input_tokens, status, created_at, updated_at)"
-        f" VALUES ('{BATCH_ID}', 'ci-partition', 'translation-request.v1',"
-        " 'ci-model', 'zh-CN', 'ci', 0, 1, 1, 10, 'completed', now(), now())"
-        " ON CONFLICT (id) DO NOTHING"
-    )
-
 
     statements.append(
         "INSERT INTO public.public_repo_release_usage (id, repo_id, owner_login, repo_name,"

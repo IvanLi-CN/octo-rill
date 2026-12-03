@@ -2,13 +2,14 @@
 """Sample global content-processing projections and check the API serves them.
 
 Production runs `content_processing_control.mode='global'`, so a release whose
-translation exists only in `content_result_projections` must still come back
-translated. The probe therefore samples releases that own a global projection
-and asserts the release-detail endpoint does not report them as missing.
+polished reading exists only in `content_result_projections` must still come
+back polished. The probe therefore samples releases that own a global polishing
+projection and asserts the release-detail endpoint does not report the smart
+reading as missing.
 
 The service under test must be started with an AI model configured
-(`AI_BASE_URL`/`AI_API_KEY`/`AI_MODEL`); legacy hides translations entirely when
-AI is disabled, which would make every case look missing.
+(`AI_BASE_URL`/`AI_API_KEY`/`AI_MODEL`); legacy hides polished readings entirely
+when AI is disabled, which would make every case look missing.
 """
 import argparse
 import json
@@ -52,7 +53,8 @@ def main():
         "FROM public.content_result_projections p "
         "JOIN public.repo_releases r ON r.release_id::text = p.canonical_resource_id "
         "JOIN public.user_release_visible_repos v ON v.repo_id = r.repo_id "
-        f"WHERE p.canonical_resource_type = 'release' AND p.pipeline = 'translation' "
+        f"WHERE p.canonical_resource_type = 'release' AND p.pipeline = 'polishing' "
+        f"AND p.variant = 'smart_public' "
         f"AND v.user_id = '{user_id}' "
         f"ORDER BY r.release_id DESC LIMIT {int(args.sample)}",
     ).splitlines()
@@ -76,17 +78,15 @@ def main():
                 body = json.loads(error.read())
             except Exception:
                 body = {}
-        translated = body.get('translated') if isinstance(body, dict) else None
-        translated_status = (translated or {}).get('status')
+        smart = body.get('smart') if isinstance(body, dict) else None
+        smart_status = (smart or {}).get('status')
         cases.append(
             {
                 'release_id': release_id,
                 'http_status': status,
-                'translated_status': translated_status,
-                'has_title': bool((translated or {}).get('title')),
-                'result': 'pass'
-                if status == 200 and translated_status in ('ready', 'stale')
-                else 'fail',
+                'smart_status': smart_status,
+                'has_title': bool((smart or {}).get('title')),
+                'result': 'pass' if status == 200 and smart_status == 'ready' else 'fail',
             }
         )
 
@@ -96,9 +96,7 @@ def main():
         'sample': len(cases),
         'passed': passed,
         'failed': len(cases) - passed,
-        'distinct_translated_status': sorted(
-            {(case['translated_status'] or 'absent') for case in cases}
-        ),
+        'distinct_smart_status': sorted({(case['smart_status'] or 'absent') for case in cases}),
         'cases': cases,
     }
     with open(args.output, 'w', encoding='utf-8') as handle:
@@ -111,11 +109,11 @@ def main():
                 'sample': len(cases),
                 'passed': passed,
                 'failed': len(cases) - passed,
-                'statuses': report['distinct_translated_status'],
+                'statuses': report['distinct_smart_status'],
             }
         )
     )
-    if cases and passed == 0 and set(report['distinct_translated_status']) == {'disabled'}:
+    if cases and passed == 0 and set(report['distinct_smart_status']) == {'disabled'}:
         print('hint: start the service with AI_BASE_URL/AI_API_KEY/AI_MODEL configured')
     return 1 if cases and passed != len(cases) else 0
 

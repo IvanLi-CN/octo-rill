@@ -11,15 +11,13 @@ import urllib.request
 def route_query_parameters(route, values):
     """Required query parameters that a bare path cannot express."""
     from urllib.parse import quote
-    if route.endswith('/attempt-events'):
-        return {'request_id': values['request_id']} if values.get('request_id') else {}
     if route.endswith('/search'):
         return {'q': 'release'}
     if route.endswith('/release-freshness'):
         return {'decision': 'fetch', 'reason': 'validation_probe'}
     if route.endswith('/releases/content'):
         release_id = values.get('release_id')
-        return {'release_ids': quote(release_id, safe=''), 'content': 'translated'} if release_id else {}
+        return {'release_ids': quote(release_id, safe=''), 'content': 'polished'} if release_id else {}
     if route.endswith('/admin/jobs/ai-records/{record_kind}') or route.endswith('/ai-records/{record_kind}/activity'):
         return {}
     return {}

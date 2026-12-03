@@ -29,10 +29,6 @@ TASK_TYPES = ('translation.generate', 'sync.releases', 'brief.daily_slot')
 RUNTIME_TASK_TYPES = (
     'translation.generate',
     'polish.backfill',
-    'translate.release.batch',
-    'translate.release',
-    'translate.release_detail',
-    'translate.notification',
     'sync.starred',
     'sync.releases',
     'sync.notifications',
@@ -136,10 +132,10 @@ def main():
                 f"0,{shell(created_at)},{shell(created_at)});"
             )
 
-        translate_ok = {'release_ids': [1, 2]}
-        task('translate-ok', TASK_TYPES[0], 'succeeded', translate_ok,
+        polish_ok = {'release_ids': [1, 2]}
+        task('polish-ok', TASK_TYPES[0], 'succeeded', polish_ok,
              {'items': [{'status': 'ready'}, {'status': 'ready'}]}, created_today)
-        task('translate-failed', TASK_TYPES[0], 'failed', translate_ok,
+        task('polish-failed', TASK_TYPES[0], 'failed', polish_ok,
              {'total': 2, 'error': 2}, created_today)
         task('sync-running', TASK_TYPES[1], 'running', {'repository_count': 3}, None, created_today)
         # Imported SQLite history: kept in the table, but never counted or rolled up.
@@ -161,11 +157,11 @@ def main():
         sql(
             "INSERT INTO public.llm_calls(id,status,source,model,created_at,updated_at,finished_at,error_text,"
             "scheduler_wait_ms,duration_ms,max_tokens,attempt_count,prompt_text) VALUES"
-            f"({shell(local_id('llm-1'))},'failed','translation','seed',{shell(iso(now - dt.timedelta(minutes=30)))},"
+            f"({shell(local_id('llm-1'))},'failed','polish','seed',{shell(iso(now - dt.timedelta(minutes=30)))},"
             f"{shell(iso(now - dt.timedelta(minutes=30)))},{shell(iso(now - dt.timedelta(minutes=30)))},'429 rate limit',0,10,100,1,'p'),"
             f"({shell(local_id('llm-2'))},'failed','summary','seed',{shell(iso(now - dt.timedelta(minutes=20)))},"
             f"{shell(iso(now - dt.timedelta(minutes=20)))},{shell(iso(now - dt.timedelta(minutes=20)))},'429 rate limit',0,10,100,1,'p'),"
-            f"({shell(local_id('llm-3'))},'succeeded','translation','seed',{shell(iso(now - dt.timedelta(minutes=10)))},"
+            f"({shell(local_id('llm-3'))},'succeeded','polish','seed',{shell(iso(now - dt.timedelta(minutes=10)))},"
             f"{shell(iso(now - dt.timedelta(minutes=10)))},{shell(iso(now - dt.timedelta(minutes=10)))},NULL,0,10,100,1,'p');"
         )
 
@@ -216,22 +212,22 @@ def main():
             check('summary.queued_tasks', body['summary']['queued_tasks'], 0)
             check('summary.running_tasks', body['summary']['running_tasks'], 1)
             check('summary.ongoing_by_task', body['summary']['ongoing_by_task'],
-                  {'translations': 0, 'sync': 1, 'briefs': 0, 'operations': 0})
+                  {'sync': 1, 'briefs': 0, 'operations': 0})
 
             check('today_live.date', body['today_live']['date'], today)
             check('today_live.running_tasks', body['today_live']['running_tasks'], 1)
 
             items = {item['task_type']: item for item in body['status_breakdown']['items']}
-            check('translate.total', items[TASK_TYPES[0]]['total'], 2)
+            check('polish.total', items[TASK_TYPES[0]]['total'], 2)
             check('status_item_types', set(items), set(RUNTIME_TASK_TYPES))
             check('legacy.excluded_from_breakdown', LEGACY_TASK_TYPE in items, False)
-            check('translate.total', items[TASK_TYPES[0]]['total'], 2)
-            check('translate.labels', items[TASK_TYPES[0]]['label'], '翻译生成')
-            check('translate.group', items[TASK_TYPES[0]]['task_group'], 'translation')
-            check('translate.business_counts', items[TASK_TYPES[0]]['business_counts'],
+            check('polish.total', items[TASK_TYPES[0]]['total'], 2)
+            check('polish.labels', items[TASK_TYPES[0]]['label'], '润色生成')
+            check('polish.group', items[TASK_TYPES[0]]['task_group'], 'operations')
+            check('polish.business_counts', items[TASK_TYPES[0]]['business_counts'],
                   {'ok': 1, 'partial': 0, 'failed': 1, 'disabled': 0})
-            check('translate.success_rate', items[TASK_TYPES[0]]['success_rate'], 0.5)
-            check('translate.business_success_rate', items[TASK_TYPES[0]]['business_success_rate'], 0.5)
+            check('polish.success_rate', items[TASK_TYPES[0]]['success_rate'], 0.5)
+            check('polish.business_success_rate', items[TASK_TYPES[0]]['business_success_rate'], 0.5)
             check('brief.old_task_excluded', items[TASK_TYPES[2]]['total'], 1)
             check('sync.running', items[TASK_TYPES[1]]['running'], 1)
             check('sync.group', items[TASK_TYPES[1]]['task_group'], 'sync')
@@ -246,10 +242,10 @@ def main():
             check('trend_dates_ascending', [point['date'] for point in points],
                   sorted(point['date'] for point in points))
             by_date = {point['date']: point for point in points}
-            check('trend_yesterday_translations', by_date[yesterday]['translations_total'], 4)
-            check('trend_yesterday_translations_failed', by_date[yesterday]['translations_failed'], 1)
+            check('trend_yesterday_operations', by_date[yesterday]['operations_total'], 4)
+            check('trend_yesterday_operations_failed', by_date[yesterday]['operations_failed'], 1)
             check('trend_yesterday_briefs', by_date[yesterday]['briefs_total'], 2)
-            check('trend_today_translations', by_date[today]['translations_total'], 2)
+            check('trend_today_operations', by_date[today]['operations_total'], 2)
             check('trend_today_sync', by_date[today]['sync_total'], 1)
             check('trend_legacy_excluded', by_date[yesterday]['sync_total'], 0)
             check('trend_today_active_users', by_date[today]['active_users'], 1)
@@ -259,7 +255,7 @@ def main():
             check('llm.top_reason', body['llm_health']['top_failure_reasons'],
                   [{'label': '429 rate limit', 'count': 2}])
             check('llm.top_sources', body['llm_health']['top_failure_sources'],
-                  [{'label': 'summary', 'count': 1}, {'label': 'translation', 'count': 1}])
+                  [{'label': 'summary', 'count': 1}, {'label': 'polish', 'count': 1}])
             check('llm.last_failure_at_present', isinstance(body['llm_health']['last_failure_at'], str), True)
 
             check('window_meta.selected', body['window_meta']['selected_window'], '7d')

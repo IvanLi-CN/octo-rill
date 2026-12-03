@@ -4,9 +4,8 @@
 //! PostgreSQL runtime state: `public.repo_releases`, the
 //! `public.user_release_visible_repos` visibility projection,
 //! `public.public_repo_release_usage` publication state, and the
-//! `public.ai_translations` translation cache. In global content-processing
-//! mode the translated/detail/smart payloads come from
-//! [`crate::postgres_content_overlay`] instead.
+//! `public.ai_translations` smart cache. In global content-processing mode the
+//! polished payloads come from [`crate::postgres_content_overlay`] instead.
 
 use std::{
     cmp::Ordering,
@@ -41,10 +40,6 @@ use crate::{
 const SESSION_KEY_USER_ID: &str = "user_id";
 const PUBLIC_RELEASE_HIGHLIGHT_ID_LIMIT: usize = 20;
 const PUBLIC_RELEASE_HIGHLIGHT_WINDOW_LIMIT: i64 = 30;
-const RELEASE_DETAIL_MARKDOWN_MISMATCH_ERROR: &str =
-    "release detail translation failed to preserve markdown structure";
-const ANNOUNCEMENT_DETAIL_MARKDOWN_MISMATCH_ERROR: &str =
-    "announcement detail translation failed to preserve markdown structure";
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -362,11 +357,11 @@ fn resolve_release_full_name(html_url: &str, repo_id: i64) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Translation payload helpers
+// Smart payload helpers
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
-struct TranslationJson {
+struct SummaryJson {
     title_zh: Option<String>,
     summary_md: Option<String>,
     body_md: Option<String>,
@@ -399,15 +394,13 @@ fn extract_json_object_span(raw: &str) -> Option<&str> {
     Some(raw[start..=end].trim())
 }
 
-fn parse_translation_json(raw: &str) -> Option<TranslationJson> {
-    fn parse_direct(raw: &str) -> Option<TranslationJson> {
-        let parsed = serde_json::from_str::<TranslationJson>(raw)
-            .ok()
-            .or_else(|| {
-                let inner = serde_json::from_str::<String>(raw).ok()?;
-                serde_json::from_str::<TranslationJson>(&inner).ok()
-            })?;
-        Some(TranslationJson {
+fn parse_summary_json(raw: &str) -> Option<SummaryJson> {
+    fn parse_direct(raw: &str) -> Option<SummaryJson> {
+        let parsed = serde_json::from_str::<SummaryJson>(raw).ok().or_else(|| {
+            let inner = serde_json::from_str::<String>(raw).ok()?;
+            serde_json::from_str::<SummaryJson>(&inner).ok()
+        })?;
+        Some(SummaryJson {
             title_zh: parsed.title_zh,
             summary_md: parsed.summary_md.map(|s| s.replace("\\n", "\n")),
             body_md: parsed.body_md.map(|s| s.replace("\\n", "\n")),
@@ -419,8 +412,8 @@ fn parse_translation_json(raw: &str) -> Option<TranslationJson> {
         .or_else(|| extract_json_object_span(trimmed).and_then(parse_direct))
 }
 
-fn extract_translation_from_json_blob(raw: &str) -> Option<(Option<String>, Option<String>)> {
-    let parsed = parse_translation_json(raw)?;
+fn extract_summary_from_json_blob(raw: &str) -> Option<(Option<String>, Option<String>)> {
+    let parsed = parse_summary_json(raw)?;
     let title = parsed
         .title_zh
         .as_deref()
@@ -440,7 +433,7 @@ fn extract_translation_from_json_blob(raw: &str) -> Option<(Option<String>, Opti
     }
 }
 
-fn normalize_translation_fields(
+fn normalize_summary_fields(
     raw_title: Option<String>,
     raw_summary: Option<String>,
 ) -> (Option<String>, Option<String>) {
@@ -462,7 +455,7 @@ fn normalize_translation_fields(
             || trimmed.contains("\"title_zh\"")
             || trimmed.contains("\"body_md\"");
         if looks_like_embedded_json {
-            if let Some((blob_title, blob_summary)) = extract_translation_from_json_blob(raw) {
+            if let Some((blob_title, blob_summary)) = extract_summary_from_json_blob(raw) {
                 if title.is_none() {
                     title = blob_title;
                 }
@@ -475,7 +468,7 @@ fn normalize_translation_fields(
     (title, summary)
 }
 
-fn translation_error_metadata(
+fn smart_error_metadata(
     error_text: Option<&str>,
 ) -> (Option<&'static str>, Option<&'static str>, Option<String>) {
     match crate::translation_error::classify_translation_error(error_text) {
@@ -488,33 +481,6 @@ fn translation_error_metadata(
     }
 }
 
-pub(crate) fn translated_item_json(
-    status: &str,
-    title: Option<String>,
-    summary: Option<String>,
-    auto_translate: Option<bool>,
-    error_text: Option<&str>,
-    request_id: Option<String>,
-) -> Value {
-    let (error_code, error_summary, error_detail) = translation_error_metadata(error_text);
-    let mut item = json!({
-        "lang": "zh-CN",
-        "status": status,
-        "title": title,
-        "summary": summary,
-        "error_code": error_code,
-        "error_summary": error_summary,
-        "error_detail": error_detail,
-    });
-    if let Some(request_id) = request_id {
-        item["request_id"] = json!(request_id);
-    }
-    if let Some(auto_translate) = auto_translate {
-        item["auto_translate"] = json!(auto_translate);
-    }
-    item
-}
-
 fn smart_item_json(
     status: &str,
     title: Option<String>,
@@ -524,7 +490,7 @@ fn smart_item_json(
     request_id: Option<String>,
     reading: Option<Value>,
 ) -> Value {
-    let (error_code, error_summary, error_detail) = translation_error_metadata(error_text);
+    let (error_code, error_summary, error_detail) = smart_error_metadata(error_text);
     let mut item = json!({
         "lang": "zh-CN",
         "status": status,
@@ -546,80 +512,10 @@ fn smart_item_json(
     item
 }
 
-fn translated_terminal_item(
-    status: &str,
-    error_text: Option<&str>,
-    request_id: Option<String>,
-) -> Option<Value> {
-    let window = request_id.clone();
-    match status {
-        "disabled" => Some(translated_item_json(
-            "disabled", None, None, None, None, window,
-        )),
-        "missing" | "error" => Some(translated_item_json(
-            status,
-            None,
-            None,
-            Some(false),
-            if status == "error" { error_text } else { None },
-            window,
-        )),
-        "failed" => Some(translated_item_json(
-            "error",
-            None,
-            None,
-            Some(false),
-            error_text,
-            window,
-        )),
-        "queued" | "running" | "not_applicable" | "deferred_provider" | "blocked_config"
-        | "cancelled" | "superseded" => Some(translated_item_json(
-            status,
-            None,
-            None,
-            Some(true),
-            error_text,
-            window,
-        )),
-        _ => None,
-    }
-}
-
-fn translated_ready_item(
-    raw_title: Option<String>,
-    raw_summary: Option<String>,
-    auto_translate: Option<bool>,
-    request_id: Option<String>,
-) -> Option<Value> {
-    let (title, summary) = normalize_translation_fields(raw_title, raw_summary);
-    if title.is_none() && summary.is_none() {
-        return None;
-    }
-    Some(translated_item_json(
-        "ready",
-        title,
-        summary,
-        auto_translate,
-        None,
-        request_id,
-    ))
-}
-
-fn translated_missing_item(auto_translate: bool, request_id: Option<String>) -> Value {
-    translated_item_json(
-        "missing",
-        None,
-        None,
-        if auto_translate { None } else { Some(false) },
-        None,
-        request_id,
-    )
-}
-
-/// Attach the legacy `request_id` / `auto_translate` metadata to a translated
-/// item. Both fields are optional in the response contract and stay omitted
-/// when unknown.
-pub(crate) fn apply_translation_request_metadata(
+/// Attach the legacy `request_id` / `auto_translate` metadata to a smart item.
+/// Both fields are optional in the response contract and stay omitted when
+/// unknown.
+pub(crate) fn apply_smart_request_metadata(
     item: &mut Value,
     request_id: Option<String>,
     auto_translate: bool,
@@ -632,21 +528,21 @@ pub(crate) fn apply_translation_request_metadata(
     }
 }
 
-/// In-flight state of the legacy `ai_translations` cache for a release.
+/// In-flight state of the legacy `ai_translations` smart cache for a release.
 ///
-/// Returns `(translation, smart)`. A ready cache row with an active work item
-/// also counts: that is the legacy refresh-in-flight projection, which keeps
-/// showing the retained text while new work runs.
-pub(crate) async fn legacy_release_in_flight(
+/// A ready cache row with an active work item also counts: that is the legacy
+/// refresh-in-flight projection, which keeps showing the retained reading while
+/// new work runs.
+pub(crate) async fn legacy_release_smart_in_flight(
     pool: &PgPool,
     user_id: Option<&str>,
     entity_id: &str,
-) -> Result<(bool, bool), sqlx::Error> {
+) -> Result<bool, sqlx::Error> {
     let rows = sqlx::query_scalar::<_, String>(
         "SELECT DISTINCT t.entity_type FROM public.ai_translations t \
          LEFT JOIN public.translation_work_items w ON w.id = t.active_work_item_id \
          WHERE t.entity_id = $1 \
-           AND t.entity_type IN ('release_detail', 'release_smart') \
+           AND t.entity_type = 'release_smart' \
            AND t.lang = 'zh-CN' \
            AND ($2::text IS NULL OR t.user_id = $2) \
            AND (t.status IN ('queued', 'running') \
@@ -656,12 +552,9 @@ pub(crate) async fn legacy_release_in_flight(
     .bind(user_id)
     .fetch_all(pool)
     .await?;
-    Ok((
-        rows.iter()
-            .any(|entity_type| entity_type == "release_detail"),
-        rows.iter()
-            .any(|entity_type| entity_type == "release_smart"),
-    ))
+    Ok(rows
+        .iter()
+        .any(|entity_type| entity_type == "release_smart"))
 }
 
 fn smart_terminal_item(
@@ -734,7 +627,7 @@ fn smart_ready_item(
     auto_translate: Option<bool>,
     request_id: Option<String>,
 ) -> Option<Value> {
-    let (title, summary) = normalize_translation_fields(raw_title, raw_summary);
+    let (title, summary) = normalize_summary_fields(raw_title, raw_summary);
     summary.as_ref()?;
     Some(smart_item_json(
         "ready",
@@ -754,7 +647,7 @@ fn smart_ready_item_with_reading(
     auto_translate: Option<bool>,
     request_id: Option<String>,
 ) -> Option<Value> {
-    let (title, summary) = normalize_translation_fields(raw_title, raw_summary);
+    let (title, summary) = normalize_summary_fields(raw_title, raw_summary);
     if title.is_none() && summary.is_none() && reading.is_none() {
         return None;
     }
@@ -884,14 +777,6 @@ fn repo_visual_json(
     }))
 }
 
-fn release_detail_translation_ready(body: Option<&str>, summary: Option<&str>) -> bool {
-    let body_has_content = body.map(str::trim).is_some_and(|s| !s.is_empty());
-    if !body_has_content {
-        return true;
-    }
-    summary.map(str::trim).is_some_and(|s| !s.is_empty())
-}
-
 // ---------------------------------------------------------------------------
 // Authenticated release detail
 // ---------------------------------------------------------------------------
@@ -912,12 +797,6 @@ struct ReleaseDetailRow {
     is_prerelease: i64,
     is_draft: i64,
     previous_tag_name: Option<String>,
-    trans_source_hash: Option<String>,
-    trans_status: Option<String>,
-    trans_title: Option<String>,
-    trans_summary: Option<String>,
-    trans_error_text: Option<String>,
-    trans_work_status: Option<String>,
     smart_source_hash: Option<String>,
     smart_status: Option<String>,
     smart_title: Option<String>,
@@ -942,12 +821,6 @@ const RELEASE_DETAIL_SELECT: &str = r#"
           r.is_prerelease,
           r.is_draft,
           rp.previous_tag_name,
-          t.source_hash AS trans_source_hash,
-          t.status AS trans_status,
-          t.title AS trans_title,
-          t.summary AS trans_summary,
-          t.error_text AS trans_error_text,
-          tw.status AS trans_work_status,
           s.source_hash AS smart_source_hash,
           s.status AS smart_status,
           s.title AS smart_title,
@@ -967,14 +840,6 @@ const RELEASE_DETAIL_SELECT: &str = r#"
           ON rp.release_id = r.release_id
         LEFT JOIN public.user_release_visible_repos sr
           ON sr.user_id = $1 AND sr.repo_id = r.repo_id
-        LEFT JOIN public.ai_translations t
-          ON t.user_id = $1
-          AND t.entity_type = 'release_detail'
-          AND t.entity_id = r.release_id::text
-          AND t.lang = 'zh-CN'
-          AND t.status IN ('ready', 'disabled', 'missing', 'error')
-        LEFT JOIN public.translation_work_items tw
-          ON tw.id = t.active_work_item_id
         LEFT JOIN public.ai_translations s
           ON s.user_id = $1
           AND s.entity_type = 'release_smart'
@@ -1033,16 +898,13 @@ async fn build_release_detail_response(
         .filter(|s| !s.is_empty())
         .unwrap_or(&row.tag_name)
         .to_owned();
-    let original_body = row.body.clone().unwrap_or_default();
     let resolved_full_name = resolve_release_full_name(&row.html_url, row.repo_id);
     let overlay = postgres_content_overlay::OverlayState::load(&state.runtime.pool).await;
 
-    let mut translated: Option<Value>;
     if overlay.is_global() {
         let source = postgres_content_overlay::ReleaseSource {
             release_id: row.release_id,
             repo_full_name: &resolved_full_name,
-            repo_identity: &resolved_full_name,
             tag_name: &row.tag_name,
             name: row.name.as_deref(),
             body: row.body.as_deref(),
@@ -1060,25 +922,11 @@ async fn build_release_detail_response(
         )
         .await
         .map_err(ApiError::internal)?;
-        let translation = processing
-            .translation
-            .map(|projection| (projection.status, projection.payload));
         let smart_projection = processing
             .smart
             .map(|projection| (projection.status, projection.payload));
-        let translation_status = translation.as_ref().map(|(status, _)| status.clone());
         let smart_status = smart_projection.as_ref().map(|(status, _)| status.clone());
-        // The legacy detail reader named the request that produced the served
-        // payload and flagged queued/running projections as auto-translated.
         let release_key = row.release_id.to_string();
-        let translation_request_id = postgres_content_overlay::latest_translation_request_id(
-            &state.runtime.pool,
-            release_key.as_str(),
-            &postgres_content_overlay::RELEASE_TRANSLATION_REQUEST_KINDS,
-            None,
-        )
-        .await
-        .map_err(ApiError::internal)?;
         let smart_request_id = postgres_content_overlay::latest_translation_request_id(
             &state.runtime.pool,
             release_key.as_str(),
@@ -1087,9 +935,6 @@ async fn build_release_detail_response(
         )
         .await
         .map_err(ApiError::internal)?;
-        let translation_in_flight = translation_status
-            .as_deref()
-            .is_some_and(postgres_content_overlay::is_active_work_status);
         let smart_in_flight = smart_projection
             .as_ref()
             .is_some_and(|(status, _)| postgres_content_overlay::is_active_work_status(status));
@@ -1099,48 +944,6 @@ async fn build_release_detail_response(
                 .and_then(|(_, payload)| payload.get(key))
                 .and_then(Value::as_str)
                 .map(str::to_owned)
-        };
-        translated = match translation_status.as_deref() {
-            Some("ready") => {
-                let title = project_string(&translation, "title_zh");
-                let summary = project_string(&translation, "body_md")
-                    .or_else(|| project_string(&translation, "summary_md"));
-                if release_detail_translation_ready(
-                    Some(original_body.as_str()),
-                    summary.as_deref(),
-                ) {
-                    Some(translated_item_json(
-                        "ready", title, summary, None, None, None,
-                    ))
-                } else {
-                    Some(translated_item_json(
-                        "error",
-                        None,
-                        None,
-                        Some(false),
-                        Some(RELEASE_DETAIL_MARKDOWN_MISMATCH_ERROR),
-                        None,
-                    ))
-                }
-            }
-            Some("queued" | "running" | "deferred_provider" | "blocked_config") => {
-                let title = project_string(&translation, "title_zh");
-                let summary = project_string(&translation, "body_md")
-                    .or_else(|| project_string(&translation, "summary_md"));
-                translated_ready_item(title, summary, Some(true), None)
-                    .or_else(|| Some(translated_missing_item(true, None)))
-            }
-            Some(status) => translated_terminal_item(status, None, None).or_else(|| {
-                Some(translated_item_json(
-                    status,
-                    None,
-                    None,
-                    Some(false),
-                    None,
-                    None,
-                ))
-            }),
-            None => Some(translated_missing_item(true, None)),
         };
         let (smart_reading, smart_reading_incompatible) = smart_projection
             .as_ref()
@@ -1189,25 +992,12 @@ async fn build_release_detail_response(
         {
             smart["reading"] = reading;
         }
-        if let Some(item) = translated.as_mut() {
-            apply_translation_request_metadata(item, translation_request_id, translation_in_flight);
-        }
         if let Some(item) = smart.as_mut() {
-            apply_translation_request_metadata(item, smart_request_id, smart_in_flight);
+            apply_smart_request_metadata(item, smart_request_id, smart_in_flight);
         }
-        return Ok(release_detail_body(
-            row,
-            resolved_full_name,
-            translated,
-            smart,
-        ));
+        return Ok(release_detail_body(row, resolved_full_name, smart));
     }
 
-    let source_hash = crate::content_source_identity::release_detail_source_hash(
-        &resolved_full_name,
-        original_title.as_str(),
-        original_body.as_str(),
-    );
     let smart_body = crate::release_content::release_feed_body(row.body.as_deref());
     let smart_source_hash = crate::content_source_identity::release_smart_feed_source_hash(
         row.release_id.to_string().as_str(),
@@ -1217,63 +1007,13 @@ async fn build_release_detail_response(
         &row.tag_name,
         row.previous_tag_name.as_deref(),
     );
-    let translation_fresh = row.trans_source_hash.as_deref() == Some(source_hash.as_str());
     let smart_fresh = row.smart_source_hash.as_deref() == Some(smart_source_hash.as_str());
-    let refresh_in_flight = !translation_fresh
-        && row.trans_status.as_deref() == Some("ready")
-        && matches!(
-            row.trans_work_status.as_deref(),
-            Some("queued" | "batched" | "running")
-        );
     let smart_refresh_in_flight = !smart_fresh
         && row.smart_status.as_deref() == Some("ready")
         && matches!(
             row.smart_work_status.as_deref(),
             Some("queued" | "batched" | "running")
         );
-
-    let mut translated = if state.ai_model.is_none() {
-        Some(translated_item_json(
-            "disabled", None, None, None, None, None,
-        ))
-    } else {
-        match (translation_fresh, row.trans_status.as_deref()) {
-            (true, Some("ready"))
-                if release_detail_translation_ready(
-                    Some(original_body.as_str()),
-                    row.trans_summary.as_deref(),
-                ) =>
-            {
-                Some(translated_item_json(
-                    "ready",
-                    row.trans_title.clone(),
-                    row.trans_summary.clone(),
-                    None,
-                    None,
-                    None,
-                ))
-            }
-            (true, Some("ready")) => Some(translated_item_json(
-                "error",
-                None,
-                None,
-                None,
-                Some(RELEASE_DETAIL_MARKDOWN_MISMATCH_ERROR),
-                None,
-            )),
-            (false, Some("ready")) if refresh_in_flight => translated_ready_item(
-                row.trans_title.clone(),
-                row.trans_summary.clone(),
-                None,
-                None,
-            )
-            .or_else(|| Some(translated_missing_item(false, None))),
-            (true, Some(status)) => {
-                translated_terminal_item(status, row.trans_error_text.as_deref(), None)
-            }
-            _ => Some(translated_missing_item(true, None)),
-        }
-    };
 
     let mut smart = if state.ai_model.is_none() {
         Some(smart_item_json(
@@ -1306,14 +1046,6 @@ async fn build_release_detail_response(
     };
 
     let release_key = row.release_id.to_string();
-    let translation_request_id = postgres_content_overlay::latest_translation_request_id(
-        &state.runtime.pool,
-        release_key.as_str(),
-        &postgres_content_overlay::RELEASE_TRANSLATION_REQUEST_KINDS,
-        Some(user_id),
-    )
-    .await
-    .map_err(ApiError::internal)?;
     let smart_request_id = postgres_content_overlay::latest_translation_request_id(
         &state.runtime.pool,
         release_key.as_str(),
@@ -1322,37 +1054,24 @@ async fn build_release_detail_response(
     )
     .await
     .map_err(ApiError::internal)?;
-    let (translation_in_flight, smart_in_flight) =
-        legacy_release_in_flight(&state.runtime.pool, Some(user_id), release_key.as_str())
+    let smart_in_flight =
+        legacy_release_smart_in_flight(&state.runtime.pool, Some(user_id), release_key.as_str())
             .await
             .map_err(ApiError::internal)?;
-    if let Some(item) = translated.as_mut() {
-        apply_translation_request_metadata(
-            item,
-            translation_request_id,
-            translation_in_flight || refresh_in_flight,
-        );
-    }
     if let Some(item) = smart.as_mut() {
-        apply_translation_request_metadata(
+        apply_smart_request_metadata(
             item,
             smart_request_id,
             smart_in_flight || smart_refresh_in_flight,
         );
     }
 
-    Ok(release_detail_body(
-        row,
-        resolved_full_name,
-        translated,
-        smart,
-    ))
+    Ok(release_detail_body(row, resolved_full_name, smart))
 }
 
 fn release_detail_body(
     row: ReleaseDetailRow,
     resolved_full_name: String,
-    translated: Option<Value>,
     smart: Option<Value>,
 ) -> Value {
     let repo_visual = repo_visual_json(
@@ -1372,7 +1091,6 @@ fn release_detail_body(
         "published_at": row.published_at,
         "is_prerelease": row.is_prerelease,
         "is_draft": row.is_draft,
-        "translated": crate::translation_retirement::hide_translated(translated),
         "smart": smart,
     })
 }
@@ -1956,13 +1674,7 @@ async fn fetch_live_announcement_detail_for_user(
 }
 
 #[derive(Debug, Default, FromRow)]
-struct AnnouncementTranslationStateRow {
-    trans_source_hash: Option<String>,
-    trans_status: Option<String>,
-    trans_title: Option<String>,
-    trans_summary: Option<String>,
-    trans_error_text: Option<String>,
-    trans_work_status: Option<String>,
+struct AnnouncementSmartStateRow {
     smart_source_hash: Option<String>,
     smart_status: Option<String>,
     smart_title: Option<String>,
@@ -1971,20 +1683,14 @@ struct AnnouncementTranslationStateRow {
     smart_work_status: Option<String>,
 }
 
-async fn load_announcement_translation_state(
+async fn load_announcement_smart_state(
     pool: &PgPool,
     user_id: &str,
     discussion_key: &str,
-) -> Result<AnnouncementTranslationStateRow, ApiError> {
-    let row = sqlx::query_as::<_, AnnouncementTranslationStateRow>(
+) -> Result<AnnouncementSmartStateRow, ApiError> {
+    let row = sqlx::query_as::<_, AnnouncementSmartStateRow>(
         r#"
         SELECT
-          t.source_hash AS trans_source_hash,
-          t.status AS trans_status,
-          t.title AS trans_title,
-          t.summary AS trans_summary,
-          t.error_text AS trans_error_text,
-          tw.status AS trans_work_status,
           s.source_hash AS smart_source_hash,
           s.status AS smart_status,
           s.title AS smart_title,
@@ -1992,14 +1698,6 @@ async fn load_announcement_translation_state(
           s.error_text AS smart_error_text,
           sw.status AS smart_work_status
         FROM (SELECT 1) seed
-        LEFT JOIN public.ai_translations t
-          ON t.user_id = $1
-          AND t.entity_type = 'announcement_detail'
-          AND t.entity_id = $2
-          AND t.lang = 'zh-CN'
-          AND t.status IN ('ready', 'disabled', 'missing', 'error')
-        LEFT JOIN public.translation_work_items tw
-          ON tw.id = t.active_work_item_id
         LEFT JOIN public.ai_translations s
           ON s.user_id = $1
           AND s.entity_type = 'announcement_smart'
@@ -2028,10 +1726,8 @@ async fn build_announcement_detail_response(
         &source.repo_full_name,
         source.discussion_number,
     );
-    let original_body = source.body.clone().unwrap_or_default();
     let overlay = postgres_content_overlay::OverlayState::load(&state.runtime.pool).await;
 
-    let translated: Option<Value>;
     let smart: Option<Value>;
     if overlay.is_global() {
         let announcement = postgres_content_overlay::AnnouncementSource {
@@ -2048,9 +1744,6 @@ async fn build_announcement_detail_response(
         )
         .await
         .map_err(ApiError::internal)?;
-        let translation = processing
-            .translation
-            .map(|projection| (projection.status, projection.payload));
         let smart_projection = processing
             .smart
             .map(|projection| (projection.status, projection.payload));
@@ -2063,44 +1756,6 @@ async fn build_announcement_detail_response(
         };
         let project_status =
             |project: &Option<(String, Value)>| project.as_ref().map(|(status, _)| status.clone());
-        translated = match project_status(&translation).as_deref() {
-            Some("ready") => Some(translated_item_json(
-                "ready",
-                project_string(&translation, "title_zh"),
-                project_string(&translation, "body_md")
-                    .or_else(|| project_string(&translation, "summary_md")),
-                None,
-                None,
-                None,
-            )),
-            Some("queued" | "running" | "deferred_provider")
-                if project_string(&translation, "body_md").is_some()
-                    || project_string(&translation, "summary_md").is_some() =>
-            {
-                Some(translated_item_json(
-                    "ready",
-                    project_string(&translation, "title_zh"),
-                    project_string(&translation, "body_md")
-                        .or_else(|| project_string(&translation, "summary_md")),
-                    Some(true),
-                    None,
-                    None,
-                ))
-            }
-            Some("failed") => Some(translated_item_json(
-                "error",
-                None,
-                None,
-                Some(false),
-                Some("global content processing failed"),
-                None,
-            )),
-            Some("queued" | "running" | "deferred_provider" | "blocked_config") => {
-                Some(translated_missing_item(true, None))
-            }
-            Some(status) => translated_terminal_item(status, None, None),
-            None => Some(translated_missing_item(true, None)),
-        };
         smart = match project_status(&smart_projection).as_deref() {
             Some("ready") => Some(smart_item_json(
                 "ready",
@@ -2139,23 +1794,12 @@ async fn build_announcement_detail_response(
             Some(status) => smart_terminal_item(status, None, None),
             None => Some(smart_missing_item(None, None)),
         };
-        return Ok(announcement_detail_body(
-            source,
-            discussion_key,
-            translated,
-            smart,
-        ));
+        return Ok(announcement_detail_body(source, discussion_key, smart));
     }
 
-    let translation_state =
-        load_announcement_translation_state(&state.runtime.pool, user_id, discussion_key.as_str())
+    let smart_state =
+        load_announcement_smart_state(&state.runtime.pool, user_id, discussion_key.as_str())
             .await?;
-    let source_hash = crate::content_source_identity::announcement_detail_source_hash(
-        &source.repo_full_name,
-        Some(source.discussion_number),
-        source.title.as_str(),
-        original_body.as_str(),
-    );
     let smart_source_hash = crate::content_source_identity::announcement_smart_feed_source_hash(
         discussion_key.as_str(),
         source.repo_full_name.as_str(),
@@ -2163,77 +1807,27 @@ async fn build_announcement_detail_response(
         source.title.as_str(),
         source.body.as_deref(),
     );
-    let translation_fresh =
-        translation_state.trans_source_hash.as_deref() == Some(source_hash.as_str());
-    let smart_fresh =
-        translation_state.smart_source_hash.as_deref() == Some(smart_source_hash.as_str());
-    let translation_refresh_in_flight = !translation_fresh
-        && translation_state.trans_status.as_deref() == Some("ready")
-        && matches!(
-            translation_state.trans_work_status.as_deref(),
-            Some("queued" | "batched" | "running")
-        );
+    let smart_fresh = smart_state.smart_source_hash.as_deref() == Some(smart_source_hash.as_str());
     let smart_refresh_in_flight = !smart_fresh
-        && translation_state.smart_status.as_deref() == Some("ready")
+        && smart_state.smart_status.as_deref() == Some("ready")
         && matches!(
-            translation_state.smart_work_status.as_deref(),
+            smart_state.smart_work_status.as_deref(),
             Some("queued" | "batched" | "running")
         );
-
-    let translated = if state.ai_model.is_none() {
-        Some(translated_item_json(
-            "disabled", None, None, None, None, None,
-        ))
-    } else if translation_fresh {
-        if let Some(status) = translation_state.trans_status.as_deref()
-            && status != "ready"
-        {
-            translated_terminal_item(status, translation_state.trans_error_text.as_deref(), None)
-        } else {
-            let (title, summary) = normalize_translation_fields(
-                translation_state.trans_title.clone(),
-                translation_state.trans_summary.clone(),
-            );
-            if !release_detail_translation_ready(Some(original_body.as_str()), summary.as_deref()) {
-                Some(translated_item_json(
-                    "error",
-                    None,
-                    None,
-                    Some(false),
-                    Some(ANNOUNCEMENT_DETAIL_MARKDOWN_MISMATCH_ERROR),
-                    None,
-                ))
-            } else {
-                Some(translated_item_json(
-                    "ready", title, summary, None, None, None,
-                ))
-            }
-        }
-    } else if translation_refresh_in_flight {
-        translated_ready_item(
-            translation_state.trans_title.clone(),
-            translation_state.trans_summary.clone(),
-            Some(true),
-            None,
-        )
-        .or_else(|| Some(translated_missing_item(false, None)))
-    } else {
-        Some(translated_missing_item(true, None))
-    };
 
     let smart = if state.ai_model.is_none() {
         Some(smart_item_json(
             "disabled", None, None, None, None, None, None,
         ))
     } else if smart_fresh {
-        if let Some(status) = translation_state.smart_status.as_deref()
+        if let Some(status) = smart_state.smart_status.as_deref()
             && status != "ready"
         {
-            smart_terminal_item(status, translation_state.smart_error_text.as_deref(), None)
+            smart_terminal_item(status, smart_state.smart_error_text.as_deref(), None)
         } else {
             smart_ready_item(
-                translation_state.smart_title.clone(),
-                translation_state.smart_summary.clone(),
+                smart_state.smart_title.clone(),
+                smart_state.smart_summary.clone(),
                 None,
                 None,
             )
@@ -2241,8 +1835,8 @@ async fn build_announcement_detail_response(
         }
     } else if smart_refresh_in_flight {
         smart_ready_item(
-            translation_state.smart_title.clone(),
-            translation_state.smart_summary.clone(),
+            smart_state.smart_title.clone(),
+            smart_state.smart_summary.clone(),
             Some(true),
             None,
         )
@@ -2251,18 +1845,12 @@ async fn build_announcement_detail_response(
         Some(smart_missing_item(None, None))
     };
 
-    Ok(announcement_detail_body(
-        source,
-        discussion_key,
-        translated,
-        smart,
-    ))
+    Ok(announcement_detail_body(source, discussion_key, smart))
 }
 
 fn announcement_detail_body(
     source: AnnouncementDetailSource,
     discussion_key: String,
-    translated: Option<Value>,
     smart: Option<Value>,
 ) -> Value {
     let mut body = json!({
@@ -2274,7 +1862,6 @@ fn announcement_detail_body(
         "body": source.body,
         "html_url": source.html_url,
         "occurred_at": source.occurred_at,
-        "translated": crate::translation_retirement::hide_translated(translated),
         "smart": smart,
     });
     if let Some(actor) = source.actor {
@@ -2779,7 +2366,7 @@ async fn cleanup_public_release_repo_cache_if_unused_in_transaction(
     for release_id in release_ids {
         let release_id_text = release_id.to_string();
         deleted_ai_cache_count += sqlx::query(
-            "DELETE FROM public.ai_translations WHERE entity_type IN ('release_detail', 'release_smart') AND entity_id = $1",
+            "DELETE FROM public.ai_translations WHERE entity_type = 'release_smart' AND entity_id = $1",
         )
         .bind(release_id_text.as_str())
         .execute(&mut **tx)
@@ -2966,7 +2553,7 @@ struct PublicReleaseRepoVisualRow {
 }
 
 #[derive(Debug, Clone)]
-struct PublicReleaseTranslationRow {
+struct PublicReleaseSmartRow {
     source_hash: String,
     status: String,
     title: Option<String>,
@@ -2993,13 +2580,6 @@ struct PublicReleaseRow {
     is_prerelease: i64,
     is_draft: i64,
     previous_tag_name: Option<String>,
-    trans_source_hash: Option<String>,
-    trans_status: Option<String>,
-    trans_title: Option<String>,
-    trans_summary: Option<String>,
-    trans_error_text: Option<String>,
-    trans_request_id: Option<String>,
-    trans_in_flight: bool,
     smart_source_hash: Option<String>,
     smart_status: Option<String>,
     smart_title: Option<String>,
@@ -3170,9 +2750,9 @@ fn validate_public_release_query(query: &PublicReleaseQuery) -> Result<(), ApiEr
         ));
     }
     let content = query.content.as_deref().unwrap_or("all");
-    if !matches!(content, "original" | "translated" | "polished" | "all") {
+    if !matches!(content, "original" | "polished" | "all") {
         return Err(ApiError::bad_request(
-            "content must be original, translated, polished, or all",
+            "content must be original, polished, or all",
         ));
     }
     parse_public_release_highlight_spec(query)?;
@@ -3722,25 +3302,15 @@ async fn load_public_release_repo_visual(
     .map_err(ApiError::internal)
 }
 
-#[derive(Debug, FromRow)]
-struct LegacyTranslationRow {
-    release_id: i64,
-    source_hash: String,
-    status: String,
-    title: Option<String>,
-    summary: Option<String>,
-    error_text: Option<String>,
-}
-
-/// Releases whose legacy cache row still has in-flight work.
+/// Releases whose legacy smart cache row still has in-flight work.
 ///
 /// The public release reads do not filter on the requesting user, so neither
-/// does this probe: it answers whether any `ai_translations` row for the
-/// release is queued/running (or points at a queued/batched/running work item).
-async fn load_legacy_in_flight_release_ids(
+/// does this probe: it answers whether the `release_smart` `ai_translations` row
+/// for the release is queued/running (or points at a queued/batched/running
+/// work item).
+async fn load_legacy_smart_in_flight_release_ids(
     pool: &PgPool,
     release_ids: &[i64],
-    entity_type: &str,
 ) -> Result<HashSet<i64>, ApiError> {
     if release_ids.is_empty() {
         return Ok(HashSet::new());
@@ -3749,11 +3319,10 @@ async fn load_legacy_in_flight_release_ids(
     let rows = sqlx::query_scalar::<_, String>(
         "SELECT DISTINCT t.entity_id FROM public.ai_translations t \
          LEFT JOIN public.translation_work_items w ON w.id = t.active_work_item_id \
-         WHERE t.entity_type = $1 AND t.lang = 'zh-CN' AND t.entity_id = ANY($2) \
+         WHERE t.entity_type = 'release_smart' AND t.lang = 'zh-CN' AND t.entity_id = ANY($1) \
            AND (t.status IN ('queued', 'running') \
                 OR w.status IN ('queued', 'batched', 'running'))",
     )
-    .bind(entity_type)
     .bind(&entity_ids)
     .fetch_all(pool)
     .await
@@ -3764,150 +3333,23 @@ async fn load_legacy_in_flight_release_ids(
         .collect())
 }
 
-async fn load_public_release_translation_rows(
-    pool: &PgPool,
-    release_ids: &[i64],
-    entity_type: &str,
-) -> Result<HashMap<i64, PublicReleaseTranslationRow>, ApiError> {
-    if release_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let mut ready_query = QueryBuilder::<Postgres>::new(
-        r#"
-        SELECT
-          entity_id::bigint AS release_id,
-          source_hash,
-          status,
-          title,
-          summary,
-          error_text
-        FROM public.ai_translations
-        WHERE entity_type =
-        "#,
-    );
-    ready_query.push_bind(entity_type.to_owned());
-    ready_query.push(" AND lang = 'zh-CN' AND status = 'ready' AND entity_id IN (");
-    {
-        let mut separated = ready_query.separated(", ");
-        for release_id in release_ids {
-            separated.push_bind(release_id.to_string());
-        }
-    }
-    ready_query.push(") ORDER BY entity_id, updated_at DESC");
-    let ready_rows = ready_query
-        .build_query_as::<LegacyTranslationRow>()
-        .fetch_all(pool)
-        .await
-        .map_err(ApiError::internal)?;
-    let mut results = HashMap::new();
-    for row in ready_rows {
-        results
-            .entry(row.release_id)
-            .or_insert(PublicReleaseTranslationRow {
-                source_hash: row.source_hash,
-                status: row.status,
-                title: row.title,
-                summary: row.summary,
-                error_text: row.error_text,
-                reading: None,
-                reading_incompatible: false,
-                in_flight: false,
-            });
-    }
-    let missing_ids = release_ids
-        .iter()
-        .copied()
-        .filter(|release_id| !results.contains_key(release_id))
-        .collect::<Vec<_>>();
-    if missing_ids.is_empty() {
-        return Ok(results);
-    }
-    let mut fallback_query = QueryBuilder::<Postgres>::new(
-        r#"
-        SELECT
-          entity_id::bigint AS release_id,
-          source_hash,
-          status,
-          title,
-          summary,
-          error_text
-        FROM public.ai_translations
-        WHERE entity_type =
-        "#,
-    );
-    fallback_query.push_bind(entity_type.to_owned());
-    fallback_query.push(
-        " AND lang = 'zh-CN' AND status IN ('disabled', 'missing', 'error') AND entity_id IN (",
-    );
-    {
-        let mut separated = fallback_query.separated(", ");
-        for release_id in &missing_ids {
-            separated.push_bind(release_id.to_string());
-        }
-    }
-    fallback_query.push(") ORDER BY entity_id, updated_at DESC");
-    let fallback_rows = fallback_query
-        .build_query_as::<LegacyTranslationRow>()
-        .fetch_all(pool)
-        .await
-        .map_err(ApiError::internal)?;
-    for row in fallback_rows {
-        results
-            .entry(row.release_id)
-            .or_insert(PublicReleaseTranslationRow {
-                source_hash: row.source_hash,
-                status: row.status,
-                title: row.title,
-                summary: row.summary,
-                error_text: row.error_text,
-                reading: None,
-                reading_incompatible: false,
-                in_flight: false,
-            });
-    }
-    Ok(results)
-}
-
 async fn load_public_release_global_rows(
     pool: &PgPool,
     overlay: postgres_content_overlay::OverlayState,
     repo_full_name: &str,
-    repo_id: i64,
     base_rows: &[PublicReleaseBaseRow],
-    load_translated: bool,
     load_smart: bool,
-) -> Result<
-    (
-        HashMap<i64, PublicReleaseTranslationRow>,
-        HashMap<i64, PublicReleaseTranslationRow>,
-    ),
-    ApiError,
-> {
-    let mut translated_rows = HashMap::new();
+) -> Result<HashMap<i64, PublicReleaseSmartRow>, ApiError> {
     let mut smart_rows = HashMap::new();
     for base in base_rows {
-        let repo_identity =
-            postgres_content_overlay::release_repo_identity(base.html_url.as_str(), repo_id);
         let source = postgres_content_overlay::ReleaseSource {
             release_id: base.release_id,
             repo_full_name,
-            repo_identity: repo_identity.as_str(),
             tag_name: &base.tag_name,
             name: base.name.as_deref(),
             body: base.body.as_deref(),
             previous_tag_name: base.previous_tag_name.as_deref(),
         };
-        if load_translated
-            && let Some(projection) =
-                postgres_content_overlay::public_release_translation(pool, overlay, &source)
-                    .await
-                    .map_err(ApiError::internal)?
-        {
-            translated_rows.insert(
-                base.release_id,
-                public_global_translation_row(projection, false),
-            );
-        }
         // Public Release pages may only consume the public reading variant. The
         // legacy reading identity is derived from a public evidence snapshot
         // that the PostgreSQL runtime does not collect, so the newest public
@@ -3918,25 +3360,17 @@ async fn load_public_release_global_rows(
                     .await
                     .map_err(ApiError::internal)?
         {
-            smart_rows.insert(
-                base.release_id,
-                public_global_translation_row(projection, true),
-            );
+            smart_rows.insert(base.release_id, public_global_smart_row(projection));
         }
     }
-    Ok((translated_rows, smart_rows))
+    Ok(smart_rows)
 }
 
-fn public_global_translation_row(
+fn public_global_smart_row(
     projection: postgres_content_overlay::ContentProjection,
-    smart: bool,
-) -> PublicReleaseTranslationRow {
+) -> PublicReleaseSmartRow {
     let has_text = projection.has_text();
-    let (reading, reading_incompatible) = if smart {
-        release_reading_state(&projection.payload)
-    } else {
-        (None, false)
-    };
+    let (reading, reading_incompatible) = release_reading_state(&projection.payload);
     let source_hash = projection
         .payload
         .get("source_hash")
@@ -3944,7 +3378,7 @@ fn public_global_translation_row(
         .unwrap_or_default()
         .to_owned();
     let title = projection.title();
-    let summary = projection.translation_summary();
+    let summary = projection.smart_summary();
     let error_text = projection.error_text();
     let in_flight = postgres_content_overlay::is_active_work_status(projection.status.as_str());
     let display_status = if reading
@@ -3966,7 +3400,7 @@ fn public_global_translation_row(
     } else {
         projection.status
     };
-    PublicReleaseTranslationRow {
+    PublicReleaseSmartRow {
         source_hash,
         status: display_status,
         title,
@@ -4008,32 +3442,18 @@ async fn load_public_release_rows(
     let repo_visual = load_public_release_repo_visual(pool, repo_id).await?;
     let overlay = postgres_content_overlay::OverlayState::load(pool).await;
     let global_mode = overlay.is_global();
-    let load_translated = content == "all" || content == "translated";
     let load_smart = content == "all" || content == "polished";
     let ids = base_rows
         .iter()
         .map(|row| row.release_id)
         .collect::<Vec<_>>();
-    let (translated, smart) = if global_mode {
-        load_public_release_global_rows(
-            pool,
-            overlay,
-            repo_full_name,
-            repo_id,
-            &base_rows,
-            load_translated,
-            load_smart,
-        )
-        .await?
+    let smart = if global_mode {
+        load_public_release_global_rows(pool, overlay, repo_full_name, &base_rows, load_smart)
+            .await?
     } else {
-        let translated = if load_translated {
-            load_public_release_translation_rows(pool, &ids, "release_detail").await?
-        } else {
-            HashMap::new()
-        };
         // Legacy AI rows do not record whether compare evidence came from a
         // public Release body or a private repository snapshot.
-        (translated, HashMap::new())
+        HashMap::new()
     };
 
     // Public reads are unauthenticated, so the request lookup stays
@@ -4041,18 +3461,6 @@ async fn load_public_release_rows(
     // in-flight signal comes from the projection status in global mode and from
     // the legacy `ai_translations` cache otherwise.
     let entity_ids = ids.iter().map(i64::to_string).collect::<Vec<_>>();
-    let translated_requests = if load_translated {
-        postgres_content_overlay::latest_translation_request_ids(
-            pool,
-            &entity_ids,
-            &postgres_content_overlay::RELEASE_TRANSLATION_REQUEST_KINDS,
-            None,
-        )
-        .await
-        .map_err(ApiError::internal)?
-    } else {
-        HashMap::new()
-    };
     let smart_requests = if load_smart {
         postgres_content_overlay::latest_translation_request_ids(
             pool,
@@ -4065,17 +3473,6 @@ async fn load_public_release_rows(
     } else {
         HashMap::new()
     };
-    let translated_in_flight = if !load_translated {
-        HashSet::new()
-    } else if global_mode {
-        translated
-            .iter()
-            .filter(|(_, row)| row.in_flight)
-            .map(|(release_id, _)| *release_id)
-            .collect()
-    } else {
-        load_legacy_in_flight_release_ids(pool, &ids, "release_detail").await?
-    };
     let smart_in_flight = if !load_smart {
         HashSet::new()
     } else if global_mode {
@@ -4085,25 +3482,21 @@ async fn load_public_release_rows(
             .map(|(release_id, _)| *release_id)
             .collect()
     } else {
-        load_legacy_in_flight_release_ids(pool, &ids, "release_smart").await?
+        load_legacy_smart_in_flight_release_ids(pool, &ids).await?
     };
 
     Ok(base_rows
         .into_iter()
         .map(|base| {
-            let detail_row = translated.get(&base.release_id);
             let smart_row = smart.get(&base.release_id);
             let mut row = public_release_row_from_parts(
                 base,
                 repo_full_name,
                 repo_visual.as_ref(),
-                detail_row,
                 smart_row,
                 global_mode,
             );
             let release_id = row.release_id;
-            row.trans_request_id = translated_requests.get(&release_id.to_string()).cloned();
-            row.trans_in_flight = translated_in_flight.contains(&release_id);
             row.smart_request_id = smart_requests.get(&release_id.to_string()).cloned();
             row.smart_in_flight = smart_in_flight.contains(&release_id);
             row
@@ -4115,8 +3508,7 @@ fn public_release_row_from_parts(
     base: PublicReleaseBaseRow,
     repo_full_name: &str,
     repo_visual: Option<&PublicReleaseRepoVisualRow>,
-    translated: Option<&PublicReleaseTranslationRow>,
-    smart: Option<&PublicReleaseTranslationRow>,
+    smart: Option<&PublicReleaseSmartRow>,
     global_mode: bool,
 ) -> PublicReleaseRow {
     PublicReleaseRow {
@@ -4134,13 +3526,6 @@ fn public_release_row_from_parts(
         is_prerelease: base.is_prerelease,
         is_draft: base.is_draft,
         previous_tag_name: base.previous_tag_name,
-        trans_source_hash: translated.map(|row| row.source_hash.clone()),
-        trans_status: translated.map(|row| row.status.clone()),
-        trans_title: translated.and_then(|row| row.title.clone()),
-        trans_summary: translated.and_then(|row| row.summary.clone()),
-        trans_error_text: translated.and_then(|row| row.error_text.clone()),
-        trans_request_id: None,
-        trans_in_flight: false,
         smart_source_hash: smart.map(|row| row.source_hash.clone()),
         smart_status: smart.map(|row| row.status.clone()),
         smart_title: smart.and_then(|row| row.title.clone()),
@@ -4665,70 +4050,8 @@ async fn build_public_release_segments(
 // Public release item payloads
 // ---------------------------------------------------------------------------
 
-fn public_translation_item(row: &PublicReleaseRow, content: &str) -> Option<Value> {
-    if content == "original" || content == "polished" {
-        return None;
-    }
-    let original_title = row
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(&row.tag_name)
-        .to_owned();
-    let original_body = row.body.clone().unwrap_or_default();
-    let mut item = if row.global_mode {
-        match row.trans_status.as_deref() {
-            Some("ready") => translated_ready_item(
-                row.trans_title.clone(),
-                row.trans_summary.clone(),
-                None,
-                None,
-            )
-            .or_else(|| Some(translated_missing_item(true, None))),
-            Some("failed") => Some(translated_item_json(
-                "error",
-                None,
-                None,
-                Some(false),
-                row.trans_error_text.as_deref(),
-                None,
-            )),
-            Some(status) => translated_terminal_item(status, row.trans_error_text.as_deref(), None),
-            None => Some(translated_missing_item(true, None)),
-        }
-    } else {
-        let source_hash = crate::content_source_identity::release_detail_source_hash(
-            &row.repo_full_name,
-            &original_title,
-            &original_body,
-        );
-        if row.trans_source_hash.as_deref() != Some(source_hash.as_str()) {
-            Some(translated_missing_item(true, None))
-        } else {
-            match row.trans_status.as_deref() {
-                Some("ready") => translated_ready_item(
-                    row.trans_title.clone(),
-                    row.trans_summary.clone(),
-                    None,
-                    None,
-                )
-                .or_else(|| Some(translated_missing_item(true, None))),
-                Some(status) => {
-                    translated_terminal_item(status, row.trans_error_text.as_deref(), None)
-                }
-                None => Some(translated_missing_item(true, None)),
-            }
-        }
-    };
-    if let Some(item) = item.as_mut() {
-        apply_translation_request_metadata(item, row.trans_request_id.clone(), row.trans_in_flight);
-    }
-    item
-}
-
 fn public_smart_item(row: &PublicReleaseRow, content: &str) -> Option<Value> {
-    if content == "original" || content == "translated" {
+    if content == "original" {
         return None;
     }
     let original_title = row
@@ -4794,7 +4117,7 @@ fn public_smart_item(row: &PublicReleaseRow, content: &str) -> Option<Value> {
         }
     };
     if let Some(item) = item.as_mut() {
-        apply_translation_request_metadata(item, row.smart_request_id.clone(), row.smart_in_flight);
+        apply_smart_request_metadata(item, row.smart_request_id.clone(), row.smart_in_flight);
     }
     item
 }
@@ -4805,7 +4128,6 @@ fn public_list_item_from_row(
     is_highlighted: bool,
     is_active_highlight: bool,
 ) -> Value {
-    let translated = public_translation_item(&row, content);
     let smart = public_smart_item(&row, content);
     let repo_visual = repo_visual_json(
         row.owner_avatar_url.clone(),
@@ -4819,14 +4141,13 @@ fn public_list_item_from_row(
         "tag_name": row.tag_name,
         "previous_tag_name": row.previous_tag_name,
         "name": row.name,
-        "body": if content == "translated" { None } else { row.body },
+        "body": row.body,
         "html_url": row.html_url,
         "published_at": row.published_at,
         "is_prerelease": row.is_prerelease,
         "is_draft": row.is_draft,
         "is_highlighted": is_highlighted,
         "is_active_highlight": is_active_highlight,
-        "translated": crate::translation_retirement::hide_translated(translated),
         "smart": smart,
     })
 }
@@ -5480,10 +4801,8 @@ pub(crate) async fn public_get_repo_release_content(
             "only zh-CN is supported",
         ));
     }
-    if !matches!(query.content.as_str(), "translated" | "polished") {
-        return Err(ApiError::bad_request(
-            "content must be translated or polished",
-        ));
+    if query.content.as_str() != "polished" {
+        return Err(ApiError::bad_request("content must be polished"));
     }
     let mut release_ids = Vec::new();
     let mut seen = HashSet::new();
@@ -5571,7 +4890,6 @@ pub(crate) async fn public_get_repo_release_detail(
         ));
     };
     let content = query.content.as_deref().unwrap_or("all");
-    let translated = public_translation_item(&row, content);
     let smart = public_smart_item(&row, content);
     let repo_visual = repo_visual_json(
         row.owner_avatar_url.clone(),
@@ -5585,13 +4903,40 @@ pub(crate) async fn public_get_repo_release_detail(
         "tag_name": row.tag_name,
         "previous_tag_name": row.previous_tag_name,
         "name": row.name,
-        "body": if content == "translated" { None } else { row.body },
+        "body": row.body,
         "html_url": row.html_url,
         "published_at": row.published_at,
         "is_prerelease": row.is_prerelease,
         "is_draft": row.is_draft,
-        "translated": crate::translation_retirement::hide_translated(translated),
         "smart": smart,
     }))
     .into_response())
+}
+
+#[cfg(test)]
+mod public_release_smart_tests {
+    use super::*;
+
+    #[test]
+    fn global_smart_row_assembles_reading_and_summary() {
+        let projection = postgres_content_overlay::ContentProjection {
+            status: "ready".to_owned(),
+            payload: json!({
+                "title_zh": "标题",
+                "summary_md": "摘要",
+                "source_hash": "hash",
+                "reading": {"version": "v1", "outcome": "changes", "changes": [{"text": "更快的构建"}]},
+            }),
+        };
+
+        let row = public_global_smart_row(projection);
+
+        assert_eq!(row.status, "ready");
+        assert_eq!(row.source_hash, "hash");
+        assert_eq!(row.title.as_deref(), Some("标题"));
+        assert_eq!(row.summary.as_deref(), Some("摘要"));
+        assert!(row.reading.is_some());
+        assert!(!row.reading_incompatible);
+        assert!(!row.in_flight);
+    }
 }

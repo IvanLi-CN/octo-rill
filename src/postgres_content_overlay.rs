@@ -1,17 +1,16 @@
 //! Global content-processing overlay for the PostgreSQL read paths.
 //!
-//! The server reads translations from the legacy `public.ai_translations`
-//! surface unless `public.content_processing_control.mode = 'global'`. In
-//! global mode the translated/detail/smart payloads come from the
-//! content-processing projections instead. This module owns the mode switch,
-//! the content-work identity hashes, and the projection selection rules ported
-//! from `content_processing::read_global_resource` (exact identity, active work
-//! item, and source-hash mismatch retention) plus the polishing projection
-//! ordering used by release reading (`api.rs`, public release page).
+//! The server reads polished payloads from the content-processing projections
+//! unless `public.content_processing_control.mode` is `legacy`, in which case
+//! the legacy `public.ai_translations` smart rows still serve. This module owns
+//! the mode switch, the content-work identity hashes, and the projection
+//! selection rules ported from `content_processing::read_global_resource`
+//! (exact identity, active work item, and source-hash mismatch retention) plus
+//! the polishing projection ordering used by release reading (`api.rs`, public
+//! release page).
 //!
-//! Imported production state keeps `mode = 'global'`, so the read paths must
-//! resolve payloads from `public.content_current_result_projections`; the
-//! `ai_translations` rows only cover a small fraction of the same releases.
+//! Imported production state keeps `mode = 'global'`, so the read paths resolve
+//! payloads from `public.content_current_result_projections`.
 
 use std::collections::HashMap;
 
@@ -47,7 +46,7 @@ pub(crate) enum ContentMode {
 /// Every failure (missing table, missing row, unexpected value) falls back to
 /// [`ContentMode::Legacy`] with a warning: the legacy read paths are the
 /// behaviour the runtime had before the content-processing cutover, so an
-/// unreadable control row must never hide translations.
+/// unreadable control row must never hide the retained smart readings.
 pub(crate) async fn current_mode(pool: &PgPool) -> ContentMode {
     match sqlx::query_scalar::<_, String>(
         "SELECT mode FROM public.content_processing_control WHERE id = 1",
@@ -62,7 +61,7 @@ pub(crate) async fn current_mode(pool: &PgPool) -> ContentMode {
             other => {
                 warn!(
                     mode = other,
-                    "unknown content processing mode; reading legacy translations"
+                    "unknown content processing mode; reading legacy smart rows"
                 );
                 ContentMode::Legacy
             }
@@ -71,7 +70,7 @@ pub(crate) async fn current_mode(pool: &PgPool) -> ContentMode {
         Err(error) => {
             warn!(
                 %error,
-                "failed to read the content processing mode; reading legacy translations"
+                "failed to read the content processing mode; reading legacy smart rows"
             );
             ContentMode::Legacy
         }
@@ -137,12 +136,6 @@ impl ContentProjection {
         payload_string(&self.payload, "title_zh")
     }
 
-    /// Summary field order used by the feed/detail translation slots.
-    pub(crate) fn translation_summary(&self) -> Option<String> {
-        payload_string(&self.payload, "body_md")
-            .or_else(|| payload_string(&self.payload, "summary_md"))
-    }
-
     /// Summary field order used by the smart (polishing) slot.
     pub(crate) fn smart_summary(&self) -> Option<String> {
         payload_string(&self.payload, "summary_md")
@@ -158,23 +151,8 @@ impl ContentProjection {
     pub(crate) fn has_text(&self) -> bool {
         self.title().is_some_and(|title| !title.trim().is_empty())
             || self
-                .translation_summary()
+                .smart_summary()
                 .is_some_and(|summary| !summary.trim().is_empty())
-    }
-
-    /// Display status for a translation slot: finished work that already
-    /// carries text stays visible as `ready`, in-flight work without text is
-    /// reported as `missing`.
-    pub(crate) fn translation_status(&self) -> String {
-        if ACTIVE_WORK_STATUSES.contains(&self.status.as_str()) {
-            if self.has_text() {
-                "ready".to_owned()
-            } else {
-                "missing".to_owned()
-            }
-        } else {
-            self.status.clone()
-        }
     }
 
     /// Display status for the smart slot. Release reading keeps in-flight work
@@ -193,7 +171,15 @@ impl ContentProjection {
         if keep_active && ACTIVE_WORK_STATUSES.contains(&self.status.as_str()) {
             return self.status.clone();
         }
-        self.translation_status()
+        if ACTIVE_WORK_STATUSES.contains(&self.status.as_str()) {
+            if self.has_text() {
+                "ready".to_owned()
+            } else {
+                "missing".to_owned()
+            }
+        } else {
+            self.status.clone()
+        }
     }
 }
 
@@ -243,76 +229,6 @@ fn normalize_body(body: &str) -> String {
 pub(crate) fn release_repo_identity(html_url: &str, repo_id: i64) -> String {
     crate::release_links::parse_repo_full_name_from_release_url(html_url)
         .unwrap_or_else(|| format!("unknown/{repo_id}"))
-}
-
-/// Source fields one canonical Release detail translation is built from.
-pub(crate) struct ReleaseDetailOrigin<'a> {
-    pub release_id: i64,
-    pub html_url: &'a str,
-    pub repo_id: i64,
-    pub tag_name: &'a str,
-    pub name: Option<&'a str>,
-    pub body: Option<&'a str>,
-    /// Authoritative source revision metadata. It is not part of the identity.
-    pub observed_at: Option<&'a str>,
-}
-
-/// One canonical Release detail translation request.
-///
-/// Admission mints the work identity from these fields and the detail read path
-/// rebuilds the same identity through [`ReleaseSource::identity_hash`], so both
-/// sides must agree byte for byte. Keeping the construction here is what makes
-/// that agreement checkable instead of re-derived at a call site.
-///
-/// `source_observed_at` and `source_revision_tiebreak` are source-revision
-/// metadata, not identity: `content_source_identity::source_hash_for_item` drops them
-/// while provider admission persists them for currency checks.
-pub(crate) fn release_detail_translation_item(
-    origin: &ReleaseDetailOrigin<'_>,
-    producer_ref: &str,
-) -> TranslationRequestItemInput {
-    let repo_identity = release_repo_identity(origin.html_url, origin.repo_id);
-    let title = origin
-        .name
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(origin.tag_name)
-        .to_owned();
-    let body = origin.body.map(normalize_body).unwrap_or_default();
-    let tiebreak = crate::content_source_identity::release_source_revision_content_tiebreak(&[
-        origin.html_url,
-        origin.tag_name,
-        title.as_str(),
-        body.as_str(),
-    ]);
-    let mut item = identity_item(
-        "release_detail",
-        "detail",
-        &origin.release_id.to_string(),
-        format!("{repo_identity}\n{}", origin.tag_name),
-        title,
-        Some(body),
-    );
-    item.producer_ref = producer_ref.to_owned();
-    // Revision metadata belongs in front of the identity blocks, exactly where
-    // `with_source_revision` puts it for every other producer.
-    if let Some(observed_at) = origin.observed_at.filter(|value| !value.trim().is_empty()) {
-        item.source_blocks.insert(
-            0,
-            TranslationSourceBlock {
-                slot: "source_observed_at".to_owned(),
-                text: observed_at.to_owned(),
-            },
-        );
-        item.source_blocks.insert(
-            1,
-            TranslationSourceBlock {
-                slot: "source_revision_tiebreak".to_owned(),
-                text: tiebreak,
-            },
-        );
-    }
-    item
 }
 
 /// The translation request item a content-work identity is keyed by.
@@ -390,13 +306,10 @@ fn global_source_hash_from_fields(
 /// Release-side resources for one projection lookup.
 pub(crate) struct ReleaseSource<'a> {
     pub release_id: i64,
-    /// Repository name used for the legacy `ai_translations` display hashes.
-    /// The feed assembly compares those hashes against the visible-repository
-    /// name, so they must keep using that name.
+    /// Repository name used for the legacy smart display hashes. The feed
+    /// assembly compares those hashes against the visible-repository name, so
+    /// they must keep using that name.
     pub repo_full_name: &'a str,
-    /// Repository name used for content-processing identity hashes. It must be
-    /// the writer identity from [`release_repo_identity`].
-    pub repo_identity: &'a str,
     pub tag_name: &'a str,
     pub name: Option<&'a str>,
     pub body: Option<&'a str>,
@@ -416,22 +329,9 @@ impl ReleaseSource<'_> {
             .to_owned()
     }
 
-    /// Truncated feed body, as the feed translation cache hash uses it.
+    /// Truncated feed body, as the feed smart cache hash uses it.
     fn feed_body(&self) -> Option<String> {
         crate::release_content::release_feed_body(self.body)
-    }
-
-    /// Identity hash the read path looks a projection up by. The single
-    /// projection writer must reproduce it for a published row to be readable.
-    pub(crate) fn identity_hash(&self, kind: &str, variant: &str, body: Option<&str>) -> String {
-        global_source_hash_from_fields(
-            kind,
-            variant,
-            &self.entity_id(),
-            format!("{}\n{}", self.repo_identity, self.tag_name),
-            self.title(),
-            body.map(normalize_body),
-        )
     }
 }
 
@@ -531,74 +431,6 @@ pub(crate) async fn read_first_projection(
         }
     }
     Ok(None)
-}
-
-/// Read the projection for the exact source hash only, without the retained
-/// payload fallback.
-///
-/// Public Release surfaces use this: a translation derived from another source
-/// hash describes different release text, so it must not be presented as the
-/// current translation of a public release.
-pub(crate) async fn read_exact_projection(
-    pool: &PgPool,
-    state: OverlayState,
-    resource_type: &str,
-    resource_id: &str,
-    pipeline: &str,
-    variant: &str,
-    expected_source_hash: &str,
-) -> Result<Option<ContentProjection>, sqlx::Error> {
-    if state.identity_upgrade_complete {
-        let key = ContentWorkIdentity {
-            canonical_resource_type: resource_type.to_owned(),
-            canonical_resource_id: resource_id.to_owned(),
-            pipeline: pipeline.to_owned(),
-            variant: variant.to_owned(),
-            target_lang: TARGET_LANG.to_owned(),
-            source_hash: expected_source_hash.to_owned(),
-            protocol_version: GLOBAL_PROTOCOL_VERSION.to_owned(),
-        };
-        let identity_id = crate::content_source_identity::identity_id_for(&key)
-            .expect("content work identity keys are serializable");
-        let payload = sqlx::query_scalar::<_, String>(
-            "SELECT payload_json FROM public.content_current_result_projections WHERE identity_id = $1",
-        )
-        .bind(&identity_id)
-        .fetch_optional(pool)
-        .await?;
-        return Ok(payload.map(|raw| ContentProjection {
-            status: "ready".to_owned(),
-            payload: parse_payload(&raw),
-        }));
-    }
-    let payload = sqlx::query_scalar::<_, String>(
-        r#"
-        SELECT payload_json
-        FROM public.content_result_projections
-        WHERE canonical_resource_type = $1
-          AND canonical_resource_id = $2
-          AND pipeline = $3
-          AND variant = $4
-          AND target_lang = $5
-          AND protocol_version = $6
-          AND source_hash = $7
-        ORDER BY updated_at DESC, id DESC
-        LIMIT 1
-        "#,
-    )
-    .bind(resource_type)
-    .bind(resource_id)
-    .bind(pipeline)
-    .bind(variant)
-    .bind(TARGET_LANG)
-    .bind(GLOBAL_PROTOCOL_VERSION)
-    .bind(expected_source_hash)
-    .fetch_optional(pool)
-    .await?;
-    Ok(payload.map(|raw| ContentProjection {
-        status: "ready".to_owned(),
-        payload: parse_payload(&raw),
-    }))
 }
 
 /// Why one polishing identity failed, as recorded by the worker.
@@ -1416,27 +1248,21 @@ async fn latest_polishing_work_status(
 // Feed / detail composite reads
 // ---------------------------------------------------------------------------
 
-/// Feed payloads plus the translation-cache hashes the feed assembly compares
-/// against. The hashes intentionally stay the legacy `ai_translations` hashes:
-/// they only gate which retained payload is displayed.
+/// Feed payloads plus the smart-cache hash the feed assembly compares against.
+/// The hash intentionally stays the legacy `ai_translations` hash: it only
+/// gates which retained payload is displayed.
 #[derive(Debug, Clone)]
 pub(crate) struct FeedProcessing {
-    pub translation_source_hash: String,
-    pub detail_source_hash: String,
     pub smart_source_hash: String,
-    pub translation: Option<ContentProjection>,
-    pub detail: Option<ContentProjection>,
     pub smart: Option<ContentProjection>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct DetailProcessing {
-    pub translation: Option<ContentProjection>,
     pub smart: Option<ContentProjection>,
 }
 
-/// Feed projection for a release row: the truncated feed translation, the
-/// detail translation, and the audience polishing reading.
+/// Feed projection for a release row: the audience polishing reading.
 pub(crate) async fn release_feed_processing(
     pool: &PgPool,
     state: OverlayState,
@@ -1446,34 +1272,6 @@ pub(crate) async fn release_feed_processing(
     let entity_id = source.entity_id();
     let title = source.title();
     let feed_body = source.feed_body();
-    let translation = read_first_projection(
-        pool,
-        state,
-        "release",
-        &entity_id,
-        "translation",
-        &[
-            (
-                "feed_body",
-                source.identity_hash("release_summary", "feed_body", source.body),
-            ),
-            (
-                "summary",
-                source.identity_hash("release_summary", "summary", source.body),
-            ),
-        ],
-    )
-    .await?;
-    let detail = read_projection(
-        pool,
-        state,
-        "release",
-        &entity_id,
-        "translation",
-        "detail",
-        &source.identity_hash("release_detail", "detail", source.body),
-    )
-    .await?;
     let smart = read_latest_polishing_projection(
         pool,
         state,
@@ -1483,17 +1281,6 @@ pub(crate) async fn release_feed_processing(
     )
     .await?;
     Ok(FeedProcessing {
-        translation_source_hash:
-            crate::content_source_identity::release_feed_translation_source_hash(
-                source.repo_full_name,
-                &title,
-                feed_body.as_deref(),
-            ),
-        detail_source_hash: crate::content_source_identity::release_detail_source_hash(
-            source.repo_full_name,
-            &title,
-            source.body.unwrap_or(""),
-        ),
         smart_source_hash: crate::content_source_identity::release_smart_feed_source_hash(
             &entity_id,
             source.repo_full_name,
@@ -1502,8 +1289,6 @@ pub(crate) async fn release_feed_processing(
             source.tag_name,
             source.previous_tag_name,
         ),
-        translation,
-        detail,
         smart,
     })
 }
@@ -1515,35 +1300,6 @@ pub(crate) async fn announcement_feed_processing(
     source: &AnnouncementSource<'_>,
 ) -> Result<FeedProcessing, sqlx::Error> {
     let key = source.discussion_key;
-    let feed_body = crate::release_content::release_feed_body(source.body);
-    let translation = read_first_projection(
-        pool,
-        state,
-        "announcement",
-        key,
-        "translation",
-        &[
-            (
-                "feed_body",
-                source.identity_hash("announcement_summary", "feed_body", source.body),
-            ),
-            (
-                "summary",
-                source.identity_hash("announcement_summary", "summary", source.body),
-            ),
-        ],
-    )
-    .await?;
-    let detail = read_projection(
-        pool,
-        state,
-        "announcement",
-        key,
-        "translation",
-        "detail",
-        &source.identity_hash("announcement_detail", "detail", source.body),
-    )
-    .await?;
     let smart = read_first_projection(
         pool,
         state,
@@ -1563,19 +1319,6 @@ pub(crate) async fn announcement_feed_processing(
     )
     .await?;
     Ok(FeedProcessing {
-        translation_source_hash:
-            crate::content_source_identity::announcement_feed_translation_source_hash(
-                source.repo_full_name,
-                Some(source.discussion_number),
-                source.title,
-                feed_body.as_deref(),
-            ),
-        detail_source_hash: crate::content_source_identity::announcement_detail_source_hash(
-            source.repo_full_name,
-            Some(source.discussion_number),
-            source.title,
-            source.body.unwrap_or(""),
-        ),
         smart_source_hash: crate::content_source_identity::announcement_smart_feed_source_hash(
             key,
             source.repo_full_name,
@@ -1583,14 +1326,11 @@ pub(crate) async fn announcement_feed_processing(
             source.title,
             source.body,
         ),
-        translation,
-        detail,
         smart,
     })
 }
 
-/// Release detail projection: the detail translation (falling back to the
-/// summary slot) and the audience polishing reading.
+/// Release detail projection: the audience polishing reading.
 pub(crate) async fn release_detail_processing(
     pool: &PgPool,
     state: OverlayState,
@@ -1598,24 +1338,6 @@ pub(crate) async fn release_detail_processing(
     audience: ReleaseAudience,
 ) -> Result<DetailProcessing, sqlx::Error> {
     let entity_id = source.entity_id();
-    let translation = read_first_projection(
-        pool,
-        state,
-        "release",
-        &entity_id,
-        "translation",
-        &[
-            (
-                "detail",
-                source.identity_hash("release_detail", "detail", source.body),
-            ),
-            (
-                "summary",
-                source.identity_hash("release_summary", "summary", source.body),
-            ),
-        ],
-    )
-    .await?;
     let smart = read_latest_polishing_projection(
         pool,
         state,
@@ -1624,7 +1346,7 @@ pub(crate) async fn release_detail_processing(
         audience.polishing_variants(),
     )
     .await?;
-    Ok(DetailProcessing { translation, smart })
+    Ok(DetailProcessing { smart })
 }
 
 /// Announcement detail projection.
@@ -1633,16 +1355,6 @@ pub(crate) async fn announcement_detail_processing(
     state: OverlayState,
     source: &AnnouncementSource<'_>,
 ) -> Result<DetailProcessing, sqlx::Error> {
-    let translation = read_projection(
-        pool,
-        state,
-        "announcement",
-        source.discussion_key,
-        "translation",
-        "detail",
-        &source.identity_hash("announcement_detail", "detail", source.body),
-    )
-    .await?;
     let smart = read_projection(
         pool,
         state,
@@ -1653,15 +1365,14 @@ pub(crate) async fn announcement_detail_processing(
         &source.identity_hash("announcement_smart", "smart", source.body),
     )
     .await?;
-    Ok(DetailProcessing { translation, smart })
+    Ok(DetailProcessing { smart })
 }
 
-/// Text of the current Release detail projection, if one exists.
+/// Text of the current public Release polishing projection, if one exists.
 ///
 /// The API adapter uses this so a cache-hit response carries the retained
-/// translation instead of an empty `ready`. It resolves the same exact identity
-/// the admission did.
-pub(crate) async fn release_detail_text(
+/// reading instead of an empty `ready`.
+pub(crate) async fn release_detail_smart_text(
     pool: &PgPool,
     release_id: i64,
     work_status: &str,
@@ -1683,35 +1394,16 @@ pub(crate) async fn release_detail_text(
     let source = ReleaseSource {
         release_id,
         repo_full_name: repo_identity.as_str(),
-        repo_identity: repo_identity.as_str(),
         tag_name: tag_name.as_str(),
         name: name.as_deref(),
         body: body.as_deref(),
         previous_tag_name: None,
     };
     let state = OverlayState::load(pool).await;
-    match public_release_translation(pool, state, &source).await {
-        Ok(Some(projection)) => (projection.title(), projection.translation_summary()),
+    match public_release_smart(pool, state, &source).await {
+        Ok(Some(projection)) => (projection.title(), projection.smart_summary()),
         _ => (None, None),
     }
-}
-
-/// Public Release translation: the exact detail projection only.
-pub(crate) async fn public_release_translation(
-    pool: &PgPool,
-    state: OverlayState,
-    source: &ReleaseSource<'_>,
-) -> Result<Option<ContentProjection>, sqlx::Error> {
-    read_exact_projection(
-        pool,
-        state,
-        "release",
-        &source.entity_id(),
-        "translation",
-        "detail",
-        &source.identity_hash("release_detail", "detail", source.body),
-    )
-    .await
 }
 
 /// Public Release polishing reading: the newest public variant only.
@@ -1731,27 +1423,21 @@ pub(crate) async fn public_release_smart(
 }
 
 // ---------------------------------------------------------------------------
-// Translation request metadata
+// Request metadata
 // ---------------------------------------------------------------------------
-
-/// Request kinds that own a release translation payload, in the order the
-/// legacy `latest_request_id_for_resource` probes them (detail first, then the
-/// retained summary identity).
-pub(crate) const RELEASE_TRANSLATION_REQUEST_KINDS: [&str; 2] =
-    ["release_detail", "release_summary"];
 
 /// Request kind that owns a release reading (polishing) payload.
 pub(crate) const RELEASE_SMART_REQUEST_KINDS: [&str; 1] = ["release_smart"];
 
 /// Whether a content-processing work status still represents in-flight work.
 ///
-/// Translated payloads built from these statuses carry
-/// `auto_translate: true`, matching the legacy release read contract.
+/// Polishing payloads built from these statuses carry `auto_translate: true`,
+/// matching the legacy release read contract.
 pub(crate) fn is_active_work_status(status: &str) -> bool {
     ACTIVE_WORK_STATUSES.contains(&status)
 }
 
-/// Newest translation request that produced a payload for `entity_id`.
+/// Newest content-processing request that produced a payload for `entity_id`.
 ///
 /// Mirrors `content_processing::latest_request_id_for_resource`: the request
 /// for the first known kind wins, then the newest request of that kind. The

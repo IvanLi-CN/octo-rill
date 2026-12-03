@@ -20,7 +20,6 @@ use sqlx::{FromRow, PgPool};
 use tracing::{info, warn};
 
 use crate::{
-    config::AiConfig,
     crypto::EncryptionKey,
     local_id,
     postgres_jobs::ClaimedTask,
@@ -48,26 +47,17 @@ pub struct RepoReleaseRefreshExecutor {
     pool: PgPool,
     http: Client,
     encryption_key: EncryptionKey,
-    /// Present only when global release translation admission can run; without
-    /// it the refresh stores releases and admits no translation work.
-    ai: Option<AiConfig>,
     /// The process-wide unauthenticated read allowance, shared with the
     /// account lane.
     budget: std::sync::Arc<AnonymousBudget>,
 }
 
 impl RepoReleaseRefreshExecutor {
-    pub fn new(
-        pool: PgPool,
-        http: Client,
-        encryption_key: EncryptionKey,
-        ai: Option<AiConfig>,
-    ) -> Self {
+    pub fn new(pool: PgPool, http: Client, encryption_key: EncryptionKey) -> Self {
         Self {
             pool,
             http,
             encryption_key,
-            ai,
             budget: shared_anonymous_budget(),
         }
     }
@@ -188,18 +178,8 @@ struct RefreshStats {
 }
 
 impl RefreshStats {
-    /// `translations_enqueued` counts the Releases this execution gave new
-    /// *global* translation work to: a Release admitted for the first time at
-    /// this source revision, so the field stays a real per-execution fact
-    /// instead of a constant. A Release with nothing to translate, an
-    /// already-admitted identity (a cache hit or retained work) and every
-    /// Release left out because no AI provider is configured all count zero,
-    /// and no per-user row or `translation.generate` task is written any more.
-    fn into_result_json(
-        self,
-        payload: &RepoReleaseTaskPayload,
-        translations_enqueued: usize,
-    ) -> String {
+    /// Result payload for one refresh execution.
+    fn into_result_json(self, payload: &RepoReleaseTaskPayload) -> String {
         let content_pending = !self.new_release_ids.is_empty();
         json!({
             "task": TASK_TYPE,
@@ -218,7 +198,6 @@ impl RefreshStats {
             "unchanged_count": self.unchanged_count,
             "new_release_ids": self.new_release_ids,
             "content_pending": content_pending,
-            "translations_enqueued": translations_enqueued,
             "via": self.via.map(FetchVia::as_str),
         })
         .to_string()
@@ -276,8 +255,7 @@ impl TaskExecutor for RepoReleaseRefreshExecutor {
                     not_modified = stats.not_modified,
                     "single-repository release refresh completed"
                 );
-                let translations_enqueued = self.admit_release_translations(&stats).await;
-                Ok(stats.into_result_json(&payload, translations_enqueued))
+                Ok(stats.into_result_json(&payload))
             }
             Err(ReleaseFetchError::Deferred(deferral)) => {
                 if let Err(persist_error) = self.record_deferred(&payload, &lease, deferral).await {
@@ -329,33 +307,6 @@ impl TaskExecutor for RepoReleaseRefreshExecutor {
 }
 
 impl RepoReleaseRefreshExecutor {
-    /// Admit this refresh's newly inserted Releases to the global content
-    /// pipeline.
-    ///
-    /// The lane no longer writes per-user `translation_work_items`,
-    /// `translation_requests` or `translation.generate` tasks: Release detail
-    /// translation goes through global admission, so the global worker owns the
-    /// attempt and the projection (REQ-PGCP-006). Polishing admission for this
-    /// lane is unchanged and lives in the account sync lane; this lane only
-    /// reports the new Releases for translation.
-    ///
-    /// Returns how many Releases got new global translation work. The refresh
-    /// already committed before this runs, so a failure is reported and swallowed
-    /// instead of failing the sync task. Without a configured AI provider the lane
-    /// admits nothing.
-    async fn admit_release_translations(&self, stats: &RefreshStats) -> usize {
-        let Some(ai) = self.ai.as_ref() else {
-            return 0;
-        };
-        crate::postgres_translate::admit_release_detail_translations(
-            &self.pool,
-            &stats.new_release_ids,
-            ai.model.as_str(),
-            "sync.repo_release.auto_translate",
-        )
-        .await
-    }
-
     /// Upsert the shared work item and this task's watcher row.
     ///
     /// The `(task_id, work_item_id)` watcher row is the durable link between the
@@ -1206,15 +1157,11 @@ mod tests {
             ..RefreshStats::default()
         };
         let result: Value =
-            serde_json::from_str(&stats.into_result_json(&payload, 1)).expect("result json");
+            serde_json::from_str(&stats.into_result_json(&payload)).expect("result json");
         assert_eq!(result["task"], TASK_TYPE);
         assert_eq!(result["repo_id"], 4242);
         assert_eq!(result["content_pending"], true);
         assert_eq!(result["new_release_ids"], json!([9001]));
-        assert_eq!(
-            result["translations_enqueued"], 1,
-            "one admitted Release is one global work item"
-        );
         assert_eq!(result["via"], "candidate");
         // The rotated account is a service-side fact: the requester may not
         // learn which other account's connection was used.
@@ -1222,7 +1169,7 @@ mod tests {
     }
 
     #[test]
-    fn refresh_stats_report_no_admitted_translations_without_new_releases() {
+    fn refresh_stats_report_pending_content_without_new_releases() {
         let payload = RepoReleaseTaskPayload {
             user_id: "user-a".to_owned(),
             repo_id: 4242,
@@ -1236,10 +1183,9 @@ mod tests {
             ..RefreshStats::default()
         };
         let result: Value =
-            serde_json::from_str(&stats.into_result_json(&payload, 0)).expect("result json");
+            serde_json::from_str(&stats.into_result_json(&payload)).expect("result json");
         assert_eq!(result["content_pending"], false);
         assert_eq!(result["new_release_ids"], json!([]));
-        assert_eq!(result["translations_enqueued"], 0);
     }
 
     #[test]

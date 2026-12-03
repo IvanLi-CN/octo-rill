@@ -73,7 +73,6 @@ struct SearchDocumentRow {
     title: Option<String>,
     body: Option<String>,
     repo_full_name: Option<String>,
-    translated_text: Option<String>,
     smart_text: Option<String>,
     source_time: Option<String>,
     unread: Option<i64>,
@@ -89,7 +88,6 @@ struct PostgresSearchDocumentRow {
     title: Option<String>,
     body: Option<String>,
     repo_full_name: Option<String>,
-    translated_text: Option<String>,
     smart_text: Option<String>,
     source_time: Option<String>,
     unread: Option<i64>,
@@ -354,7 +352,7 @@ pub async fn query(
     );
     builder.push_bind(user_id);
     builder.push(
-        "), ranked AS (SELECT d.id, d.resource_type, d.title, d.body, CASE WHEN d.resource_type = 'release' THEN rm.full_name ELSE d.repo_full_name END AS repo_full_name, COALESCE(ul.translated_text, d.translated_text) AS translated_text, CASE WHEN d.resource_type = 'release' THEN d.smart_text ELSE COALESCE(ul.smart_text, d.smart_text) END AS smart_text, d.source_time, d.updated_at, d.unread, CASE WHEN d.resource_type = 'repository' THEN EXISTS (SELECT 1 FROM user_repo_associations ura WHERE ura.user_id = d.user_id AND lower(ura.repo_full_name_lower) = lower(d.resource_id) AND ura.is_following != 0) ELSE NULL END AS is_following, CASE WHEN d.resource_type = 'release' AND rm.full_name IS NOT NULL AND rr.tag_name IS NOT NULL THEN '/' || rm.full_name || '/releases/tag/' || rr.tag_name ELSE CASE WHEN d.resource_type = 'release' THEN NULL ELSE d.target_path END END AS target_path, CASE WHEN d.resource_type = 'release' AND (rm.full_name IS NULL OR rr.tag_name IS NULL) THEN NULL ELSE d.target_url END AS target_url, ROW_NUMBER() OVER (PARTITION BY CASE WHEN d.resource_type = 'announcement' THEN COALESCE(d.resource_id, '') ELSE d.id END ORDER BY CASE WHEN d.resource_type = 'announcement' AND d.user_id = ",
+        "), ranked AS (SELECT d.id, d.resource_type, d.title, d.body, CASE WHEN d.resource_type = 'release' THEN rm.full_name ELSE d.repo_full_name END AS repo_full_name, CASE WHEN d.resource_type = 'release' THEN d.smart_text ELSE COALESCE(ul.smart_text, d.smart_text) END AS smart_text, d.source_time, d.updated_at, d.unread, CASE WHEN d.resource_type = 'repository' THEN EXISTS (SELECT 1 FROM user_repo_associations ura WHERE ura.user_id = d.user_id AND lower(ura.repo_full_name_lower) = lower(d.resource_id) AND ura.is_following != 0) ELSE NULL END AS is_following, CASE WHEN d.resource_type = 'release' AND rm.full_name IS NOT NULL AND rr.tag_name IS NOT NULL THEN '/' || rm.full_name || '/releases/tag/' || rr.tag_name ELSE CASE WHEN d.resource_type = 'release' THEN NULL ELSE d.target_path END END AS target_path, CASE WHEN d.resource_type = 'release' AND (rm.full_name IS NULL OR rr.tag_name IS NULL) THEN NULL ELSE d.target_url END AS target_url, ROW_NUMBER() OVER (PARTITION BY CASE WHEN d.resource_type = 'announcement' THEN COALESCE(d.resource_id, '') ELSE d.id END ORDER BY CASE WHEN d.resource_type = 'announcement' AND d.user_id = ",
     );
     builder.push_bind(user_id);
     builder.push(
@@ -451,7 +449,7 @@ pub async fn query(
         builder.push(") ESCAPE char(92))");
     }
     builder.push(
-        ") SELECT id, resource_type, title, body, repo_full_name, translated_text, smart_text, source_time, unread, is_following, target_path, target_url FROM ranked WHERE search_rank = 1 ORDER BY COALESCE(source_time, updated_at) DESC, id DESC LIMIT ",
+        ") SELECT id, resource_type, title, body, repo_full_name, smart_text, source_time, unread, is_following, target_path, target_url FROM ranked WHERE search_rank = 1 ORDER BY COALESCE(source_time, updated_at) DESC, id DESC LIMIT ",
     );
     builder.push_bind(SEARCH_LIMIT);
 
@@ -476,7 +474,7 @@ pub async fn query_postgres(
     parsed: &ParsedSearchQuery,
 ) -> Result<Vec<SearchResult>, sqlx::Error> {
     let mut builder = QueryBuilder::<Postgres>::new(
-        "SELECT d.id, d.resource_type, d.title, d.body, d.repo_full_name, COALESCE(ul.translated_text, d.translated_text) AS translated_text, COALESCE(ul.smart_text, d.smart_text) AS smart_text, d.source_time, d.unread, d.target_path, d.target_url FROM public.search_documents d LEFT JOIN public.search_document_user_lanes ul ON ul.document_id = d.id AND ul.user_id = ",
+        "SELECT d.id, d.resource_type, d.title, d.body, d.repo_full_name, COALESCE(ul.smart_text, d.smart_text) AS smart_text, d.source_time, d.unread, d.target_path, d.target_url FROM public.search_documents d LEFT JOIN public.search_document_user_lanes ul ON ul.document_id = d.id AND ul.user_id = ",
     );
     builder.push_bind(user_id);
     builder.push(" WHERE ((d.resource_type IN ('release','announcement') AND EXISTS (SELECT 1 FROM public.user_release_visible_repos vr WHERE vr.user_id = ");
@@ -542,12 +540,7 @@ pub async fn query_postgres(
             builder.push_bind(pattern.clone());
             builder.push(" ) ESCAPE CHR(92) OR lower(COALESCE(d.repo_full_name, '')) LIKE lower(");
             builder.push_bind(pattern.clone());
-            builder.push(" ) ESCAPE CHR(92) OR lower(COALESCE(d.translated_text, '')) LIKE lower(");
-            builder.push_bind(pattern.clone());
             builder.push(" ) ESCAPE CHR(92) OR lower(COALESCE(d.smart_text, '')) LIKE lower(");
-            builder.push_bind(pattern.clone());
-            builder
-                .push(" ) ESCAPE CHR(92) OR lower(COALESCE(ul.translated_text, '')) LIKE lower(");
             builder.push_bind(pattern.clone());
             builder.push(" ) ESCAPE CHR(92) OR lower(COALESCE(ul.smart_text, '')) LIKE lower(");
             builder.push_bind(pattern);
@@ -571,7 +564,6 @@ pub async fn query_postgres(
                     title: row.title,
                     body: row.body,
                     repo_full_name: row.repo_full_name,
-                    translated_text: row.translated_text,
                     smart_text: row.smart_text,
                     source_time: row.source_time,
                     unread: row.unread,
@@ -627,27 +619,15 @@ fn to_result(row: SearchDocumentRow, terms: &[String]) -> SearchResult {
         row.body.as_deref().unwrap_or_default(),
         row.repo_full_name.as_deref().unwrap_or_default()
     );
-    let translated = row.translated_text.clone().unwrap_or_default();
     let smart = row.smart_text.clone().unwrap_or_default();
-    let lane_texts = [
-        ("original", original.as_str()),
-        ("translated", translated.as_str()),
-        ("smart", smart.as_str()),
-    ];
+    let lane_texts = [("original", original.as_str()), ("smart", smart.as_str())];
     let mut lane_scores = lane_texts
         .iter()
         .map(|(lane, text)| {
-            // Stage A retires the translated lane. Rows matched only through
-            // translated text still resolve as an original-lane fallback, but
-            // never advertise a translated lane or translated excerpt.
-            let score = if *lane == "translated" {
-                0
-            } else {
-                terms
-                    .iter()
-                    .filter(|term| text.to_lowercase().contains(&term.to_lowercase()))
-                    .count()
-            };
+            let score = terms
+                .iter()
+                .filter(|term| text.to_lowercase().contains(&term.to_lowercase()))
+                .count();
             (*lane, score)
         })
         .collect::<Vec<_>>();
@@ -661,14 +641,10 @@ fn to_result(row: SearchDocumentRow, terms: &[String]) -> SearchResult {
         .collect::<Vec<_>>();
     lane_scores.sort_by(|(lane_a, score_a), (lane_b, score_b)| {
         score_b.cmp(score_a).then_with(|| {
-            ["original", "translated", "smart"]
+            ["original", "smart"]
                 .iter()
                 .position(|lane| lane == lane_a)
-                .cmp(
-                    &["original", "translated", "smart"]
-                        .iter()
-                        .position(|lane| lane == lane_b),
-                )
+                .cmp(&["original", "smart"].iter().position(|lane| lane == lane_b))
         })
     });
     let matched_lane = lane_scores
@@ -677,7 +653,6 @@ fn to_result(row: SearchDocumentRow, terms: &[String]) -> SearchResult {
         .map(|(lane, _)| (*lane).to_owned())
         .unwrap_or_else(|| "original".to_owned());
     let content = match matched_lane.as_str() {
-        "translated" => translated.clone(),
         "smart" => smart.clone(),
         _ => original.clone(),
     };
@@ -791,6 +766,55 @@ mod tests {
     fn accepts_two_character_terms_for_like_fallback() {
         let parsed = parse_query("中文").unwrap();
         assert_eq!(parsed.terms, vec!["中文"]);
+    }
+
+    fn search_row(title: &str, body: &str, smart_text: Option<&str>) -> SearchDocumentRow {
+        SearchDocumentRow {
+            id: "release:1".to_owned(),
+            resource_type: "release".to_owned(),
+            title: Some(title.to_owned()),
+            body: Some(body.to_owned()),
+            repo_full_name: Some("octo/rill".to_owned()),
+            smart_text: smart_text.map(str::to_owned),
+            source_time: None,
+            unread: Some(0),
+            is_following: None,
+            target_path: None,
+            target_url: None,
+        }
+    }
+
+    #[test]
+    fn ranks_original_and_smart_without_a_translated_lane() {
+        let both = to_result(
+            search_row("original needle", "body", Some("smart needle")),
+            &["needle".to_owned()],
+        );
+        assert_eq!(both.matched_lane, "original");
+        assert_eq!(
+            both.matched_lanes,
+            vec!["original".to_owned(), "smart".to_owned()]
+        );
+        assert_eq!(
+            both.excerpt.as_deref(),
+            Some("original needle body octo/rill")
+        );
+
+        let smart_only = to_result(
+            search_row("Release title", "body", Some("polished needle")),
+            &["needle".to_owned()],
+        );
+        assert_eq!(smart_only.matched_lane, "smart");
+        assert_eq!(smart_only.matched_lanes, vec!["smart".to_owned()]);
+        assert_eq!(smart_only.excerpt.as_deref(), Some("polished needle"));
+
+        for result in [&both, &smart_only] {
+            assert_ne!(result.matched_lane, "translated");
+            assert!(
+                !result.matched_lanes.iter().any(|lane| lane == "translated"),
+                "retired translated lane must never be advertised"
+            );
+        }
     }
 
     async fn setup_pool() -> SqlitePool {

@@ -57,7 +57,7 @@ mod tests {
 
     #[test]
     fn postgres_migrator_has_an_independent_baseline() {
-        assert_eq!(MIGRATOR.iter().count(), 25);
+        assert_eq!(MIGRATOR.iter().count(), 26);
         assert_eq!(MIGRATOR.iter().next().expect("baseline").version, 1);
         let content = MIGRATOR
             .iter()
@@ -188,6 +188,65 @@ mod tests {
                 .sql
                 .contains("DROP COLUMN IF EXISTS repo_refresh_system_budget_per_window")
         );
+        let translation_retirement = MIGRATOR
+            .iter()
+            .find(|migration| migration.version == 26)
+            .expect("translation retirement migration");
+        for delete in [
+            "DELETE FROM public.content_work_items",
+            "DELETE FROM public.content_batches",
+            "DELETE FROM public.content_result_projections",
+            "DELETE FROM public.translation_work_items",
+            "DELETE FROM public.translation_requests",
+            "DELETE FROM public.translation_attempt_events",
+            "DELETE FROM public.translation_attempt_llm_calls",
+            "DELETE FROM public.translation_batches",
+            "DELETE FROM public.ai_translations",
+            "DELETE FROM public.llm_calls",
+        ] {
+            assert!(
+                translation_retirement.sql.contains(delete),
+                "missing {delete}"
+            );
+        }
+        assert!(
+            translation_retirement
+                .sql
+                .contains("WHERE pipeline = 'translation'")
+        );
+        assert!(!translation_retirement.sql.contains("'release_smart'"));
+        assert!(
+            translation_retirement
+                .sql
+                .contains("UPDATE public.search_documents")
+        );
+        assert!(
+            translation_retirement
+                .sql
+                .contains("SET translated_text = NULL")
+        );
+        assert!(
+            translation_retirement
+                .sql
+                .contains("ALTER TABLE public.search_documents DROP COLUMN search_vector")
+        );
+        assert!(
+            translation_retirement.sql.contains(
+                "ALTER TABLE public.search_document_user_lanes DROP COLUMN search_vector"
+            )
+        );
+        assert!(
+            translation_retirement
+                .sql
+                .contains("public.octo_rill_simple")
+        );
+        assert!(translation_retirement.sql.contains("attgenerated <> ''"));
+        assert!(
+            translation_retirement
+                .sql
+                .contains("CREATE INDEX IF NOT EXISTS idx_search_documents_pg_vector")
+        );
+        assert!(!translation_retirement.sql.contains("DROP TABLE"));
         let schema_convergence = MIGRATOR
             .iter()
             .find(|migration| migration.version == 23)

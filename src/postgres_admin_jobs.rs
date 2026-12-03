@@ -1871,8 +1871,6 @@ struct StreamCursor {
 struct StreamCursors {
     job: StreamCursor,
     llm: StreamCursor,
-    translation_request: StreamCursor,
-    translation_batch: StreamCursor,
 }
 
 #[derive(Debug, FromRow)]
@@ -1897,13 +1895,6 @@ struct LlmStreamRow {
     created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, FromRow)]
-struct TranslationStreamRow {
-    id: String,
-    status: String,
-    updated_at: DateTime<Utc>,
-}
-
 #[derive(Debug, Serialize)]
 struct JobStreamPayload {
     event_id: String,
@@ -1922,16 +1913,6 @@ struct LlmStreamPayload {
     source: String,
     requested_by: Option<String>,
     parent_task_id: Option<String>,
-    event_type: String,
-    created_at: String,
-}
-
-#[derive(Debug, Serialize)]
-struct TranslationStreamPayload {
-    event_id: String,
-    resource_type: String,
-    resource_id: String,
-    status: String,
     event_type: String,
     created_at: String,
 }
@@ -1955,8 +1936,6 @@ pub(super) async fn events_stream(
         let StreamCursors {
             mut job,
             mut llm,
-            mut translation_request,
-            mut translation_batch,
         } = cursors;
         // Complete the SSE handshake immediately so the client connection
         // state settles before the first read interval.
@@ -1982,9 +1961,9 @@ pub(super) async fn events_stream(
                 );
             }
 
-            // The TEXT timestamp columns behind these two sources cannot use an
-            // index through the guarded timestamp cast the imported schemas
-            // need, so each poll is a bounded sequential read. Sample them one
+            // The TEXT timestamp column behind the LLM event source cannot use
+            // an index through the guarded timestamp cast the imported schema
+            // needs, so each poll is a bounded sequential read. Sample it one
             // tick in `STREAM_TEXT_SOURCE_TICK_INTERVAL` instead of every
             // interval; the admin UI debounces refreshes far above that rate.
             if tick.is_multiple_of(STREAM_TEXT_SOURCE_TICK_INTERVAL) {
@@ -2008,54 +1987,6 @@ pub(super) async fn events_stream(
                         .data(data),
                 );
             }
-
-            for row in load_translation_batch(&pool, "translation_requests", &translation_request).await {
-                translation_request = StreamCursor { at: row.updated_at, id: row.id.clone() };
-                let event_id = format!("request:{}:{}", row.updated_at.to_rfc3339(), row.id);
-                let payload = TranslationStreamPayload {
-                    event_id: event_id.clone(),
-                    resource_type: "request".to_owned(),
-                    resource_id: row.id.clone(),
-                    status: row.status,
-                    event_type: "translation.request.updated".to_owned(),
-                    created_at: row.updated_at.to_rfc3339(),
-                };
-                let data = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
-                yield Ok::<Event, Infallible>(
-                    Event::default()
-                        .id(format!(
-                            "translation-request|{}|{}",
-                            row.updated_at.to_rfc3339(),
-                            row.id
-                        ))
-                        .event("translation.event")
-                        .data(data),
-                );
-            }
-
-            for row in load_translation_batch(&pool, "translation_batches", &translation_batch).await {
-                translation_batch = StreamCursor { at: row.updated_at, id: row.id.clone() };
-                let event_id = format!("batch:{}:{}", row.updated_at.to_rfc3339(), row.id);
-                let payload = TranslationStreamPayload {
-                    event_id,
-                    resource_type: "batch".to_owned(),
-                    resource_id: row.id.clone(),
-                    status: row.status,
-                    event_type: "translation.batch.updated".to_owned(),
-                    created_at: row.updated_at.to_rfc3339(),
-                };
-                let data = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
-                yield Ok::<Event, Infallible>(
-                    Event::default()
-                        .id(format!(
-                            "translation-batch|{}|{}",
-                            row.updated_at.to_rfc3339(),
-                            row.id
-                        ))
-                        .event("translation.event")
-                        .data(data),
-                );
-            }
             }
 
             tick = tick.wrapping_add(1);
@@ -2076,12 +2007,6 @@ async fn resolve_stream_cursors(pool: &PgPool, last_event_id: Option<&str>) -> S
     let mut cursors = StreamCursors {
         job: max_job_cursor(pool).await.unwrap_or_else(now_cursor),
         llm: max_llm_cursor(pool).await.unwrap_or_else(now_cursor),
-        translation_request: max_translation_cursor(pool, "translation_requests")
-            .await
-            .unwrap_or_else(now_cursor),
-        translation_batch: max_translation_cursor(pool, "translation_batches")
-            .await
-            .unwrap_or_else(now_cursor),
     };
     let Some(last_event_id) = last_event_id else {
         return cursors;
@@ -2094,14 +2019,6 @@ async fn resolve_stream_cursors(pool: &PgPool, last_event_id: Option<&str>) -> S
         if let Some(cursor) = llm_cursor_by_id(pool, event_id).await {
             cursors.llm = cursor;
         }
-    } else if let Some(rest) = last_event_id.strip_prefix("translation-request|") {
-        if let Some(cursor) = parse_translation_cursor(rest) {
-            cursors.translation_request = cursor;
-        }
-    } else if let Some(rest) = last_event_id.strip_prefix("translation-batch|")
-        && let Some(cursor) = parse_translation_cursor(rest)
-    {
-        cursors.translation_batch = cursor;
     }
     cursors
 }
@@ -2111,19 +2028,6 @@ fn now_cursor() -> StreamCursor {
         at: Utc::now(),
         id: String::new(),
     }
-}
-
-/// The SSE event id for translation rows carries the row timestamp and is split
-/// on `|`; the RFC3339 timestamp itself contains `:` and `+`.
-fn parse_translation_cursor(raw: &str) -> Option<StreamCursor> {
-    let (at, id) = raw.split_once('|')?;
-    if id.is_empty() {
-        return None;
-    }
-    Some(StreamCursor {
-        at: DateTime::parse_from_rfc3339(at).ok()?.with_timezone(&Utc),
-        id: id.to_owned(),
-    })
 }
 
 async fn max_job_cursor(pool: &PgPool) -> Option<StreamCursor> {
@@ -2151,23 +2055,6 @@ async fn max_llm_cursor(pool: &PgPool) -> Option<StreamCursor> {
     .ok()
     .flatten()
     .map(|(at, id)| StreamCursor { at, id })
-}
-
-async fn max_translation_cursor(pool: &PgPool, table: &'static str) -> Option<StreamCursor> {
-    let query = format!(
-        "SELECT CASE WHEN pg_input_is_valid(updated_at::text, 'timestamptz')
-                     THEN updated_at::timestamptz END AS updated_at, id
-         FROM public.{table}
-         WHERE pg_input_is_valid(updated_at::text, 'timestamptz')
-         ORDER BY updated_at::timestamptz DESC, id DESC
-         LIMIT 1"
-    );
-    sqlx::query_as::<_, (DateTime<Utc>, String)>(&query)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten()
-        .map(|(at, id)| StreamCursor { at, id })
 }
 
 async fn job_cursor_by_id(pool: &PgPool, event_id: &str) -> Option<StreamCursor> {
@@ -2232,30 +2119,6 @@ async fn load_llm_event_batch(pool: &PgPool, cursor: &StreamCursor) -> Vec<LlmSt
     .unwrap_or_default()
 }
 
-async fn load_translation_batch(
-    pool: &PgPool,
-    table: &'static str,
-    cursor: &StreamCursor,
-) -> Vec<TranslationStreamRow> {
-    let query = format!(
-        "SELECT id, status,
-                CASE WHEN pg_input_is_valid(updated_at::text, 'timestamptz')
-                     THEN updated_at::timestamptz END AS updated_at
-         FROM public.{table}
-         WHERE (CASE WHEN pg_input_is_valid(updated_at::text, 'timestamptz')
-                     THEN updated_at::timestamptz END, id) > ($1, $2)
-         ORDER BY updated_at::timestamptz ASC, id ASC
-         LIMIT $3"
-    );
-    sqlx::query_as::<_, TranslationStreamRow>(&query)
-        .bind(cursor.at)
-        .bind(cursor.id.as_str())
-        .bind(STREAM_BATCH_LIMIT)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2273,9 +2136,18 @@ mod tests {
         assert!(sync.contains(&crate::postgres_tasks::TASK_SYNC_RELEASES));
         assert!(!sync.contains(&crate::postgres_tasks::TASK_SYNC_SUBSCRIPTIONS));
 
+        assert!(task_group_task_types("translation").is_none());
+        let operations = task_group_task_types("operations").expect("operations group");
+        assert!(operations.contains(&crate::postgres_tasks::TASK_POLISH_BACKFILL));
+        assert!(operations.contains(&admin_job_groups::TASK_TRANSLATION_GENERATE));
+
         let legacy = task_group_task_types("legacy").expect("legacy filter");
         assert!(legacy.contains(&crate::postgres_tasks::TASK_SYNC_SUBSCRIPTIONS));
         assert!(!legacy.contains(&admin_job_groups::TASK_TRANSLATION_GENERATE));
+        assert!(
+            !admin_job_groups::runtime_task_types()
+                .any(|task_type| task_type.starts_with("translate."))
+        );
     }
 
     #[test]

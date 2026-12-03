@@ -16,6 +16,9 @@ use serde::Serialize;
 
 /// Task types outside the executor registry: PostgreSQL routes write them as
 /// tracking rows, so the registry in `postgres_server` never claims them.
+///
+/// `translation.generate` is the polish executor's historical id: polishing
+/// still dispatches under it, so the name is shared, not translation-only.
 pub(crate) const TASK_TRANSLATION_GENERATE: &str = "translation.generate";
 pub(crate) const TASK_SYNC_REPO_RELEASE: &str = "sync.repo_release";
 pub(crate) const TASK_WEBHOOK_PUSH_RECONCILE: &str = "webhook.push.reconcile";
@@ -200,47 +203,12 @@ const POLISH_BACKFILL_TRIGGER_PARAMS: &[AdminJobTriggerParam] = &[int_param(
 
 /// Group -> label -> task types for the current PostgreSQL runtime.
 ///
-/// `translate.release*` and `brief.*` tracking rows are written by the
-/// PostgreSQL runtime itself (streaming translation and the brief executors),
-/// so they are current even though no worker executor claims them.
+/// `brief.*` tracking rows are written by the PostgreSQL runtime itself (the
+/// brief executors), so they are current even though no worker executor claims
+/// them. `polish.backfill` and the shared polish executor id
+/// [`TASK_TRANSLATION_GENERATE`] live under operations now that translation is
+/// retired.
 pub(crate) const ADMIN_JOB_TASK_GROUPS: &[AdminJobTaskGroup] = &[
-    AdminJobTaskGroup {
-        key: "translation",
-        label: "翻译",
-        task_types: &[
-            spec(
-                TASK_TRANSLATION_GENERATE,
-                "翻译生成",
-                AdminJobTaskLane::Realtime,
-            ),
-            spec_with_params(
-                crate::postgres_tasks::TASK_POLISH_BACKFILL,
-                "润色受众变体回填",
-                AdminJobTaskLane::Scheduled,
-                POLISH_BACKFILL_TRIGGER_PARAMS,
-            ),
-            spec(
-                jobs::TASK_TRANSLATE_RELEASE_BATCH,
-                "批量翻译 Release",
-                AdminJobTaskLane::Realtime,
-            ),
-            spec(
-                jobs::TASK_TRANSLATE_RELEASE,
-                "翻译 Release",
-                AdminJobTaskLane::Realtime,
-            ),
-            spec(
-                jobs::TASK_TRANSLATE_RELEASE_DETAIL,
-                "翻译 Release 详情",
-                AdminJobTaskLane::Realtime,
-            ),
-            spec(
-                jobs::TASK_TRANSLATE_NOTIFICATION,
-                "翻译通知",
-                AdminJobTaskLane::Realtime,
-            ),
-        ],
-    },
     AdminJobTaskGroup {
         key: "sync",
         label: "同步",
@@ -312,6 +280,17 @@ pub(crate) const ADMIN_JOB_TASK_GROUPS: &[AdminJobTaskGroup] = &[
                 jobs::TASK_RELEASE_READING_BACKFILL,
                 "阅读回填",
                 AdminJobTaskLane::Scheduled,
+            ),
+            spec_with_params(
+                crate::postgres_tasks::TASK_POLISH_BACKFILL,
+                "润色受众变体回填",
+                AdminJobTaskLane::Scheduled,
+                POLISH_BACKFILL_TRIGGER_PARAMS,
+            ),
+            spec(
+                TASK_TRANSLATION_GENERATE,
+                "润色生成",
+                AdminJobTaskLane::Realtime,
             ),
         ],
     },
@@ -556,16 +535,21 @@ mod tests {
     }
 
     #[test]
-    fn groups_cover_translation_sync_briefs_and_operations() {
+    fn groups_cover_sync_briefs_and_operations() {
         let keys = ADMIN_JOB_TASK_GROUPS
             .iter()
             .map(|group| group.key)
             .collect::<Vec<_>>();
-        assert_eq!(keys, vec!["translation", "sync", "briefs", "operations"]);
+        assert_eq!(keys, vec!["sync", "briefs", "operations"]);
         for group in ADMIN_JOB_TASK_GROUPS {
             assert!(!group.task_types.is_empty(), "group {} is empty", group.key);
         }
         assert!(runtime_task_types().any(|task_type| task_type == TASK_TRANSLATION_GENERATE));
+        assert!(
+            group_for_task_type(crate::postgres_tasks::TASK_POLISH_BACKFILL)
+                .is_some_and(|group| group.key == "operations")
+        );
+        assert!(!runtime_task_types().any(|task_type| task_type.starts_with("translate.")));
         assert!(
             !runtime_task_types()
                 .any(|task_type| task_type == crate::postgres_tasks::TASK_SYNC_SUBSCRIPTIONS)

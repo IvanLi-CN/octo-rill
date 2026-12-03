@@ -105,11 +105,11 @@ def main():
               (id, task_type, status, source, requested_by, payload_json, result_json,
                error_message, cancel_requested, created_at, started_at, finished_at, updated_at)
             VALUES
-                      ('rt-translate', 'translation.generate', 'succeeded', 'api.translate',
+                      ('rt-polish', 'translation.generate', 'succeeded', 'api.polish',
                'seed-user', '{"user_id":"seed-user"}', '{"lang":"zh"}', NULL, 0,
                now() - interval '60 minutes', now() - interval '59 minutes',
                now() - interval '59 minutes', now() - interval '59 minutes'),
-                      ('rt-batch', 'translate.release.batch', 'succeeded', 'api.translate', NULL,
+                      ('rt-batch', 'webhook.push.reconcile', 'succeeded', 'api.webhook', NULL,
                '{"release_ids":[1]}', '{"items":[{"status":"ready"}]}', NULL, 0,
                now() - interval '50 minutes', now() - interval '49 minutes',
                now() - interval '49 minutes', now() - interval '49 minutes'),
@@ -121,7 +121,7 @@ def main():
                '{}', NULL, NULL, 0,
                now() - interval '35 minutes', now() - interval '34 minutes',
                NULL, now() - interval '34 minutes'),
-                      ('rt-old', 'translation.generate', 'succeeded', 'api.translate', NULL,
+                      ('rt-old', 'translation.generate', 'succeeded', 'api.polish', NULL,
                '{}', '{"lang":"zh"}', NULL, 0,
                now() - interval '48 hours', now() - interval '48 hours',
                now() - interval '48 hours', now() - interval '48 hours'),
@@ -325,13 +325,13 @@ def main():
             assert item['task_type'] == 'sync.repo_release', item
             assert item['task_group'] == 'sync' and item['legacy'] is False, item
             assert 'diagnostics' not in item, item
-            assert realtime_page['items'][1]['task_group'] == 'translation', realtime_page
+            assert realtime_page['items'][1]['task_group'] == 'operations', realtime_page
 
             code, second_page = realtime(
                 {'status': 'all', 'task_group': 'realtime', 'page': 2, 'page_size': 2}
             )
             assert code == 200, (code, second_page)
-            assert [entry['id'] for entry in second_page['items']] == ['rt-translate', 'rt-old']
+            assert [entry['id'] for entry in second_page['items']] == ['rt-polish', 'rt-old']
             assert second_page['total'] == 4, second_page
 
             code, scheduled_page = realtime({'status': 'all', 'task_group': 'scheduled'})
@@ -646,7 +646,7 @@ def main():
                 )
                 sql(
                     "INSERT INTO public.job_tasks (id, task_type, status, source, payload_json, created_at, updated_at) "
-                    "VALUES ('sse-task', 'translate.release.batch', 'queued', 'validation', '{}', now(), now())",
+                    "VALUES ('sse-task', 'polish.backfill', 'queued', 'validation', '{}', now(), now())",
                     url,
                 )
                 sql(
@@ -663,7 +663,7 @@ def main():
                 )
                 assert payload['event_id'] == 'sse-event-1', payload
                 assert payload['task_id'] == 'sse-task', payload
-                assert payload['task_type'] == 'translate.release.batch', payload
+                assert payload['task_type'] == 'polish.backfill', payload
                 assert payload['status'] == 'queued', payload
                 assert payload['event_type'] == 'task.created', payload
             finally:
@@ -744,7 +744,7 @@ def main():
 
             sql(
                 "INSERT INTO public.job_tasks (id, task_type, status, source, payload_json, created_at, updated_at) "
-                "VALUES ('dt-many', 'translate.release.batch', 'succeeded', 'validation', '{}', now(), now()); "
+                "VALUES ('dt-many', 'polish.backfill', 'succeeded', 'validation', '{}', now(), now()); "
                 "INSERT INTO public.job_task_events (id, task_id, event_type, payload_json, created_at) "
                 "SELECT 'dt-many-' || g, 'dt-many', 'task.progress', '{}', now() + (g || ' seconds')::interval "
                 "FROM generate_series(1, 205) AS g;",

@@ -26,7 +26,6 @@ QUERIES = {
     'call_id': "SELECT id FROM public.llm_calls ORDER BY created_at DESC LIMIT 1",
     'usage_id': "SELECT id FROM public.public_repo_release_usage ORDER BY last_requested_at DESC NULLS LAST, id LIMIT 1",
     'request_id': "SELECT id FROM public.translation_requests ORDER BY created_at DESC LIMIT 1",
-    'batch_id': "SELECT id FROM public.translation_batches ORDER BY created_at DESC LIMIT 1",
     'brief_id': "SELECT id FROM public.briefs ORDER BY date DESC LIMIT 1",
     'section_id': "SELECT date FROM public.briefs ORDER BY date DESC LIMIT 1",
     'user_id': "SELECT id FROM public.users ORDER BY created_at LIMIT 1",

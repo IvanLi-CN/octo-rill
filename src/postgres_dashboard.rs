@@ -5,11 +5,10 @@
 //! change detection. Response shapes mirror the legacy SQLite handlers in
 //! `api.rs`; only the persistence layer differs (PostgreSQL, `public.` tables).
 //!
-//! Content-processing payloads come from the legacy local translation tables
-//! (`ai_translations` / `translation_work_items`) unless
-//! `public.content_processing_control.mode = 'global'`. In global mode
-//! [`postgres_content_overlay`] replaces the per-row translation/smart fields
-//! with the content-processing projections before the feed assembly runs.
+//! Polished reading payloads come from the legacy `ai_translations` smart rows
+//! unless `public.content_processing_control.mode = 'global'`. In global mode
+//! [`postgres_content_overlay`] replaces the per-row smart fields with the
+//! content-processing projections before the feed assembly runs.
 
 // These handlers return `Response` as their error type so a failure keeps its
 // status and body; boxing it would only add an allocation on the error path.
@@ -124,21 +123,6 @@ struct FeedActor {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct TranslatedItem {
-    lang: String,
-    status: String,
-    title: Option<String>,
-    summary: Option<String>,
-    error_code: Option<String>,
-    error_summary: Option<String>,
-    error_detail: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    request_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    auto_translate: Option<bool>,
-}
-
-#[derive(Debug, Clone, Serialize)]
 struct SmartItem {
     lang: String,
     status: String,
@@ -201,7 +185,6 @@ struct FeedItem {
     unread: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     actor: Option<FeedActor>,
-    translated: Option<TranslatedItem>,
     smart: Option<SmartItem>,
     reactions: Option<ReleaseReactions>,
 }
@@ -580,18 +563,6 @@ struct FeedRow {
     react_hooray: Option<i64>,
     react_rocket: Option<i64>,
     react_eyes: Option<i64>,
-    trans_source_hash: Option<String>,
-    trans_status: Option<String>,
-    trans_title: Option<String>,
-    trans_summary: Option<String>,
-    trans_error_text: Option<String>,
-    trans_work_status: Option<String>,
-    detail_trans_source_hash: Option<String>,
-    detail_trans_status: Option<String>,
-    detail_trans_title: Option<String>,
-    detail_trans_summary: Option<String>,
-    detail_trans_error_text: Option<String>,
-    detail_trans_work_status: Option<String>,
     smart_source_hash: Option<String>,
     smart_status: Option<String>,
     smart_title: Option<String>,
@@ -862,18 +833,6 @@ async fn fetch_feed_items(
           i.title, i.subtitle, i.reason, i.subject_type, i.html_url, i.unread,
           i.actor_login, i.actor_avatar_url, i.actor_html_url,
           i.release_body, i.react_plus1, i.react_laugh, i.react_heart, i.react_hooray, i.react_rocket, i.react_eyes,
-          t.source_hash AS trans_source_hash,
-          t.status AS trans_status,
-          t.title AS trans_title,
-          t.summary AS trans_summary,
-          t.error_text AS trans_error_text,
-          tw.status AS trans_work_status,
-          dt.source_hash AS detail_trans_source_hash,
-          dt.status AS detail_trans_status,
-          dt.title AS detail_trans_title,
-          dt.summary AS detail_trans_summary,
-          dt.error_text AS detail_trans_error_text,
-          dtw.status AS detail_trans_work_status,
           s.source_hash AS smart_source_hash,
           s.status AS smart_status,
           s.title AS smart_title,
@@ -881,32 +840,8 @@ async fn fetch_feed_items(
           s.error_text AS smart_error_text,
           sw.status AS smart_work_status
         FROM items i
-        LEFT JOIN public.ai_translations t
-          ON t.user_id = $27
-          AND t.entity_type = CASE
-            WHEN i.kind = 'release' THEN 'release'
-            WHEN i.kind = 'announcement' THEN 'announcement_detail'
-            ELSE CAST(NULL AS TEXT)
-          END
-          AND t.entity_id = i.translation_entity_id
-          AND t.lang = 'zh-CN'
-          AND t.status IN ('ready', 'disabled', 'missing', 'error')
-        LEFT JOIN public.translation_work_items tw
-          ON tw.id = t.active_work_item_id
-        LEFT JOIN public.ai_translations dt
-          ON dt.user_id = $28
-          AND dt.entity_type = CASE
-            WHEN i.kind = 'release' THEN 'release_detail'
-            WHEN i.kind = 'announcement' THEN 'announcement_detail'
-            ELSE CAST(NULL AS TEXT)
-          END
-          AND dt.entity_id = i.translation_entity_id
-          AND dt.lang = 'zh-CN'
-          AND dt.status IN ('ready', 'disabled', 'missing', 'error')
-        LEFT JOIN public.translation_work_items dtw
-          ON dtw.id = dt.active_work_item_id
         LEFT JOIN public.ai_translations s
-          ON s.user_id = $29
+          ON s.user_id = $27
           AND s.entity_type = CASE
             WHEN i.kind = 'release' THEN 'release_smart'
             WHEN i.kind = 'announcement' THEN 'announcement_smart'
@@ -918,23 +853,23 @@ async fn fetch_feed_items(
         LEFT JOIN public.translation_work_items sw
           ON sw.id = s.active_work_item_id
         WHERE (
-          ($30 = 1 AND i.kind = 'release')
-          OR ($31 = 1 AND i.kind = 'repo_star_received')
-          OR ($32 = 1 AND i.kind = 'follower_received')
-          OR ($33 = 1 AND i.kind IN ('announcement', 'release_update', 'repo_forked'))
+          ($28 = 1 AND i.kind = 'release')
+          OR ($29 = 1 AND i.kind = 'repo_star_received')
+          OR ($30 = 1 AND i.kind = 'follower_received')
+          OR ($31 = 1 AND i.kind IN ('announcement', 'release_update', 'repo_forked'))
         )
           AND (
-            $34 = 0
-            OR (i.sort_ts >= $35 AND i.sort_ts < $36)
+            $32 = 0
+            OR (i.sort_ts >= $33 AND i.sort_ts < $34)
           )
           AND (
-            $37 = 0
-            OR i.sort_ts < $38
-            OR (i.sort_ts = $39 AND i.kind_rank < $40)
-            OR (i.sort_ts = $41 AND i.kind_rank = $42 AND i.id_key < $43)
+            $35 = 0
+            OR i.sort_ts < $36
+            OR (i.sort_ts = $37 AND i.kind_rank < $38)
+            OR (i.sort_ts = $39 AND i.kind_rank = $40 AND i.id_key < $41)
           )
         ORDER BY i.sort_ts DESC, i.kind_rank DESC, i.id_key DESC
-        LIMIT $44
+        LIMIT $42
     "#;
 
     let has_cursor = cursor.is_some();
@@ -992,8 +927,6 @@ async fn fetch_feed_items(
         .bind(scope_mine_owner.as_deref())
         .bind(user_id)
         .bind(if scoped_all { 1_i64 } else { 0_i64 })
-        .bind(user_id)
-        .bind(user_id)
         .bind(user_id);
     query = query
         .bind(if scoped_all || types.releases {
@@ -1030,14 +963,14 @@ async fn fetch_feed_items(
     Ok(rows)
 }
 
-/// Replace the legacy translation/smart fields with the global
-/// content-processing projections.
+/// Replace the legacy smart fields with the global content-processing
+/// projections.
 ///
 /// Mirrors `api::overlay_global_feed_processing`: every release/announcement
 /// row restarts from a cleared projection, the global payload (when present)
 /// supplies the fields, and the existing assembly below decides the final
 /// status. Rows without a projection keep the cleared fields, so they report
-/// `missing` instead of a stale `ai_translations` payload.
+/// `missing` instead of a stale `ai_translations` smart payload.
 async fn overlay_global_feed_processing(
     pool: &PgPool,
     user_id: &str,
@@ -1058,14 +991,9 @@ async fn overlay_global_feed_processing(
             else {
                 continue;
             };
-            let repo_identity = postgres_content_overlay::release_repo_identity(
-                row.html_url.as_deref().unwrap_or(""),
-                row.release_repo_id.unwrap_or(0),
-            );
             let source = postgres_content_overlay::ReleaseSource {
                 release_id,
                 repo_full_name: row.repo_full_name.as_deref().unwrap_or(""),
-                repo_identity: repo_identity.as_str(),
                 tag_name: row.release_tag_name.as_deref().unwrap_or(""),
                 name: row.title.as_deref(),
                 body: row.release_body.as_deref(),
@@ -1113,29 +1041,9 @@ async fn overlay_global_feed_processing(
 
 fn apply_feed_processing(row: &mut FeedRow, processing: postgres_content_overlay::FeedProcessing) {
     let postgres_content_overlay::FeedProcessing {
-        translation_source_hash,
-        detail_source_hash,
         smart_source_hash,
-        translation,
-        detail,
         smart,
     } = processing;
-    if let Some(projection) = translation {
-        row.trans_source_hash = Some(translation_source_hash);
-        row.trans_status = Some(projection.translation_status());
-        row.trans_title = projection.title();
-        row.trans_summary = projection.translation_summary();
-        row.trans_error_text = projection.error_text();
-        row.trans_work_status = Some(projection.status);
-    }
-    if let Some(projection) = detail {
-        row.detail_trans_source_hash = Some(detail_source_hash);
-        row.detail_trans_status = Some(projection.translation_status());
-        row.detail_trans_title = projection.title();
-        row.detail_trans_summary = projection.translation_summary();
-        row.detail_trans_error_text = projection.error_text();
-        row.detail_trans_work_status = Some(projection.status);
-    }
     if let Some(projection) = smart {
         row.smart_source_hash = Some(smart_source_hash);
         let keep_active = row.kind == "release";
@@ -1148,18 +1056,6 @@ fn apply_feed_processing(row: &mut FeedRow, processing: postgres_content_overlay
 }
 
 fn clear_feed_row_processing_projection(row: &mut FeedRow) {
-    row.trans_source_hash = None;
-    row.trans_status = None;
-    row.trans_title = None;
-    row.trans_summary = None;
-    row.trans_error_text = None;
-    row.trans_work_status = None;
-    row.detail_trans_source_hash = None;
-    row.detail_trans_status = None;
-    row.detail_trans_title = None;
-    row.detail_trans_summary = None;
-    row.detail_trans_error_text = None;
-    row.detail_trans_work_status = None;
     row.smart_source_hash = None;
     row.smart_status = None;
     row.smart_title = None;
@@ -1169,7 +1065,7 @@ fn clear_feed_row_processing_projection(row: &mut FeedRow) {
 }
 
 // ---------------------------------------------------------------------------
-// Translation / smart projection helpers
+// Smart projection helpers
 // ---------------------------------------------------------------------------
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -1224,21 +1120,19 @@ fn extract_json_object_span(raw: &str) -> Option<&str> {
 }
 
 #[derive(Debug, Deserialize)]
-struct TranslationJson {
+struct SummaryJson {
     title_zh: Option<String>,
     summary_md: Option<String>,
     body_md: Option<String>,
 }
 
-fn parse_translation_json(raw: &str) -> Option<TranslationJson> {
-    fn parse_direct(raw: &str) -> Option<TranslationJson> {
-        let parsed = serde_json::from_str::<TranslationJson>(raw)
-            .ok()
-            .or_else(|| {
-                let inner = serde_json::from_str::<String>(raw).ok()?;
-                serde_json::from_str::<TranslationJson>(&inner).ok()
-            })?;
-        Some(TranslationJson {
+fn parse_summary_json(raw: &str) -> Option<SummaryJson> {
+    fn parse_direct(raw: &str) -> Option<SummaryJson> {
+        let parsed = serde_json::from_str::<SummaryJson>(raw).ok().or_else(|| {
+            let inner = serde_json::from_str::<String>(raw).ok()?;
+            serde_json::from_str::<SummaryJson>(&inner).ok()
+        })?;
+        Some(SummaryJson {
             title_zh: parsed.title_zh,
             summary_md: parsed.summary_md.map(|s| s.replace("\\n", "\n")),
             body_md: parsed.body_md.map(|s| s.replace("\\n", "\n")),
@@ -1251,8 +1145,8 @@ fn parse_translation_json(raw: &str) -> Option<TranslationJson> {
         .or_else(|| extract_json_object_span(trimmed).and_then(parse_direct))
 }
 
-fn extract_translation_from_json_blob(raw: &str) -> Option<(Option<String>, Option<String>)> {
-    let parsed = parse_translation_json(raw)?;
+fn extract_summary_from_json_blob(raw: &str) -> Option<(Option<String>, Option<String>)> {
+    let parsed = parse_summary_json(raw)?;
     let title = parsed
         .title_zh
         .as_deref()
@@ -1272,7 +1166,7 @@ fn extract_translation_from_json_blob(raw: &str) -> Option<(Option<String>, Opti
     }
 }
 
-fn normalize_translation_fields(
+fn normalize_summary_fields(
     raw_title: Option<String>,
     raw_summary: Option<String>,
 ) -> (Option<String>, Option<String>) {
@@ -1295,7 +1189,7 @@ fn normalize_translation_fields(
             || trimmed.contains("\"title_zh\"")
             || trimmed.contains("\"body_md\"");
         if looks_like_embedded_json {
-            if let Some((blob_title, blob_summary)) = extract_translation_from_json_blob(raw) {
+            if let Some((blob_title, blob_summary)) = extract_summary_from_json_blob(raw) {
                 if title.is_none() {
                     title = blob_title;
                 }
@@ -1309,7 +1203,7 @@ fn normalize_translation_fields(
     (title, summary)
 }
 
-fn translation_error_metadata(
+fn smart_error_metadata(
     error_text: Option<&str>,
 ) -> (Option<String>, Option<String>, Option<String>) {
     let classified = crate::translation_error::classify_translation_error(error_text);
@@ -1327,7 +1221,7 @@ fn smart_item(
     auto_translate: Option<bool>,
     error_text: Option<&str>,
 ) -> SmartItem {
-    let (error_code, error_summary, error_detail) = translation_error_metadata(error_text);
+    let (error_code, error_summary, error_detail) = smart_error_metadata(error_text);
     SmartItem {
         lang: "zh-CN".to_owned(),
         status: status.to_owned(),
@@ -1367,7 +1261,7 @@ fn smart_ready_item(
     raw_summary: Option<String>,
     auto_translate: Option<bool>,
 ) -> Option<SmartItem> {
-    let (title, summary) = normalize_translation_fields(raw_title, raw_summary);
+    let (title, summary) = normalize_summary_fields(raw_title, raw_summary);
     summary.as_ref()?;
     Some(smart_item("ready", title, summary, auto_translate, None))
 }
@@ -1377,7 +1271,7 @@ fn smart_ready_item_any(
     raw_summary: Option<String>,
     auto_translate: Option<bool>,
 ) -> Option<SmartItem> {
-    let (title, summary) = normalize_translation_fields(raw_title, raw_summary);
+    let (title, summary) = normalize_summary_fields(raw_title, raw_summary);
     if title.is_none() && summary.is_none() {
         return None;
     }
@@ -1490,7 +1384,6 @@ fn feed_item_from_row(r: FeedRow, ai_enabled: bool) -> FeedItem {
             html_url: r.html_url,
             unread: r.unread,
             actor,
-            translated: None,
             smart: None,
             reactions: None,
         };
@@ -1578,7 +1471,6 @@ fn feed_item_from_row(r: FeedRow, ai_enabled: bool) -> FeedItem {
         } else {
             None
         },
-        translated: None,
         smart,
         reactions,
     }

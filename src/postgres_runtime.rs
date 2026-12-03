@@ -63,7 +63,6 @@ pub async fn verify_application_schema(pool: &PgPool) -> Result<()> {
         "job_task_events",
         "search_documents",
         "content_work_items",
-        "translation_work_items",
         "briefs",
     ];
     let rows = sqlx::query_scalar::<_, String>(
@@ -176,7 +175,6 @@ mod tests {
             "job_task_events",
             "search_documents",
             "content_work_items",
-            "translation_work_items",
             "briefs",
         ] {
             assert!(source.contains(table));

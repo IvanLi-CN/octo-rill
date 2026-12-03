@@ -333,7 +333,7 @@ async fn lane_translation_reconcile(
         tracing::info!(
             lane = LANE_TRANSLATION_RECONCILE,
             closed_requests = closed,
-            "closed translation requests whose work item was already terminal"
+            "closed smart-content requests whose work item was already terminal"
         );
     }
     Ok(usize::try_from(closed).unwrap_or(usize::MAX))

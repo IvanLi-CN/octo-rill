@@ -179,10 +179,6 @@ pub(super) async fn detail(
             row["started_at"]=row["created_at"].clone();row["updated_at"]=row["created_at"].clone();row["finished_at"]=if matches!(row["status"].as_str(),Some("succeeded"|"failed")){row["created_at"].clone()}else{Value::Null};
             row["processing_stage"]=json!("provider_call");row["output_contract_status"]=Value::Null;row["retry_disposition"]=Value::Null;row["relation_role"]=json!("primary");row["evidence_availability"]=json!("captured");row
         };
-        if body["source"]!="global_content_processing" {
-            let link=sqlx::query("SELECT l.stage,l.relation_role,l.evidence_availability,e.provider_status,e.output_contract_status,e.retry_disposition FROM public.translation_attempt_llm_calls l LEFT JOIN public.translation_attempt_events e ON e.work_item_id=l.work_item_id AND e.attempt_no=l.attempt_no WHERE l.llm_call_id=$1 ORDER BY l.created_at DESC,l.id DESC,e.created_at DESC,e.id DESC LIMIT 1").bind(&id).fetch_optional(&state.runtime.pool).await?;
-            for (field,column) in [("processing_stage","stage"),("relation_role","relation_role"),("evidence_availability","evidence_availability"),("provider_status","provider_status"),("output_contract_status","output_contract_status"),("retry_disposition","retry_disposition")] {body[field]=json!(link.as_ref().map(|r|r.try_get::<Option<String>,_>(column)).transpose()?.flatten());}
-        }
         body["attempt_history"]=json!(sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('event_type',event_type,'status',status,'model',model,'attempt',attempt,'failure_class',failure_class,'retry_after_ms',retry_after_ms,'from_model',from_model,'to_model',to_model,'fallback_count',fallback_count,'created_at',created_at) FROM public.llm_call_events WHERE call_id=$1 ORDER BY created_at::timestamptz,created_at,id LIMIT 100").bind(&id).fetch_all(&state.runtime.pool).await?);
         Ok(Some(body))
     }.await;
