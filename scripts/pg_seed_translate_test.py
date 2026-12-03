@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""Seed an isolated PostgreSQL database and verify the translation HTTP contract.
+"""Seed an isolated PostgreSQL database and verify stage-A translation retirement.
 
-Covers the disabled-AI payloads, a stubbed OpenAI-compatible provider for the
-non-streaming and streaming release/notification paths, task_id persistence and
-the audit rows its worker writes, request-validation errors, failure
-classification, and the LLM audit rows that `/api/admin/jobs/llm/calls`
-projects.
+Covers `410` for legacy translation endpoints and retired kinds, rejection of
+unknown content kinds, and a `release_smart` request that runs through the
+polishing executor and persists a terminal request result.
 """
 import argparse
 import base64
@@ -47,6 +45,8 @@ class StubProvider(BaseHTTPRequestHandler):
             return
         if 'trigger-empty' in user_text:
             content = ''
+        elif '"source_blocks"' in user_text or 'polish the source' in user_text:
+            content = json.dumps({'title_zh': '润色标题', 'summary_md': '- 润色摘要'})
         elif '输出中文标题' in user_text:
             content = '发布标题'
         elif 'Inbox 通知' in user_text:
@@ -287,449 +287,90 @@ def main():
                 except urllib.error.HTTPError as error:
                     return error.code, json.load(error)
 
-            # ----- Phase A: AI disabled -----
-            start_server(False, tmp)
-            code, body = post_json('/api/translate/releases/batch', {'release_ids': ['1', '2']})
-            assert code == 200 and [item['status'] for item in body['items']] == ['disabled', 'disabled'], body
-            assert body['items'][0]['lang'] == 'zh-CN'
-            code, body = post_json('/translate/releases/batch', {'release_ids': ['999']})
-            assert code == 200 and body['items'][0]['status'] == 'disabled', body
-            code, body = post_json('/api/translate/release', {'release_id': '1'})
-            assert code == 200 and body == {'lang': 'zh-CN', 'status': 'disabled', 'title': None, 'summary': None}, body
-            code, body = post_json('/api/translate/release/detail', {'release_id': '1'})
-            assert code == 200 and body['status'] == 'disabled', body
-            code, body = post_json('/api/translate/release/detail/batch', {'release_ids': ['1']})
-            assert code == 200 and body['items'][0]['status'] == 'disabled', body
-            code, body = post_json('/api/translate/notifications/batch', {'thread_ids': ['t1']})
-            assert code == 200 and body['items'][0]['status'] == 'disabled', body
-            code, body = post_json('/api/translate/notification', {'thread_id': 't1'})
-            assert code == 200 and body['status'] == 'disabled', body
-            code, body = post_json('/api/translate/release?return_mode=bogus', {'release_id': '1'})
-            assert code == 400 and body['code'] == 'bad_request', body
-            code, body = post_json('/api/translate/releases/batch', {'release_ids': []})
-            assert code == 400 and body['message'] == 'release_ids is required', body
-            code, body = post_json('/api/translate/releases/batch', {'release_ids': [str(i) for i in range(61)]})
-            assert code == 400 and 'at most 60' in body['message'], body
-            code, body = post_json('/api/translate/release', {'release_id': 'abc'})
-            assert code == 400 and body['message'] == 'release_id must be an integer string', body
-            code, body = post_json('/api/translate/notification', {'thread_id': '   '})
-            assert code == 400 and body['message'] == 'thread_id is required', body
-            code, body = post_json('/api/translate/release', {'release_id': '1'}, user=None)
-            assert code == 401 and body['code'] == 'unauthorized', body
-            stop_server()
-
-            # ----- Phase B: AI enabled against the stub provider -----
+            # ----- Stage A: retired translation surface -----
             start_server(True, tmp)
 
-            status, body = post_json('/api/translate/release', {'release_id': '1'})
-            assert status == 200 and body['status'] == 'ready', body
-            assert body['title'] == '发布标题', body
-            assert '新增功能' in body['summary'], body
+            retired_calls = [
+                ('/api/translate/release', {'release_id': '1'}),
+                ('/api/translate/releases/batch', {'release_ids': ['1', '2']}),
+                ('/api/translate/release/detail', {'release_id': '1'}),
+                ('/api/translate/release/detail/batch', {'release_ids': ['1']}),
+                ('/api/translate/notification', {'thread_id': 't1'}),
+                ('/api/translate/notifications/batch', {'thread_ids': ['t1']}),
+                ('/api/translate/releases/batch/stream', {'release_ids': ['1']}),
+            ]
+            for path, payload in retired_calls:
+                code, body = post_json(path, payload)
+                assert code == 410 and body.get('code') == 'translation_retired', (path, code, body)
 
-            summary_row = sql(
-                "SELECT status || ':' || result_status || ':' || COALESCE(title_zh,'') FROM public.translation_requests "
-                "WHERE entity_id='1' AND kind='release_summary'",
-                url,
-            )
-            assert summary_row == 'completed:ready:发布标题', summary_row
-            work_item_row = sql(
-                "SELECT status || ':' || result_status FROM public.translation_work_items "
-                "WHERE entity_id='1' AND kind='release_detail'",
-                url,
-            )
-            assert work_item_row == 'completed:ready', work_item_row
-            assert sql("SELECT COUNT(*) FROM public.llm_calls WHERE source='api.translate_release' AND status='succeeded'", url) == '2'
-            assert sql(
-                "SELECT COUNT(*) FROM public.llm_call_events e JOIN public.llm_calls c ON c.id=e.call_id "
-                "WHERE c.source='api.translate_release' AND e.event_type='llm.succeeded'",
-                url,
-            ) == '2'
-            assert sql(
-                "SELECT COUNT(*) FROM public.translation_attempt_events WHERE entity_id='1' "
-                "AND event_type='attempt_started' AND attempt_no=1",
-                url,
-            ) == '1'
-            assert sql(
-                "SELECT result_status || ':' || llm_call_ids_json FROM public.translation_attempt_events "
-                "WHERE entity_id='1' AND event_type='attempt_completed'",
-                url,
-            ).startswith('ready:[')
-            assert sql(
-                "SELECT COUNT(*) FROM public.translation_attempt_llm_calls l JOIN public.translation_work_items w "
-                "ON w.id=l.work_item_id WHERE w.entity_id='1'",
-                url,
-            ) == '2'
-            assert sql(
-                "SELECT stage FROM public.translation_attempt_llm_calls l JOIN public.translation_work_items w "
-                "ON w.id=l.work_item_id WHERE w.entity_id='1' ORDER BY l.ordinal",
-                url,
-            ).splitlines() == ['title', 'body']
-            calls_after_first = sql("SELECT COUNT(*) FROM public.llm_calls", url)
+            code, body = post_json('/api/translate/requests', {
+                'mode': 'async',
+                'item': {
+                    'producer_ref': 'test.retired',
+                    'kind': 'release_detail',
+                    'variant': 'detail_card',
+                    'entity_id': '1',
+                    'target_lang': 'zh-CN',
+                    'max_wait_ms': 500,
+                    'source_blocks': [{'slot': 'title', 'text': 'Release One'}],
+                    'target_slots': ['title_zh'],
+                },
+            })
+            assert code == 410 and body.get('code') == 'translation_retired', (code, body)
 
-            # Shared work item cache: the second call must not reach the provider.
-            status, body = post_json('/api/translate/release', {'release_id': '1'})
-            assert status == 200 and body['status'] == 'ready', body
-            assert sql("SELECT COUNT(*) FROM public.llm_calls", url) == calls_after_first
-            # Release detail reuses the release_detail work item written by the summary route.
-            status, body = post_json('/api/translate/release/detail', {'release_id': '1'})
-            assert status == 200 and body['status'] == 'ready', body
-            assert sql("SELECT COUNT(*) FROM public.llm_calls", url) == calls_after_first
-            # The summary route owns the request row; the detail route reuses
-            # the shared work item, so it must not enqueue a second request.
-            assert sql(
-                "SELECT kind || ':' || status FROM public.translation_requests WHERE entity_id='1'",
-                url,
-            ) == 'release_summary:completed'
-            status, body = post_json('/api/translate/release/detail/batch', {'release_ids': ['1']})
-            assert status == 200 and body['items'][0]['status'] == 'ready', body
+            code, body = post_json('/api/translate/requests', {
+                'mode': 'async',
+                'item': {
+                    'producer_ref': 'test.unknown',
+                    'kind': 'release_unknown',
+                    'variant': 'feed_card',
+                    'entity_id': '1',
+                    'target_lang': 'zh-CN',
+                    'max_wait_ms': 500,
+                    'source_blocks': [{'slot': 'title', 'text': 'Release One'}],
+                    'target_slots': ['title_zh'],
+                },
+            })
+            assert code == 400 and body.get('code') == 'unsupported_content_kind', (code, body)
 
-            status, body = post_json('/api/translate/release', {'release_id': '999'})
-            assert status == 404 and body['code'] == 'not_found', body
-            status, body = post_json('/api/translate/releases/batch', {'release_ids': ['1', '999']})
-            assert status == 200 and [(i['id'], i['status']) for i in body['items']] == [('1', 'ready'), ('999', 'missing')], body
-            assert body['items'][1]['error'] == 'release not found'
-
-            # Failure classification: upstream 401 is a configuration failure.
-            status, body = post_json('/api/translate/release', {'release_id': '3'})
-            assert status == 500 and body['code'] == 'llm_error', body
-            assert body['failure_class'] == 'configuration', body
-            assert sql(
-                "SELECT status || ':' || result_status || ':' || error_text FROM public.translation_work_items WHERE entity_id='3'",
-                url,
-            ) == 'failed:error:LLM configuration or request rejected'
-            assert sql(
-                "SELECT failure_class || ':' || retry_eligible FROM public.translation_attempt_events "
-                "WHERE entity_id='3' AND event_type='attempt_completed'",
-                url,
-            ) == 'configuration:0'
-            status, body = post_json('/api/translate/releases/batch', {'release_ids': ['3']})
-            assert status == 200 and body['items'][0]['status'] == 'error', body
-            assert body['items'][0]['failure_class'] == 'configuration', body
-
-            # The 401 above puts the only model into its per-model backoff
-            # (`REQ-PGR-010`), so later calls fail-closed with `configuration`
-            # until the backoff expires or an operator saves the LLM runtime
-            # configuration. Assert the backoff from the health row rather than
-            # spending another request row, then clear it so the
-            # `empty_content` classification below stays reachable.
-            assert sql(
-                "SELECT COALESCE(last_failure_class, '') || ':' || "
-                "CASE WHEN cooldown_until > now() THEN 'backoff' ELSE 'clear' END || ':' || "
-                "CASE WHEN cooldown_until <= now() + interval '10 seconds' THEN 'fast' ELSE 'slow' END || ':' || "
-                "relevant_failure_count "
-                "FROM public.llm_model_health WHERE model = 'stub-model'",
-                url,
-            ) == 'configuration:backoff:fast:1'
-            code, body = patch_json(
-                '/api/admin/jobs/llm/runtime-config',
-                {'max_concurrency': 1, 'llm_models': ['stub-model']},
-            )
-            assert code == 200, body
-            assert sql(
-                "SELECT COALESCE(cooldown_until::text, 'cleared') || ':' || relevant_failure_count "
-                "FROM public.llm_model_health WHERE model = 'stub-model'",
-                url,
-            ) == 'cleared:0'
-
-            # Empty model output is classified as empty_content.
-            status, body = post_json('/api/translate/release', {'release_id': '4'})
-            assert status == 500 and body['failure_class'] == 'empty_content', body
-            # Empty content also backs the only model off; clear it before the
-            # notification scenarios, which must reach the provider again.
-            assert sql(
-                "SELECT last_failure_class || ':' || "
-                "CASE WHEN cooldown_until > now() THEN 'backoff' ELSE 'clear' END || ':' || "
-                "CASE WHEN cooldown_until <= now() + interval '10 seconds' THEN 'fast' ELSE 'slow' END || ':' || "
-                "relevant_failure_count "
-                "FROM public.llm_model_health WHERE model = 'stub-model'",
-                url,
-            ) == 'empty_content:backoff:fast:1'
-            code, body = patch_json(
-                '/api/admin/jobs/llm/runtime-config',
-                {'max_concurrency': 1, 'llm_models': ['stub-model']},
-            )
-            assert code == 200, body
-            assert sql(
-                "SELECT COALESCE(cooldown_until::text, 'cleared') || ':' || relevant_failure_count "
-                "FROM public.llm_model_health WHERE model = 'stub-model'",
-                url,
-            ) == 'cleared:0'
-
-            # Notifications.
-            status, body = post_json('/api/translate/notification', {'thread_id': 't1'})
-            assert status == 200 and body['status'] == 'ready', body
-            assert body['title'] == '通知标题' and body['summary'] == '- 建议动作', body
-            assert sql("SELECT COUNT(*) FROM public.llm_calls WHERE source='api.translate_notification'", url) == '1'
-            status, body = post_json('/api/translate/notifications/batch', {'thread_ids': ['t1', 'nope']})
-            assert status == 200 and [(i['id'], i['status']) for i in body['items']] == [('t1', 'ready'), ('nope', 'missing')], body
-            assert body['items'][1]['error'] == 'notification not found'
-            status, body = post_json('/api/translate/notifications/batch', {'thread_ids': ['nope']})
-            assert status == 200 and body['items'][0]['status'] == 'missing', body
-
-            # task_id mode persists the queued request and task without calling
-            # the provider until a worker picks the task up.
-            calls_before_task = sql("SELECT COUNT(*) FROM public.llm_calls", url)
-            status, body = post_json('/api/translate/release?return_mode=task_id', {'release_id': '2'})
-            assert status == 200 and body['mode'] == 'task_id', body
-            assert body['task_type'] == 'translation.generate' and body['status'] == 'queued', body
+            code, body = post_json('/api/translate/requests', {
+                'mode': 'async',
+                'item': {
+                    'producer_ref': 'test.smart',
+                    'kind': 'release_smart',
+                    'variant': 'feed_card',
+                    'entity_id': '1',
+                    'target_lang': 'zh-CN',
+                    'max_wait_ms': 500,
+                    'source_blocks': [
+                        {'slot': 'title', 'text': 'Release One'},
+                        {'slot': 'body_markdown', 'text': '# Changes\n\n- Added thing'},
+                    ],
+                    'target_slots': ['title_zh', 'summary_md'],
+                },
+            })
+            assert code == 202, (code, body)
+            request_id = body['request_id']
             task_id = body['task_id']
-            assert sql(
-                f"SELECT status FROM public.job_tasks WHERE id='{task_id}' AND task_type='translation.generate'",
-                url,
-            ) == 'queued'
-            assert sql(
-                "SELECT status FROM public.translation_requests WHERE entity_id='2' AND kind='release_summary'",
-                url,
-            ) == 'queued'
-            work_item = sql(
-                "SELECT work_item_id FROM public.translation_requests WHERE entity_id='2' AND kind='release_summary'",
-                url,
-            )
-            assert work_item and work_item != ''
-            payload = json.loads(sql(f"SELECT payload_json FROM public.job_tasks WHERE id='{task_id}'", url))
-            assert payload['work_item_id'] == work_item
-            assert payload['request_id'] and payload['kind'] == 'release_summary', payload
-            assert sql("SELECT COUNT(*) FROM public.llm_calls", url) == calls_before_task
 
-            # The work item persists the source blocks captured at enqueue.
-            # Release 2 keeps them (persisted == live), release 5's snapshot
-            # deliberately diverges from the live release text to prove the
-            # async prompt is built from the persisted blocks
-            # (metadata/title/body_markdown order), and release 6 drops the
-            # snapshot to prove the live-content fallback.
-            status, body = post_json('/api/translate/release?return_mode=task_id', {'release_id': '5'})
-            assert status == 200 and body['mode'] == 'task_id', body
-            snapshot_task = body['task_id']
-            snapshot_work_item = sql(
-                "SELECT work_item_id FROM public.translation_requests WHERE entity_id='5' AND kind='release_summary'",
-                url,
-            )
-            assert snapshot_work_item and snapshot_work_item != ''
-            snapshot_blocks = json.dumps([
-                {'slot': 'source_observed_at', 'text': '2026-01-05T00:00:00Z'},
-                {'slot': 'source_revision_tiebreak', 'text': '424242'},
-                {'slot': 'metadata', 'text': 'seed/repo\nv5.0.0-persisted'},
-                {'slot': 'title', 'text': 'Persisted Title Marker'},
-                {'slot': 'body_markdown', 'text': 'PERSISTED-BODY-MARKER\n\n- snapshot detail'},
-            ])
-            snapshot_slots = json.dumps(['title_zh', 'body_md'])
-            sql(
-                "UPDATE public.translation_work_items SET source_blocks_json=" + quote(snapshot_blocks)
-                + ", target_slots_json=" + quote(snapshot_slots)
-                + f" WHERE id='{snapshot_work_item}'",
-                url,
-            )
-            status, body = post_json('/api/translate/release?return_mode=task_id', {'release_id': '6'})
-            assert status == 200 and body['mode'] == 'task_id', body
-            fallback_task = body['task_id']
-            fallback_work_item = sql(
-                "SELECT work_item_id FROM public.translation_requests WHERE entity_id='6' AND kind='release_summary'",
-                url,
-            )
-            assert fallback_work_item and fallback_work_item != ''
-            sql(
-                f"UPDATE public.translation_work_items SET source_blocks_json='[]' WHERE id='{fallback_work_item}'",
-                url,
-            )
-            stub_calls_before_task = len(STUB_CALLS)
-
-            # Draining the task runs the same audited model calls as the
-            # synchronous path: llm_calls, llm_call_events and
-            # translation_attempt_llm_calls all get rows for this work item.
             start_worker_server()
-            task_status = wait_for_task(task_id)
-            snapshot_task_status = wait_for_task(snapshot_task)
-            fallback_task_status = wait_for_task(fallback_task)
-            stop_server()
-            assert snapshot_task_status == 'succeeded', sql(
-                f"SELECT COALESCE(error_text,'') FROM public.job_tasks WHERE id='{snapshot_task}'", url,
+            assert wait_for_task(task_id) == 'succeeded', task_id
+            code, result = get_json(f'/api/translate/requests/{request_id}', user='seed-user')
+            assert code == 200, (code, result)
+            assert result['status'] == 'completed', result
+            assert result['result']['title_zh'] == '润色标题', result
+            assert '润色摘要' in result['result']['summary_md'], result
+            request_row = sql(
+                f"SELECT kind || ':' || status FROM public.translation_requests WHERE id='{request_id}'",
+                url,
             )
-            assert fallback_task_status == 'succeeded', sql(
-                f"SELECT COALESCE(error_text,'') FROM public.job_tasks WHERE id='{fallback_task}'", url,
-            )
-            task_prompts = STUB_CALLS[stub_calls_before_task:]
-            assert any('PERSISTED-BODY-MARKER' in prompt for prompt in task_prompts), task_prompts
-            assert all('LIVE-BODY-MARKER' not in prompt for prompt in task_prompts), task_prompts
-            assert any('Persisted Title Marker' in prompt for prompt in task_prompts), task_prompts
-            assert all('Live Title Marker' not in prompt for prompt in task_prompts), task_prompts
-            # Persisted == live for the original task fixture.
-            assert any('- Second release body' in prompt for prompt in task_prompts), task_prompts
-            # No usable snapshot falls back to the live release text.
-            assert any('LIVE-FALLBACK-MARKER' in prompt for prompt in task_prompts), task_prompts
-            worker_log = pathlib.Path('/tmp/octo-rill-translate-worker.log').read_text()
-            assert worker_log.count('falling back to live content') == 1, worker_log[-2000:]
-            assert task_status == 'succeeded', sql(
-                f"SELECT COALESCE(error_text,'') FROM public.job_tasks WHERE id='{task_id}'", url,
-            )
-            task_result = json.loads(sql(f"SELECT result_json FROM public.job_tasks WHERE id='{task_id}'", url))
-            assert task_result == {'work_item_id': work_item, 'status': 'completed'}, task_result
-            assert sql(
-                f"SELECT COUNT(*) FROM public.llm_calls WHERE source='api.translate_release' "
-                f"AND parent_task_id='{task_id}' AND parent_task_type='translation.generate' "
-                f"AND requested_by='seed-user' AND status='succeeded'",
-                url,
-            ) == '2'
-            assert sql("SELECT COUNT(*) FROM public.llm_calls", url) == str(int(calls_before_task) + 6)
-            assert sql(
-                f"SELECT COUNT(*) FROM public.llm_calls WHERE parent_task_id='{task_id}' "
-                "AND provider_request_id LIKE 'stub-%' AND provider_http_status=200 "
-                "AND input_tokens=10 AND output_tokens=5 AND total_tokens=15 "
-                "AND finish_reason='stop' AND duration_ms IS NOT NULL",
-                url,
-            ) == '2'
-            event_rows = sql(
-                "SELECT e.event_type || ':' || e.status FROM public.llm_call_events e "
-                "JOIN public.llm_calls c ON c.id=e.call_id "
-                f"WHERE c.parent_task_id='{task_id}' ORDER BY e.event_type, e.id",
-                url,
-            ).splitlines()
-            # Both audited calls must emit the full lifecycle; the statement
-            # orders by event type, so compare as a multiset.
-            assert sorted(event_rows) == sorted(
-                ['llm.queued:queued', 'llm.running:running', 'llm.succeeded:succeeded'] * 2
-            ), event_rows
-            assert sql(
-                f"SELECT COUNT(*) FROM public.llm_call_events WHERE parent_task_id='{task_id}'",
-                url,
-            ) == '6'
-            assert sql(
-                "SELECT stage FROM public.translation_attempt_llm_calls l "
-                "JOIN public.translation_work_items w ON w.id=l.work_item_id "
-                "WHERE w.entity_id='2' AND l.attempt_no=1 ORDER BY l.ordinal",
-                url,
-            ).splitlines() == ['title', 'body']
-            attempt_calls = json.loads(sql(
-                "SELECT llm_call_ids_json FROM public.translation_attempt_events "
-                "WHERE entity_id='2' AND event_type='attempt_completed'",
-                url,
-            ))
-            task_calls = sql(f"SELECT id FROM public.llm_calls WHERE parent_task_id='{task_id}'", url).splitlines()
-            assert sorted(attempt_calls) == sorted(task_calls) and len(task_calls) == 2, (attempt_calls, task_calls)
-            assert sql(
-                "SELECT event_type FROM public.translation_attempt_events WHERE entity_id='2' "
-                "AND attempt_no=1 ORDER BY event_type",
-                url,
-            ).splitlines() == ['attempt_completed', 'attempt_queued', 'attempt_started']
-            assert sql(
-                "SELECT status || ':' || result_status FROM public.translation_work_items "
-                "WHERE entity_id='2' AND kind='release_detail'",
-                url,
-            ) == 'completed:ready'
-            assert sql(
-                "SELECT status || ':' || result_status FROM public.translation_requests WHERE entity_id='2'",
-                url,
-            ) == 'completed:ready'
-            # The snapshot fixture keeps the same audited call shape and writes
-            # only the persisted source through the worker.
-            snapshot_result = json.loads(sql(f"SELECT result_json FROM public.job_tasks WHERE id='{snapshot_task}'", url))
-            assert snapshot_result == {'work_item_id': snapshot_work_item, 'status': 'completed'}, snapshot_result
-            assert sql(
-                f"SELECT COUNT(*) FROM public.llm_calls WHERE source='api.translate_release' "
-                f"AND parent_task_id='{snapshot_task}' AND parent_task_type='translation.generate' "
-                f"AND requested_by='seed-user' AND status='succeeded'",
-                url,
-            ) == '2'
-            assert sql(
-                "SELECT stage FROM public.translation_attempt_llm_calls l "
-                "JOIN public.translation_work_items w ON w.id=l.work_item_id "
-                "WHERE w.entity_id='5' AND l.attempt_no=1 ORDER BY l.ordinal",
-                url,
-            ).splitlines() == ['title', 'body']
-            assert sql(
-                "SELECT status || ':' || result_status FROM public.translation_work_items WHERE entity_id='5'",
-                url,
-            ) == 'completed:ready'
-            assert sql(
-                "SELECT status || ':' || result_status FROM public.translation_requests WHERE entity_id='5'",
-                url,
-            ) == 'completed:ready'
-            # The fallback fixture keeps the same audited shape while using the
-            # live release text.
-            fallback_result = json.loads(sql(f"SELECT result_json FROM public.job_tasks WHERE id='{fallback_task}'", url))
-            assert fallback_result == {'work_item_id': fallback_work_item, 'status': 'completed'}, fallback_result
-            assert sql(
-                f"SELECT COUNT(*) FROM public.llm_calls WHERE source='api.translate_release' "
-                f"AND parent_task_id='{fallback_task}' AND parent_task_type='translation.generate' "
-                f"AND requested_by='seed-user' AND status='succeeded'",
-                url,
-            ) == '2'
-            assert sql(
-                "SELECT stage FROM public.translation_attempt_llm_calls l "
-                "JOIN public.translation_work_items w ON w.id=l.work_item_id "
-                "WHERE w.entity_id='6' AND l.attempt_no=1 ORDER BY l.ordinal",
-                url,
-            ).splitlines() == ['title', 'body']
-            assert sql(
-                "SELECT status || ':' || result_status FROM public.translation_work_items WHERE entity_id='6'",
-                url,
-            ) == 'completed:ready'
-            assert sql(
-                "SELECT status || ':' || result_status FROM public.translation_requests WHERE entity_id='6'",
-                url,
-            ) == 'completed:ready'
-
-            # SSE mode streams the persisted task events in order and terminates.
-            status, content_type, text = post('/api/translate/release?return_mode=sse', {'release_id': '1'})
-            assert status == 200 and 'text/event-stream' in content_type, (status, content_type, text[:400])
-            assert 'event: task.progress' in text and 'event: task.completed' in text, text
-            assert text.index('event: task.progress') < text.index('event: task.completed'), text
-            assert '"item_status":"ready"' in text, text
-            assert '"status":"succeeded"' in text, text
-            assert '"ready":1' in text, text
-
-            # The SSE alias path defaults to streaming mode.
-            status, content_type, text = post('/translate/release/stream', {'release_id': '1'})
-            assert status == 200 and 'text/event-stream' in content_type, (status, content_type, text[:400])
-            assert 'event: task.completed' in text, text
-
-            # Batch stream: NDJSON item events in request order and a terminal done line.
-            status, content_type, text = post('/api/translate/releases/batch/stream', {'release_ids': ['1', '999']})
-            assert status == 200 and 'application/x-ndjson' in content_type, (status, content_type, text[:400])
-            lines = [json.loads(line) for line in text.splitlines() if line.strip()]
-            assert lines[0]['event'] == 'item' and lines[0]['item']['id'] == '1' and lines[0]['item']['status'] == 'ready', lines
-            assert lines[1]['event'] == 'item' and lines[1]['item']['id'] == '999' and lines[1]['item']['status'] == 'missing', lines
-            assert lines[-1] == {'event': 'done'}, lines
-            assert sql(
-                "SELECT COUNT(*) FROM public.job_tasks WHERE task_type='translate.release.batch' AND status='succeeded'",
-                url,
-            ) == '1'
-            assert sql(
-                "SELECT COUNT(*) FROM public.job_task_events e JOIN public.job_tasks t ON t.id=e.task_id "
-                "WHERE t.task_type='translate.release.batch' AND e.event_type='task.progress'",
-                url,
-            ) >= '3'
-
-            # The administration LLM audit sees the translation calls from both
-            # the synchronous and the task_id path.
-            code, body = get_json('/api/admin/jobs/llm/calls?status=succeeded&source=api.translate_release&page_size=10')
-            assert code == 200 and body['total'] == 8, body
-            assert all(item['id'] and item['provider_request_id'].startswith('stub-') for item in body['items']), body
-            assert sum(1 for item in body['items'] if item.get('parent_task_id') == task_id) == 2, body
-            assert sum(1 for item in body['items'] if item.get('parent_task_id') == snapshot_task) == 2, body
-            assert sum(1 for item in body['items'] if item.get('parent_task_id') == fallback_task) == 2, body
-            code, body = get_json(f'/api/admin/jobs/llm/calls?parent_task_id={task_id}')
-            assert code == 200 and body['total'] == 2, body
-            code, body = get_json(f'/api/admin/jobs/llm/calls?parent_task_id={snapshot_task}')
-            assert code == 200 and body['total'] == 2, body
-            code, body = get_json(f'/api/admin/jobs/llm/calls?parent_task_id={fallback_task}')
-            assert code == 200 and body['total'] == 2, body
-            code, body = get_json('/api/admin/jobs/llm/calls?source=api.translate_notification')
-            assert code == 200 and body['total'] == 1, body
-            code, body = get_json('/api/admin/jobs/llm/calls', user='seed-user')
-            assert code == 403, (code, body)
+            assert request_row == 'release_smart:completed', request_row
 
             print(json.dumps({
-                'disabled_payloads': 'pass',
-                'request_validation': 'pass',
-                'sync_release_and_cache': 'pass',
-                'failure_classification': 'pass',
-                'notification_paths': 'pass',
-                'task_id_persistence': 'pass',
-                'task_id_llm_audit': 'pass',
-                'task_id_persisted_prompt': 'pass',
-                'sse_event_order': 'pass',
-                'batch_stream_ndjson': 'pass',
-                'llm_audit_visibility': 'pass',
+                'retired_endpoints_410': 'pass',
+                'retired_kind_410': 'pass',
+                'unknown_kind_400': 'pass',
+                'smart_polish_task': 'pass',
             }))
     finally:
         while servers:

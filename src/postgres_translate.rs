@@ -121,7 +121,9 @@ enum TargetKind {
     ReleaseSummary,
     ReleaseDetail,
     Notification,
-    Smart,
+    ReleaseSmart,
+    AnnouncementSmart,
+    NotificationSmart,
 }
 
 impl TargetKind {
@@ -132,7 +134,9 @@ impl TargetKind {
         match self {
             Self::Notification => "notification",
             Self::ReleaseSummary | Self::ReleaseDetail => "release_detail",
-            Self::Smart => "release_smart",
+            Self::ReleaseSmart => "release_smart",
+            Self::AnnouncementSmart => "announcement_smart",
+            Self::NotificationSmart => "notification_smart",
         }
     }
 
@@ -140,7 +144,7 @@ impl TargetKind {
         match self {
             Self::Notification => "shared",
             Self::ReleaseSummary | Self::ReleaseDetail => "detail",
-            Self::Smart => "smart",
+            Self::ReleaseSmart | Self::AnnouncementSmart | Self::NotificationSmart => "smart",
         }
     }
 
@@ -149,7 +153,9 @@ impl TargetKind {
             Self::ReleaseSummary => "release_summary",
             Self::ReleaseDetail => "release_detail",
             Self::Notification => "notification",
-            Self::Smart => "release_smart",
+            Self::ReleaseSmart => "release_smart",
+            Self::AnnouncementSmart => "announcement_smart",
+            Self::NotificationSmart => "notification_smart",
         }
     }
 
@@ -158,7 +164,7 @@ impl TargetKind {
             Self::ReleaseSummary => "summary",
             Self::ReleaseDetail => "detail",
             Self::Notification => "shared",
-            Self::Smart => "smart",
+            Self::ReleaseSmart | Self::AnnouncementSmart | Self::NotificationSmart => "smart",
         }
     }
 
@@ -166,7 +172,9 @@ impl TargetKind {
         match self {
             Self::Notification => "notification not found",
             Self::ReleaseSummary | Self::ReleaseDetail => "release not found",
-            Self::Smart => "content not found",
+            Self::ReleaseSmart | Self::AnnouncementSmart | Self::NotificationSmart => {
+                "content not found"
+            }
         }
     }
 
@@ -178,7 +186,9 @@ impl TargetKind {
         match self {
             Self::Notification => "notification",
             Self::ReleaseSummary | Self::ReleaseDetail => "release",
-            Self::Smart => "release",
+            Self::ReleaseSmart => "release",
+            Self::AnnouncementSmart => "announcement",
+            Self::NotificationSmart => "notification",
         }
     }
 }
@@ -680,7 +690,9 @@ fn tracking_task_type(kind: TargetKind) -> &'static str {
         TargetKind::ReleaseSummary => "translate.release",
         TargetKind::ReleaseDetail => "translate.release_detail",
         TargetKind::Notification => "translate.notification",
-        TargetKind::Smart => "translate.release_smart",
+        TargetKind::ReleaseSmart => "translate.release_smart",
+        TargetKind::AnnouncementSmart => "translate.announcement_smart",
+        TargetKind::NotificationSmart => "translate.notification_smart",
     }
 }
 
@@ -1316,7 +1328,9 @@ async fn load_targets(
             }
             load_notification_targets(pool, user_id, source, entities).await
         }
-        TargetKind::Smart => Ok(HashMap::new()),
+        TargetKind::ReleaseSmart
+        | TargetKind::AnnouncementSmart
+        | TargetKind::NotificationSmart => Ok(HashMap::new()),
     }
 }
 
@@ -2378,7 +2392,11 @@ fn persisted_target_slots(raw: &str) -> Option<Vec<String>> {
 fn default_target_slots(kind: TargetKind) -> Vec<String> {
     let body_slot = match kind {
         TargetKind::ReleaseDetail => "body_md",
-        TargetKind::ReleaseSummary | TargetKind::Notification | TargetKind::Smart => "summary_md",
+        TargetKind::ReleaseSummary
+        | TargetKind::Notification
+        | TargetKind::ReleaseSmart
+        | TargetKind::AnnouncementSmart
+        | TargetKind::NotificationSmart => "summary_md",
     };
     vec!["title_zh".to_owned(), body_slot.to_owned()]
 }
@@ -2435,7 +2453,11 @@ fn persisted_prompt_target(
                     }
                 }
             }
-            TargetKind::ReleaseSummary | TargetKind::ReleaseDetail | TargetKind::Smart => {
+            TargetKind::ReleaseSummary
+            | TargetKind::ReleaseDetail
+            | TargetKind::ReleaseSmart
+            | TargetKind::AnnouncementSmart
+            | TargetKind::NotificationSmart => {
                 if let Some(repo) = metadata
                     .lines()
                     .next()
@@ -2531,11 +2553,13 @@ pub(crate) async fn translate_work_item_for_task(
             .as_deref()
             .is_some_and(|kind| kind.ends_with("_smart"))
     {
+        let smart_kind = task_target_kind(&work_kind, request_kind.as_deref());
         let target = smart_target_from_persisted(
             &entity_id,
             &source_blocks_json,
             &target_slots_json,
             &variant,
+            smart_kind,
         );
         let now = Utc::now();
         let scope = {
@@ -2545,7 +2569,7 @@ pub(crate) async fn translate_work_item_for_task(
                 work_item_id,
                 request_id.as_deref(),
                 &user_id,
-                TargetKind::Smart,
+                smart_kind,
                 &target.variant,
                 &entity_id,
                 now,
@@ -2579,7 +2603,7 @@ pub(crate) async fn translate_work_item_for_task(
                 finish_request(
                     pool,
                     &user_id,
-                    TargetKind::Smart,
+                    smart_kind,
                     &entity_id,
                     Some(&target),
                     &scope,
@@ -2605,7 +2629,7 @@ pub(crate) async fn translate_work_item_for_task(
                 finish_request(
                     pool,
                     &user_id,
-                    TargetKind::Smart,
+                    smart_kind,
                     &entity_id,
                     Some(&target),
                     &scope,
@@ -2780,8 +2804,10 @@ pub(crate) struct TaskTranslationOutcome {
 /// Release summaries and details share one work item, so the request row is
 /// the only place the summary/detail distinction survives.
 fn task_target_kind(work_kind: &str, request_kind: Option<&str>) -> TargetKind {
-    if work_kind.ends_with("_smart") || request_kind.is_some_and(|kind| kind.ends_with("_smart")) {
-        return TargetKind::Smart;
+    if let Some(kind) =
+        smart_target_kind(work_kind).or_else(|| request_kind.and_then(smart_target_kind))
+    {
+        return kind;
     }
     if work_kind == TargetKind::Notification.work_kind() {
         return TargetKind::Notification;
@@ -2794,6 +2820,15 @@ fn task_target_kind(work_kind: &str, request_kind: Option<&str>) -> TargetKind {
     }
 }
 
+fn smart_target_kind(kind: &str) -> Option<TargetKind> {
+    match kind {
+        "release_smart" => Some(TargetKind::ReleaseSmart),
+        "announcement_smart" => Some(TargetKind::AnnouncementSmart),
+        "notification_smart" => Some(TargetKind::NotificationSmart),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Translation prompts
 // ---------------------------------------------------------------------------
@@ -2803,6 +2838,7 @@ fn smart_target_from_persisted(
     source_blocks_json: &str,
     target_slots_json: &str,
     variant: &str,
+    kind: TargetKind,
 ) -> Target {
     let blocks = persisted_source_blocks(source_blocks_json).unwrap_or_default();
     let metadata = source_block_text(&blocks, "metadata").unwrap_or_default();
@@ -2821,11 +2857,11 @@ fn smart_target_from_persisted(
         .filter(|value| !value.is_empty())
         .unwrap_or_default()
         .to_owned();
-    let target_slots = persisted_target_slots(target_slots_json)
-        .unwrap_or_else(|| default_target_slots(TargetKind::Smart));
+    let target_slots =
+        persisted_target_slots(target_slots_json).unwrap_or_else(|| default_target_slots(kind));
     Target {
         entity_id: entity_id.to_owned(),
-        kind: TargetKind::Smart,
+        kind,
         variant: variant.to_owned(),
         source: "api.translate.requests".to_owned(),
         title,
@@ -2879,7 +2915,9 @@ async fn run_translation(
     target: &Target,
 ) -> Result<(Option<String>, Option<String>), LlmFailure> {
     match target.kind {
-        TargetKind::Smart => Err(LlmFailure::empty_content()),
+        TargetKind::ReleaseSmart
+        | TargetKind::AnnouncementSmart
+        | TargetKind::NotificationSmart => Err(LlmFailure::empty_content()),
         TargetKind::Notification => {
             let prompt = format!(
                 "Repo: {repo}\nOriginal title: {title}\nReason: {reason}\nType: {subject_type}\n\n请把这条 Inbox 通知翻译/解释为中文，输出严格 JSON（不要 markdown code block）：\n{{\"title_zh\": \"...\", \"summary_md\": \"- ...\"}}\n\n要求：summary_md 1-3 条；给出建议动作；不包含任何 URL。",
@@ -4445,15 +4483,15 @@ mod tests {
     fn smart_kinds_route_to_the_polish_target() {
         assert_eq!(
             task_target_kind("release_smart", Some("release_smart")),
-            TargetKind::Smart
+            TargetKind::ReleaseSmart
         );
         assert_eq!(
             task_target_kind("announcement_smart", Some("announcement_smart")),
-            TargetKind::Smart
+            TargetKind::AnnouncementSmart
         );
         assert_eq!(
             task_target_kind("notification_smart", None),
-            TargetKind::Smart
+            TargetKind::NotificationSmart
         );
         assert_eq!(
             task_target_kind("release_detail", Some("release_detail")),
@@ -4474,8 +4512,9 @@ mod tests {
             &blocks,
             &serde_json::json!(["title_zh", "summary_md"]).to_string(),
             "feed_card",
+            TargetKind::ReleaseSmart,
         );
-        assert_eq!(target.kind, TargetKind::Smart);
+        assert_eq!(target.kind, TargetKind::ReleaseSmart);
         assert_eq!(target.repo_full_name, "acme/rocket");
         assert_eq!(target.title, "v1.0.0");
         assert_eq!(target.body, "## Changes\n- faster");

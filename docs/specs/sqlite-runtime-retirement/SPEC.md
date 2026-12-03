@@ -100,7 +100,7 @@
 - 不做大爆炸重写；不重写本主题外的业务逻辑。
 - 不拆 `api.rs`（47k）/`sync.rs`（28k）的其余部分。
 - 不重做部署、镜像、Traefik 与监控。
-- 不删除润色行、非翻译审计与共享内容事实；翻译行与翻译遗留表按 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 的 `REQ-TR-004` 删除。
+- 不删除润色行、非翻译审计与共享内容事实；翻译行与仅存的翻译遗留表按 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 的 `REQ-TR-004` 删除，混合遗留表中的润色行必须保留。
 - 不把在线迁移 operator 移植到 PostgreSQL；本主题直接退役。
 
 ## Verification

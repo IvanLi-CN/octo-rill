@@ -46,7 +46,7 @@
 - API Key 明文格式必须带 OctoRill 专用前缀，便于用户识别和服务端快速拒绝非本产品 token。
 - 服务端不得存储 API Key 明文；必须保存 hash 用于认证，并保存加密密文与 nonce 用于 session-only 设置页回显。
 - `GET /api/me/api-keys`、`POST /api/me/api-keys`、`DELETE /api/me/api-keys/{api_key_id}` 必须只接受网页登录 session，不接受 API Key。
-- Bearer API Key 只能调用业务数据与任务接口：release/feed/notification/brief 读取、sync、content processing（润色；翻译已退役）、brief generation、reaction refresh/toggle、内容处理流。
+- Bearer API Key 只能调用业务数据与任务接口：release/feed/notification/brief 读取、sync、content processing（润色；翻译已退役）、brief generation、reaction refresh/toggle、task/内容处理流。
 - Bearer API Key 调用 `/api/me*`、`/api/reaction-token*`、`/api/auth*`、`/api/admin*`、`/auth*` 必须失败。
 - 被禁用用户的 API Key 必须立即不可用。
 - 撤销 API Key 后，同一明文 Key 必须立即不可用。

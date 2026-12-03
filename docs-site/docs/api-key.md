@@ -325,18 +325,18 @@ Body：
 | `open_graph_image_url` | string? |
 | `uses_custom_open_graph_image` | boolean |
 
-`TranslatedItem` 与 `SmartItem`：
+`SmartItem`（`translated` 在阶段 A 恒为 `null`，不存在 `TranslatedItem` 返回）：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `lang` | string | 当前为 `zh-CN`。 |
-| `status` | string | `ready`、`missing`、`disabled`、`error`；`smart` 还可能是 `insufficient`。 |
-| `title` | string? | 中文标题或润色标题。 |
-| `summary` | string? | 中文摘要或润色摘要。 |
+| `status` | string | `ready`、`missing`、`disabled`、`error`、`insufficient`。 |
+| `title` | string? | 润色标题。 |
+| `summary` | string? | 润色摘要。 |
 | `error_code` | string? | 错误分类。 |
 | `error_summary` | string? | 面向用户的错误摘要。 |
 | `error_detail` | string? | 详细错误。 |
-| `auto_translate` | boolean? | 是否自动生成；翻译 lane 已退役。 |
+| `auto_translate` | boolean? | 是否自动生成。 |
 
 `ReleaseReactions`：
 

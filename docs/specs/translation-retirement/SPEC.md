@@ -54,7 +54,7 @@
 ### REQ-TR-004 数据删除与旧事实废止
 
 - 阶段 B MUST 使用 forward-only PostgreSQL 迁移删除共享内容表中 `pipeline='translation'` 的工作项、身份、成员、准入事件、尝试事件、LLM 调用、provider 准入、结果投影、当前投影、请求关联、翻译旧事实观察，以及成员全部属于翻译的批次与批次项。
-- 阶段 B MUST 删除仅服务翻译的遗留表：`translation_work_items`、`translation_requests`、`translation_batches`、`translation_batch_items`、`translation_attempt_events`、`translation_attempt_llm_calls`。
+- 阶段 B MUST 在混合遗留表中按行删除翻译记录：`translation_work_items`/`translation_requests` 中退役翻译 kind，关联的 `translation_attempt_events`/`translation_attempt_llm_calls`，以及成员全部属于翻译的 `translation_batches`/`translation_batch_items`。`release_smart`/`announcement_smart`/`notification_smart` 的工作、请求、尝试与审计 MUST 保留；只有确认无润色行且无存活读写方后，才 MAY 删除整表。
 - 阶段 B MUST 删除 `ai_translations` 中翻译实体（`release_detail`、`announcement_summary`、`announcement_detail`、`notification` 及遗留 `release_summary`）的行，同时 MUST 保留 `release_smart`、`announcement_smart` 等润色行。
 - 阶段 B MUST 删除 legacy `llm_calls` 中由翻译任务或 `translation_attempt_llm_calls` 关联的 prompt/成本审计行；润色与日报的 LLM 调用 MUST 保留。
 - 阶段 B MUST 清除翻译搜索投影并重建索引；原文与润色搜索 MUST 保持可用。
@@ -103,7 +103,7 @@
 
 - `GLOSSARY.md` MUST 把翻译标为退役能力，新增二态阅读模型，并明确润色是唯一中文阅读版本。
 - MUST 新增 ADR 记录不可逆删除、公开 API 破坏、废止翻译旧事实义务与放弃忠实全文翻译的取舍。
-- MUST 更新相关 spec 与公开文档，使它们不再承诺翻译能力；至少覆盖 `global-translation-and-polish`、`sqlite-runtime-retirement`、`postgres-content-processing`、`release-feed-smart-tabs`、`release-reading-content`、`announcement-discussion-reading`、`public-release-endpoints`、`api-keys`、`translation-scheduler`、`translation-worker-board`、`release-translation-input-budget-runtime`。
+- MUST 更新相关 spec 与公开文档，使它们不再承诺翻译能力；至少覆盖 `global-translation-and-polish`、`sqlite-runtime-retirement`、`postgres-content-processing`、`release-feed-smart-tabs`、`release-reading-content`、`announcement-discussion-reading`、`public-release-endpoints`、`api-keys`、`translation-scheduler`、`translation-worker-board`、`release-translation-input-budget-runtime`、`command-palette-search`、`admin-job-detail-observability`。
 - Spec catalog MUST 把整篇翻译主题标为 `superseded`，并在完全退役后将无后续合同的主题标为 `archived`。
 - 公开文档 MUST 说明 breaking change、阶段 A 的兼容窗口与阶段 B 的删除范围。
 - Inputs: 现有词表、spec catalog、公开文档、API Key 文档。
@@ -153,7 +153,7 @@
 
 - Method: 含翻译与润色混合行的 PostgreSQL 夹具执行阶段 B 迁移，并重复执行。
 - covers: `REQ-TR-004`
-- Pass condition: 翻译工作、投影、请求关联、旧表与搜索投影归零；润色行与润色投影完整；一次性导出存在且未入库；已发布迁移未修改。
+- Pass condition: 翻译工作、投影、请求关联、遗留表内翻译行与搜索投影归零；润色行、润色工作/请求/尝试/审计完整；一次性导出存在且未入库；已发布迁移未修改。
 
 ### VER-TR-005 管理端退役
 

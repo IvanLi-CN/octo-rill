@@ -1,5 +1,7 @@
 # 命令面板与个人工作区搜索
 
+> 翻译能力已退役：搜索中的 `translated` lane 与 `translated` 表达层由 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 的 `REQ-TR-006` 取代；原文与润色搜索、可见性、配额、命令面板与深链恢复要求继续有效。
+
 > 本文是命令面板与个人工作区搜索的长期行为合同；实现覆盖见 `./IMPLEMENTATION.md`，主题背景见 `./HISTORY.md`。
 
 ## Context and Scope
@@ -13,7 +15,7 @@
 - `搜索文档`: 一个规范可见内容对象及其可搜索字段、类型、仓库、来源时间、阅读目标和内容表达层。
 - `有效搜索请求`: 已认证且通过封闭搜索语法校验的请求；有效但无结果的请求仍消耗配额，非法请求不消耗配额。
 - `搜索窗口`: 由用户第一次有效搜索请求锚定的五分钟固定配额周期，最多允许 50 次请求；它不是严格滑动窗口。
-- `命中 lane`: 搜索实际命中的 `original`、`translated` 或 `smart` 表达层；同一规范文档只返回一次并携带命中层集合或实际命中层。
+- `命中 lane`: 搜索实际命中的 `original` 或 `smart` 表达层；同一规范文档只返回一次并携带命中层集合或实际命中层。
 - `命令动作`: 命令面板提供的权限受控工作区操作；动作展示、筛选和执行不消耗搜索配额。
 - Interface: 认证态 `GET /api/search?q=<query>` 返回统一搜索结果、每项 canonical target、命中 lane 以及剩余配额；错误使用稳定错误码。
 
@@ -29,7 +31,7 @@
 
 ### REQ-CPS-002
 
-- 系统 MUST 将同一内容对象的原文、翻译和润色表达合并为一个搜索文档结果，并返回实际命中的 `original`、`translated` 或 `smart` lane。
+- 系统 MUST 将同一内容对象的原文和润色表达合并为一个搜索文档结果，并返回实际命中的 `original` 或 `smart` lane；翻译表达不再返回 lane。
 - 搜索文档 MUST 保留稳定的内容类型、仓库标识、来源时间、标题或可搜索正文、canonical 阅读目标及必要的匹配摘要；同一对象不得因多个 lane 重复出现。
 - covers: canonical 结果与 lane 语义。
 
@@ -85,7 +87,7 @@
 
 ### REQ-CPS-010
 
-- 搜索结果 MUST 跳转到原有阅读上下文：Release 与公告的详情 target 必须能携带并恢复 `original`、`translated` 或 `smart` lane；日报使用既有 brief deep link；通知继续使用其已有 GitHub target link；仓库使用现有仓库阅读/关注上下文。
+- 搜索结果 MUST 跳转到原有阅读上下文：Release 与公告的详情 target 必须能携带并恢复 `original` 或 `smart` lane；日报使用既有 brief deep link；通知继续使用其已有 GitHub target link；仓库使用现有仓库阅读/关注上下文。
 - lane 路由状态只对登录态 Release/公告详情生效；无对应投影时必须沿用既有原文回退语义，不得制造虚假 lane。
 - 返回工作区时 MUST 保留原 tab/scope 等既有上下文参数。
 - covers: canonical deep link 与阅读语义恢复。
@@ -122,9 +124,9 @@
 
 ### VER-CPS-001
 
-- Method: migration and projection fixture with existing Release, announcement, brief, notification and repository caches plus translation/smart projections.
+- Method: migration and projection fixture with existing Release, announcement, brief, notification and repository caches plus smart and legacy translation projections; translated matches must fall back to the original lane.
 - covers: `REQ-CPS-001`, `REQ-CPS-002`, `REQ-CPS-011`
-- Pass condition: all supported local types are searchable, translated and smart expressions collapse to one canonical result, lane attribution is accurate, no query writes unrelated user associations or search history, and ordering/deduplication is deterministic.
+- Pass condition: all supported local types are searchable, original and smart expressions collapse to one canonical result, lane attribution is accurate, no query writes unrelated user associations or search history, and ordering/deduplication is deterministic.
 
 ### VER-CPS-002
 
