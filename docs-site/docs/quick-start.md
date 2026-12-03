@@ -49,7 +49,7 @@ cp .env.example .env.local
 - `LINUXDO_CLIENT_SECRET`
 - `LINUXDO_OAUTH_REDIRECT_URL`
 
-如果你要测试翻译与日报，再补：
+如果你要测试润色与日报，再补：
 
 - `AI_API_KEY`
 - `AI_BASE_URL`

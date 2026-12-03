@@ -44,7 +44,12 @@ done
 printf 'suites passed: %d\n' "${#passed[@]}"
 printf 'suites skipped: %d\n' "${#skipped[@]}"
 for name in "${skipped[@]:-}"; do
-  [ -n "$name" ] && printf 'skipped suite: %s (PG_SEED_SCHEMA_SOURCE unset)\n' "$name"
+  if [ -z "$name" ]; then
+    continue
+  fi
+  if [ "$name" = pg_seed_import_test ]; then
+    printf 'skipped suite: %s (PG_SEED_SCHEMA_SOURCE unset)\n' "$name"
+  fi
 done
 printf 'suites failed: %d\n' "${#failed[@]}"
 for name in "${failed[@]:-}"; do

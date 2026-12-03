@@ -1372,7 +1372,7 @@ fn release_detail_body(
         "published_at": row.published_at,
         "is_prerelease": row.is_prerelease,
         "is_draft": row.is_draft,
-        "translated": translated,
+        "translated": crate::translation_retirement::hide_translated(translated),
         "smart": smart,
     })
 }
@@ -2274,7 +2274,7 @@ fn announcement_detail_body(
         "body": source.body,
         "html_url": source.html_url,
         "occurred_at": source.occurred_at,
-        "translated": translated,
+        "translated": crate::translation_retirement::hide_translated(translated),
         "smart": smart,
     });
     if let Some(actor) = source.actor {
@@ -4826,7 +4826,7 @@ fn public_list_item_from_row(
         "is_draft": row.is_draft,
         "is_highlighted": is_highlighted,
         "is_active_highlight": is_active_highlight,
-        "translated": translated,
+        "translated": crate::translation_retirement::hide_translated(translated),
         "smart": smart,
     })
 }
@@ -5590,7 +5590,7 @@ pub(crate) async fn public_get_repo_release_detail(
         "published_at": row.published_at,
         "is_prerelease": row.is_prerelease,
         "is_draft": row.is_draft,
-        "translated": translated,
+        "translated": crate::translation_retirement::hide_translated(translated),
         "smart": smart,
     }))
     .into_response())

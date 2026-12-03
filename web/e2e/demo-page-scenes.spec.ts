@@ -241,7 +241,7 @@ test.describe("mock-only page demo scenes", () => {
 			visible: true,
 		});
 
-		for (const lane of ["original", "translated", "smart"]) {
+		for (const lane of ["original", "smart"]) {
 			const beforeLane = await readTargetState();
 			await laneSelector.locator(`[data-feed-page-lane='${lane}']`).click();
 			await expect(
@@ -305,7 +305,7 @@ test.describe("mock-only page demo scenes", () => {
 			visible: true,
 		});
 
-		for (const lane of ["original", "translated", "smart"]) {
+		for (const lane of ["original", "smart"]) {
 			await page.evaluate(() => {
 				const scroll = document.querySelector<HTMLElement>(
 					"[data-testid='public-release-detail-scroll']",

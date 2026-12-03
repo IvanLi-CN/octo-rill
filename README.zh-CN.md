@@ -27,7 +27,7 @@ OctoRill 是一个面向 GitHub 动态的个人阅读工作区。它把发布更
 
 ## 它做什么
 
-- 用 `原文`、`翻译`、`润色` 三种方式阅读发布内容。
+- 用 `原文` 或 `润色` 阅读发布内容；翻译能力已退役。
 - 展示与我直接相关的社交信号：谁给我的个人仓库加星，谁关注了我。
 - 按用户本地自然日生成日报。
 - 暂停连续 30 天未活动的账号，并保留自助查看状态与恢复流程。
@@ -35,7 +35,7 @@ OctoRill 是一个面向 GitHub 动态的个人阅读工作区。它把发布更
 
 ## 仓库结构
 
-- `src/`：Rust 后端，负责认证、同步、翻译、日报、管理员 API 和静态资源托管。
+- `src/`：Rust 后端，负责认证、同步、内容处理、日报、管理员 API 和静态资源托管。
 - `web/`：React + Vite 前端、Storybook、Playwright 测试，以及 `/demo/` 演示页。
 - `docs-site/`：Rspress 公共文档站。
 - `docs/`：内部项目文档、架构说明和 specs。
@@ -76,7 +76,7 @@ cp .env.example .env.local
 - `LINUXDO_CLIENT_SECRET`
 - `LINUXDO_OAUTH_REDIRECT_URL`
 
-如果要测试翻译和日报，还需要：
+如果要测试内容处理和日报，还需要：
 
 - `AI_API_KEY`
 - `AI_BASE_URL`

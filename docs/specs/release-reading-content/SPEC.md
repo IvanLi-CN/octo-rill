@@ -1,17 +1,19 @@
 # Release 阅读内容与变更依据
 
+> 翻译能力已退役：本主题中的翻译内容选择由 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 取代；原文、润色、变更依据与日报内容规则继续有效。
+
 ## Context and Scope
 
 OctoRill 为读者整理 GitHub 动态，润色与日报承担直接说明变化的职责。原文中的贡献归属、发布模板与机器元数据不应因格式完整而自动进入阅读正文；生成过程读取的 PR 与代码差异也不应自动变成面向读者的取证报告。
 
 本主题统一 Release 信息流、详情与日报中的内容选择、变更依据、折叠边界和结果消费语义。阅读模式控件由 [release-feed-smart-tabs](../release-feed-smart-tabs/SPEC.md) 维护，日报时间窗口与快照由 [release-daily-brief-v2](../release-daily-brief-v2/SPEC.md) 维护，全局工作的身份、授权与写入边界由 [global-translation-and-polish](../global-translation-and-polish/SPEC.md) 维护。
 
-本主题不更名既有能力，不改写原文或翻译，不增加来源面板、人工编辑后台或通用 GitHub 客户端能力，也不授权生产数据刷新。
+本主题不更名既有能力，不改写原文，不增加来源面板、人工编辑后台或通用 GitHub 客户端能力，也不授权生产数据刷新。
 
 ## Terms and Interfaces
 
 - 领域用语以根目录 [GLOSSARY.md](../../../GLOSSARY.md) 为准，特别区分润色、变更要点、变更依据、核验材料与无有效变更信息。
-- 原文是发布者提供的内容；翻译忠实表达原文；润色基于事实组织便于理解的变化与必要说明。
+- 原文是发布者提供的内容；润色基于事实组织便于理解的变化与必要说明；翻译是已退役能力，不再构成阅读版本。
 - Feed、详情与日报是同一 Release 事实的不同阅读视图，不各自创造变化事实。
 - 本主题规定内容与消费契约，不在文档阶段锁定新增 API 字段、数据库列或模型响应的具体编码。
 

@@ -315,20 +315,13 @@ def main():
             assert code == 200, body
             assert body['repo_full_name'] == 'seed/repo' and body['release_id'] == '102'
             assert body['previous_tag_name'] == 'v1.0.0', body['previous_tag_name']
-            assert body['translated']['status'] == 'ready' and body['translated']['title'] == '标题二'
-            assert body['translated']['summary'] == '摘要二'
-            assert body['translated']['request_id'] == 'req-102-detail', body['translated']
-            assert 'auto_translate' not in body['translated'], body['translated']
+            assert body['translated'] is None, body['translated']
             assert 'request_id' not in body['smart'], body['smart']
             assert body['smart']['status'] == 'missing'
 
-            # The legacy cache row for v1.0.0 is still queued: the payload stays
-            # missing but records that translation is in flight.
             code, body = get('/api/repos/seed/repo/releases/tag/v1.0.0/detail', 'seed-owner')
             assert code == 200, body
-            assert body['translated']['status'] == 'missing', body['translated']
-            assert body['translated']['auto_translate'] is True, body['translated']
-            assert 'request_id' not in body['translated'], body['translated']
+            assert body['translated'] is None, body['translated']
             assert body['is_prerelease'] == 0 and body['is_draft'] == 0
             assert 'reactions' not in body, 'release detail must not expose cached reaction counts'
             assert get(detail_path, None)[0] == 401
@@ -339,7 +332,7 @@ def main():
             assert body['discussion_key'] == 'seed/repo#55' and body['discussion_number'] == 55
             assert body['title'] == 'Announcement 55' and body['body'] == 'Body 55'
             assert body['actor']['login'] == 'octocat'
-            assert body['translated']['status'] == 'ready' and body['translated']['title'] == '公告标题'
+            assert body['translated'] is None, body['translated']
             assert body['repo_visual']['owner_avatar_url'] == 'https://avatars.example/seed'
             assert get('/api/repos/seed/repo/discussions/55/detail', None)[0] == 401
             assert get('/api/repos/seed/repo/discussions/not-a-number/detail', 'seed-owner')[0] == 400
@@ -352,20 +345,17 @@ def main():
             assert body['next_cursor'] is None and 'previous_cursor' not in body
             assert [item['tag_name'] for item in body['items']] == ['v2.0.0', 'v1.0.0']
             first, second = body['items']
-            assert first['translated']['status'] == 'ready' and first['translated']['summary'] == '摘要二'
-            assert first['translated']['request_id'] == 'req-102-detail', first['translated']
-            assert 'auto_translate' not in first['translated'], first['translated']
+            assert first['translated'] is None, first['translated']
             assert first['smart']['status'] == 'missing'
             assert first['body'] == 'Hello body'
             assert first['is_highlighted'] is False and first['is_active_highlight'] is False
             assert first['repo_visual']['open_graph_image_url'] == 'https://og.example/repo.png'
-            assert second['translated']['status'] == 'missing'
-            assert second['translated']['auto_translate'] is True, second['translated']
-            assert 'request_id' not in second['translated'], second['translated']
+            assert second['translated'] is None, second['translated']
             assert 'highlight' not in body and 'segments' not in body and 'gaps' not in body
 
             code, body = get(public_list + '?content=translated')
             assert code == 200 and body['items'][0]['body'] is None
+            assert body['items'][0]['translated'] is None
             code, body = get(public_list + '?content=polished')
             assert code == 200 and body['items'][0]['translated'] is None
             assert body['items'][1]['smart']['status'] == 'missing'
@@ -400,26 +390,19 @@ def main():
 
             code, body = get('/api/public/repos/seed/repo/releases/tag/v2.0.0')
             assert code == 200, body
-            assert body['translated']['status'] == 'ready' and body['tag_name'] == 'v2.0.0'
-            assert body['translated']['request_id'] == 'req-102-detail', body['translated']
+            assert body['translated'] is None, body['translated']
+            assert body['tag_name'] == 'v2.0.0'
             assert body['previous_tag_name'] == 'v1.0.0'
             code, body = get('/api/public/repos/seed/repo/releases/tag/v1.0.0')
-            assert code == 200 and body['translated']['status'] == 'missing'
+            assert code == 200 and body['translated'] is None
             code, body = get('/api/public/repos/seed/repo/releases/tag/v9.9.9')
             assert code == 404 and body['error']['code'] == 'release_not_found_or_not_cached'
 
             code, body = get('/api/public/repos/seed/repo/releases/content?release_ids=101,102&content=translated')
             assert code == 200 and len(body['items']) == 2, body
             assert all(item['body'] is None for item in body['items'])
+            assert all(item['translated'] is None for item in body['items'])
             assert {item['tag_name'] for item in body['items']} == {'v1.0.0', 'v2.0.0'}
-            content_items = {item['tag_name']: item for item in body['items']}
-            assert (
-                content_items['v2.0.0']['translated']['request_id'] == 'req-102-detail'
-            ), content_items['v2.0.0']
-            assert (
-                content_items['v1.0.0']['translated']['auto_translate'] is True
-            ), content_items['v1.0.0']
-            assert 'request_id' not in content_items['v1.0.0']['translated']
             assert get('/api/public/repos/seed/repo/releases/content?release_ids=101&content=original')[0] == 400
             assert get('/api/public/repos/seed/repo/releases/content?release_ids=0&content=translated')[0] == 400
             assert get('/api/public/repos/seed/repo/releases/content?release_ids=101&content=translated&lang=en')[0] == 400

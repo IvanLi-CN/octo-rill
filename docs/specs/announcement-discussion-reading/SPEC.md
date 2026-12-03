@@ -1,5 +1,7 @@
 # 公告翻译/润色与 Discussion 详情页对齐
 
+> 翻译能力已退役：公告翻译 lane、`translated` 字段、`announcement_summary`/`announcement_detail` 翻译 kind 与全文翻译验收由 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 取代；Discussion 路由、正文真相源、原文回退与润色交互要求继续有效。
+
 ## 背景 / 问题陈述
 
 - `dashboard-social-activity` 已把公告作为 ambient feed 事件接入 `全部` tab，但当前公告仍停留在“只读内容卡 + GitHub 外链”阶段，没有对齐 release 卡片的 `原文 / 翻译 / 润色` 阅读模型。
@@ -11,9 +13,9 @@
 
 ### Goals
 
-- 把 announcement 从“只读内容卡”升级为“支持 `原文 / 翻译 / 润色` 三 lane 的内容卡”，并复用 release 既有的 page-level / card-level lane 语义。
+- 把 announcement 从“只读内容卡”升级为“支持 `原文 / 润色` 二态的内容卡”，并复用 release 既有的 page-level / card-level lane 语义。
 - 新增登录态 canonical detail path：`/<owner>/<repo>/discussions/<number>`，在 Dashboard 壳层内阅读 announcement 详情，不新增公开 announcement 页面。
-- 后端补齐 announcement detail 真相源、feed read model、translation kind 与 detail API，让 feed 与详情页共享同一套稳定事实来源。
+- 后端补齐 announcement detail 真相源、feed read model、润色 kind 与 detail API，让 feed 与详情页共享同一套稳定事实来源。
 - 保持 `repo_star_received` / `follower_received` / `repo_forked` 继续作为轻量社交卡，不把它们误升级为 lane-capable 内容卡。
 
 ### Non-goals
@@ -59,7 +61,7 @@
 ### Feed card contract
 
 - `announcement` 进入 `FeedItem` 判别联合中的 lane-capable 分支，与 `release` 共用内容卡阅读语汇。
-- Dashboard `全部` tab 中的公告卡支持 `原文 / 翻译 / 润色`，并复用：
+- Dashboard `全部` tab 中的公告卡支持 `原文 / 润色`，并复用：
   - page-level 默认 lane
   - 单卡 lane 覆盖
   - `missing` 自动触发
@@ -78,7 +80,7 @@
   - `org=<org>`（需要时）
 - 登录态命中时，页面进入 Dashboard 壳层内的 announcement 阅读页。
 - 未登录命中时，不得落到 public announcement page；必须回到 landing/login surface。
-- 详情页默认 `润色` lane；当 `translated` 或 `smart` 缺数据时继续回退显示原文正文。
+- 详情页默认 `润色` lane；当 `smart` 缺数据时继续回退显示原文正文。
 
 ### Round-trip contract
 
@@ -95,7 +97,7 @@
   - `discussion_key`
   - `translated`
   - `smart`
-- `translated` / `smart` 只对 `release` 与 `announcement` 可用；其它社交类型固定返回 `null`。
+- `smart` 只对 `release` 与 `announcement` 可用；`translated` 按 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 退役，阶段 A 恒为 `null`，阶段 B 删除。阶段 A 中非 lane 社交类型两者均固定返回 `null`；阶段 B 中 `translated` 成员删除，非 lane 类型只保留 `smart: null`。
 
 ### Announcement detail truth source
 
@@ -122,26 +124,25 @@
   - `translated`
   - `smart`
 
+> `translated` 字段按 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 退役；阶段 A 恒为 `null`，阶段 B 删除。
+
 ### Translation request kinds
 
 - allowlist 新增：
-  - `announcement_summary`
-  - `announcement_detail`
   - `announcement_smart`
-- `announcement_summary` 用于 feed 翻译 lane。
 - `announcement_smart` 用于 feed 与 detail 的润色 lane。
-- `announcement_detail` 用于完整正文译文。
+- `announcement_summary` 与 `announcement_detail` 随翻译退役删除：阶段 A 返回 `410 Gone`，阶段 B 移除 kind 与路由。
 - source-hash、variant 与结果映射必须对 `discussion_key` 稳定 canonicalize，避免 feed/detail 间重复落库或串结果。
 
 ## 验收标准（Acceptance Criteria）
 
 - Given `GET /api/feed`
   When 返回 `announcement` 项
-  Then 该项必须暴露可用的 `translated` / `smart` 状态；其它社交类型仍固定为 `null`，不出现 lane UI。
+  Then 该项必须暴露可用的 `smart` 状态；阶段 A `translated` 恒为 `null`，阶段 B 该成员删除；阶段 A 中其它社交类型两者均固定为 `null`，阶段 B 中非 lane 类型只保留 `smart: null`，不出现 lane UI。
 
 - Given Dashboard `全部` tab 中存在公告卡
   When 页面渲染完成
-  Then 公告卡必须支持 `原文 / 翻译 / 润色`、自动触发、失败重试、标题站内跳转与 GitHub 外跳；移动端不得挤占 repo identity 与 CTA 布局。
+  Then 公告卡必须支持 `原文 / 润色`、润色自动触发、失败重试、标题站内跳转与 GitHub 外跳；移动端不得挤占 repo identity 与 CTA 布局。
 
 - Given 用户访问 `/<owner>/<repo>/discussions/<number>?from=<tab>&scope=...`
   When 用户已登录
@@ -149,7 +150,7 @@
 
 - Given 公告 feed 正文已截断
   When 用户打开详情页
-  Then 详情页仍能读取完整正文，并对完整正文提供对应翻译 / 润色结果。
+  Then 详情页仍能读取完整正文，并对完整正文提供润色结果与原文回退。
 
 - Given 用户未登录访问 `/<owner>/<repo>/discussions/<number>`
   When 路由完成首载

@@ -380,7 +380,7 @@ test("dashboard keeps sync as a single header action for admins", async ({
 	).toBeVisible();
 	await expect(
 		secondaryControls.getByRole("button", { name: "翻译" }),
-	).toBeVisible();
+	).toHaveCount(0);
 	await expect(
 		secondaryControls.getByRole("button", { name: "润色" }),
 	).toBeVisible();
@@ -851,21 +851,19 @@ test.describe("mobile dashboard shell", () => {
 				.getByRole("menuitemradio", { name: "原文" }),
 		).toBeVisible();
 		await page.evaluate(() => {
-			const translatedOption = document
+			const smartOption = document
 				.querySelector("[data-dashboard-mobile-lane-menu-popover]")
-				?.querySelector(
-					'[role="menuitemradio"][data-feed-page-lane="translated"]',
-				);
+				?.querySelector('[role="menuitemradio"][data-feed-page-lane="smart"]');
 			const shell = document.querySelector(
 				"[data-app-shell-header-interacting]",
 			);
 			if (
-				!(translatedOption instanceof HTMLElement) ||
+				!(smartOption instanceof HTMLElement) ||
 				!(shell instanceof HTMLElement)
 			) {
-				throw new Error("Expected translated lane option and app shell header");
+				throw new Error("Expected smart lane option and app shell header");
 			}
-			const rect = translatedOption.getBoundingClientRect();
+			const rect = smartOption.getBoundingClientRect();
 			const createTouchEvent = (
 				type: "touchstart" | "touchmove",
 				offsetX = 0,
@@ -892,15 +890,15 @@ test.describe("mobile dashboard shell", () => {
 				});
 				return event;
 			};
-			translatedOption.dispatchEvent(createTouchEvent("touchstart"));
-			translatedOption.dispatchEvent(createTouchEvent("touchmove", 10, 0));
+			smartOption.dispatchEvent(createTouchEvent("touchstart"));
+			smartOption.dispatchEvent(createTouchEvent("touchmove", 10, 0));
 			(
 				window as Window & {
 					__laneMenuOptionSyntheticHorizontalHeaderState?: string;
 				}
 			).__laneMenuOptionSyntheticHorizontalHeaderState =
 				shell.getAttribute("data-app-shell-header-interacting") ?? "missing";
-			translatedOption.dispatchEvent(createTouchEvent("touchmove", 0, -10));
+			smartOption.dispatchEvent(createTouchEvent("touchmove", 0, -10));
 			(
 				window as Window & {
 					__laneMenuOptionSyntheticVerticalHeaderState?: string;
@@ -934,13 +932,13 @@ test.describe("mobile dashboard shell", () => {
 			.toBe("false");
 		await page
 			.locator("[data-dashboard-mobile-lane-menu-popover]")
-			.getByRole("menuitemradio", { name: "翻译" })
+			.getByRole("menuitemradio", { name: "原文" })
 			.click();
 		expect(
 			await page.locator("[data-dashboard-mobile-lane-menu-popover]").count(),
 		).toBe(0);
 		await expect(
-			page.getByRole("heading", { name: "v2.63.0（稳定版）" }),
+			page.getByRole("heading", { name: "v2.63.0", exact: true }),
 		).toBeVisible();
 		await expandedWorkband.getByRole("tab", { name: "关注" }).click();
 		await expect(laneMenuTrigger).toBeVisible();

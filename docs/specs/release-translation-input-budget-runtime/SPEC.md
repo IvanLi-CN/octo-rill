@@ -1,5 +1,7 @@
 # Release 翻译输入预算与运行时设置收口
 
+> 翻译能力已退役：翻译分块预算与翻译缓存路径由 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 取代；`ai_model_context_limit` 作为共享 LLM 运行参数继续有效。
+
 ## 背景 / 问题陈述
 
 - 现有 release feed 曾把“正文过长”直接视为不可翻译，并把列表正文裁切上限错误地混同为翻译限制。
