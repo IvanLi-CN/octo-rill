@@ -2103,6 +2103,15 @@ pub(crate) async fn admit_release_polish(
         if source.actionable {
             variants.push(translations::RELEASE_READING_PUBLIC_VARIANT);
             variants.push(translations::RELEASE_READING_AUTHORIZED_VARIANT);
+        } else {
+            // A source that stopped stating a change may no longer publish
+            // reading variants; retire any audience work admitted earlier.
+            sqlx::query(
+                "UPDATE public.content_work_items SET status = 'superseded', failure_class = NULL, next_retry_at = NULL, retry_expires_at = NULL, retry_after_at = NULL, finished_at = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = now() WHERE canonical_resource_type = 'release' AND canonical_resource_id = $1 AND pipeline = 'polishing' AND variant IN ('smart_public', 'smart_authorized') AND status NOT IN ('cancelled', 'superseded')",
+            )
+            .bind(release_id.to_string())
+            .execute(pool)
+            .await?;
         }
         considered += 1;
         let revision = ReleaseRevision {
