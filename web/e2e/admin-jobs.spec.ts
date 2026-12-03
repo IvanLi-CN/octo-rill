@@ -3146,11 +3146,6 @@ test("admin jobs tabs are URL-driven and support deep links plus history", async
 	);
 	await expect(page.getByRole("heading", { name: "计划任务" })).toBeVisible();
 
-	await page.goto("/admin/jobs/translations", {
-		waitUntil: "domcontentloaded",
-	});
-	await expect(page).toHaveURL(/\/admin\/jobs\/ai-records/);
-
 	await page.goto("/admin/jobs/llm", { waitUntil: "domcontentloaded" });
 	await expect(page).toHaveURL(/\/admin\/jobs\/llm$/);
 	await expect(page.getByRole("tab", { name: "LLM调度" })).toHaveAttribute(
