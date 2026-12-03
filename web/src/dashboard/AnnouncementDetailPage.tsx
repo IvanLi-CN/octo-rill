@@ -2,7 +2,6 @@ import {
 	ArrowLeft,
 	ArrowUpRight,
 	FileText,
-	Languages,
 	RefreshCcw,
 	Sparkles,
 } from "lucide-react";
@@ -10,18 +9,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
 	type AnnouncementDetailResponse,
-	type TranslationRequestResponse,
-	ApiError,
 	apiGetAnnouncementDetail,
-	apiGetTranslationRequest,
-	apiRetryTranslationRequest,
 	apiResolveTranslationResults,
-	apiTranslateAnnouncementDetail,
 	isPendingTranslationResultStatus,
 	mapTranslationResultToAnnouncementDetailSmart,
-	mapTranslationResultToAnnouncementDetailTranslated,
 } from "@/api";
-import { useAppToast } from "@/components/feedback/AppToast";
 import { ErrorStatePanel } from "@/components/feedback/ErrorStatePanel";
 import { Markdown } from "@/components/Markdown";
 import { RepoIdentity } from "@/components/repo/RepoIdentity";
@@ -37,7 +29,6 @@ import {
 
 const REQUEST_STATUS_POLL_INTERVAL_MS = 600;
 const REQUEST_STATUS_POLL_WINDOW_MS = 20_000;
-const REQUEST_NOT_FOUND_ERROR_CODE = "not_found";
 const SMART_RESOLVE_MAX_WAIT_MS = 5_000;
 
 type AnnouncementDetailUiError = {
@@ -45,7 +36,7 @@ type AnnouncementDetailUiError = {
 	detail?: string | null;
 };
 
-type AnnouncementDetailLane = "original" | "translated" | "smart";
+type AnnouncementDetailLane = "original" | "smart";
 
 const ANNOUNCEMENT_DETAIL_LANES: Array<{
 	lane: AnnouncementDetailLane;
@@ -60,13 +51,6 @@ function sleep(ms: number) {
 	return new Promise((resolve) => {
 		window.setTimeout(resolve, ms);
 	});
-}
-
-function isMissingTranslationRequestError(error: unknown) {
-	return (
-		error instanceof ApiError &&
-		(error.status === 404 || error.code === REQUEST_NOT_FOUND_ERROR_CODE)
-	);
 }
 
 function toUiError(
@@ -96,21 +80,6 @@ function toUnknownUiError(
 	};
 }
 
-function hasReadyTranslatedContent(
-	translated: AnnouncementDetailResponse["translated"] | null | undefined,
-) {
-	if (translated?.status !== "ready") {
-		return false;
-	}
-	return Boolean(translated.title?.trim() || translated.summary?.trim());
-}
-
-function hasTranslatedProjection(
-	translated: AnnouncementDetailResponse["translated"] | null | undefined,
-) {
-	return Boolean(translated?.title?.trim() || translated?.summary?.trim());
-}
-
 function hasSmartProjection(
 	smart: AnnouncementDetailResponse["smart"] | null | undefined,
 ) {
@@ -125,20 +94,6 @@ function shouldResolveSmart(
 		(smart.status === "missing" && smart.auto_translate !== false) ||
 		(smart.status === "error" && smart.auto_translate !== false)
 	);
-}
-
-function pendingStatusMessage(
-	status:
-		| NonNullable<AnnouncementDetailResponse["translated"]>["status"]
-		| undefined,
-) {
-	return status === "blocked_config"
-		? "等待模型配置恢复，恢复后会自动继续"
-		: status === "deferred_provider"
-			? "翻译已提交，供应商暂缓处理。"
-			: status === "running"
-				? "翻译正在后台处理中。"
-				: "翻译已排队，正在后台处理中。";
 }
 
 function pendingPolishStatusMessage(
@@ -165,11 +120,7 @@ function isPendingDetailStatus(status: string | undefined) {
 }
 
 function shouldFallbackToOriginal(
-	projection:
-		| AnnouncementDetailResponse["translated"]
-		| AnnouncementDetailResponse["smart"]
-		| null
-		| undefined,
+	projection: AnnouncementDetailResponse["smart"] | null | undefined,
 ) {
 	if (!projection || projection.status === "missing") {
 		return false;
@@ -215,50 +166,32 @@ export function AnnouncementDetailPage(props: {
 	initialLane?: DashboardDetailLane | null;
 }) {
 	const { owner, repo, number, onBack, initialLane = null } = props;
-	const { pushErrorToast } = useAppToast();
 	const [loading, setLoading] = useState(false);
-	const [translating, setTranslating] = useState(false);
 	const [smartResolving, setSmartResolving] = useState(false);
 	const [loadError, setLoadError] = useState<AnnouncementDetailUiError | null>(
 		null,
 	);
-	const [translateError, setTranslateError] =
-		useState<AnnouncementDetailUiError | null>(null);
 	const [smartError, setSmartError] =
 		useState<AnnouncementDetailUiError | null>(null);
 	const [selectedLane, setSelectedLane] = useState<AnnouncementDetailLane>(
 		initialLane === "original" ? "original" : "smart",
 	);
 	const [detail, setDetail] = useState<AnnouncementDetailResponse | null>(null);
-	const translateRequestSeqRef = useRef(0);
 	const smartRequestSeqRef = useRef(0);
 	const loadRequestSeqRef = useRef(0);
 	const smartAutoAttemptedKeyRef = useRef<string | null>(null);
-	const pendingTranslationRequestRef = useRef<{
-		discussionKey: string;
-		requestId: string;
-	} | null>(null);
 
 	const loadDetail = useCallback(() => {
 		const requestSeq = loadRequestSeqRef.current + 1;
 		loadRequestSeqRef.current = requestSeq;
-		pendingTranslationRequestRef.current = null;
 		setLoading(true);
 		setLoadError(null);
-		setTranslateError(null);
 		setSmartError(null);
 		setSelectedLane(initialLane === "original" ? "original" : "smart");
 		setDetail(null);
 		void apiGetAnnouncementDetail({ owner, repo, number })
 			.then((response) => {
 				if (loadRequestSeqRef.current !== requestSeq) return;
-				const requestId = response.translated?.request_id;
-				if (requestId) {
-					pendingTranslationRequestRef.current = {
-						discussionKey: response.discussion_key,
-						requestId,
-					};
-				}
 				setDetail(response);
 			})
 			.catch((error) => {
@@ -272,25 +205,11 @@ export function AnnouncementDetailPage(props: {
 	}, [initialLane, number, owner, repo]);
 
 	useEffect(() => {
-		translateRequestSeqRef.current += 1;
 		smartRequestSeqRef.current += 1;
 		smartAutoAttemptedKeyRef.current = null;
-		setTranslating(false);
 		setSmartResolving(false);
 		loadDetail();
 	}, [initialLane, loadDetail]);
-
-	const detailTranslationError = useMemo(() => {
-		if (detail?.translated?.status !== "error") {
-			return null;
-		}
-		return toUiError(detail.translated, "这次翻译没有成功完成。");
-	}, [detail]);
-
-	const activeTranslationError =
-		selectedLane === "translated"
-			? (translateError ?? detailTranslationError)
-			: null;
 
 	const detailSmartError = useMemo(() => {
 		if (detail?.smart?.status !== "error") {
@@ -301,145 +220,10 @@ export function AnnouncementDetailPage(props: {
 
 	const activeSmartError =
 		selectedLane === "smart" ? (smartError ?? detailSmartError) : null;
-	const activeTranslationPending =
-		selectedLane === "translated" &&
-		detail?.translated != null &&
-		isPendingDetailStatus(detail.translated.status);
 	const activeSmartPending =
 		selectedLane === "smart" &&
 		detail?.smart != null &&
 		isPendingDetailStatus(detail.smart.status);
-
-	const onTranslate = useCallback(
-		(options?: { retry?: boolean }) => {
-			if (!detail || translating) return;
-			const requestSeq = translateRequestSeqRef.current + 1;
-			translateRequestSeqRef.current = requestSeq;
-			const requestDiscussionKey = detail.discussion_key;
-			const preserveReadyTranslation = hasReadyTranslatedContent(
-				detail.translated,
-			);
-			setTranslating(true);
-			setTranslateError(null);
-			void (async () => {
-				let requestId =
-					pendingTranslationRequestRef.current?.discussionKey ===
-					requestDiscussionKey
-						? pendingTranslationRequestRef.current.requestId
-						: null;
-				let response: TranslationRequestResponse | null = null;
-				for (let attempt = 0; attempt < 2; attempt += 1) {
-					try {
-						response =
-							options?.retry && requestId
-								? await apiRetryTranslationRequest(requestId)
-								: requestId
-									? await apiGetTranslationRequest(requestId)
-									: await apiTranslateAnnouncementDetail(detail);
-						pendingTranslationRequestRef.current = {
-							discussionKey: requestDiscussionKey,
-							requestId: response.request_id,
-						};
-						const deadline = Date.now() + REQUEST_STATUS_POLL_WINDOW_MS;
-						while (isPendingTranslationResultStatus(response.result.status)) {
-							pendingTranslationRequestRef.current = {
-								discussionKey: requestDiscussionKey,
-								requestId: response.request_id,
-							};
-							const pendingTranslated =
-								mapTranslationResultToAnnouncementDetailTranslated(
-									response.result,
-								);
-							if (pendingTranslated) {
-								setDetail((prev) => {
-									if (!prev || prev.discussion_key !== requestDiscussionKey)
-										return prev;
-									const translated =
-										preserveReadyTranslation &&
-										prev.translated?.status === "ready"
-											? {
-													...prev.translated,
-													status: pendingTranslated.status,
-													error_code: pendingTranslated.error_code,
-													error_summary: pendingTranslated.error_summary,
-													error_detail: pendingTranslated.error_detail,
-												}
-											: pendingTranslated;
-									return { ...prev, translated };
-								});
-								setTranslateError(null);
-							}
-							if (Date.now() >= deadline) {
-								return;
-							}
-							if (translateRequestSeqRef.current !== requestSeq) return;
-							await sleep(REQUEST_STATUS_POLL_INTERVAL_MS);
-							if (translateRequestSeqRef.current !== requestSeq) return;
-							response = await apiGetTranslationRequest(response.request_id);
-						}
-						break;
-					} catch (error) {
-						if (!isMissingTranslationRequestError(error) || attempt === 1) {
-							throw error;
-						}
-						pendingTranslationRequestRef.current = null;
-						requestId = null;
-					}
-				}
-				if (!response) {
-					throw new Error("translation request could not be recovered");
-				}
-				if (translateRequestSeqRef.current !== requestSeq) return;
-				const translated = mapTranslationResultToAnnouncementDetailTranslated(
-					response.result,
-				);
-				if (!translated) {
-					throw new Error(resolveErrorSummary(response.result, "翻译失败"));
-				}
-				if (preserveReadyTranslation && translated.status !== "ready") {
-					const failure =
-						translated.status === "disabled"
-							? toUiError(response.result, "AI 未配置，暂时无法重新翻译。")
-							: toUiError(response.result, "翻译失败，请稍后重试。");
-					pushErrorToast(
-						translated.status === "disabled" ? "翻译不可用" : "翻译失败",
-						failure.summary,
-						{ detail: failure.detail },
-					);
-					return;
-				}
-				setDetail((prev) => {
-					if (!prev) return prev;
-					if (prev.discussion_key !== requestDiscussionKey) return prev;
-					return { ...prev, translated };
-				});
-				setTranslateError(
-					translated.status === "error"
-						? toUiError(translated, "这次翻译没有成功完成。")
-						: null,
-				);
-				if (translated.status === "ready") {
-					setSelectedLane("smart");
-				}
-			})()
-				.catch((error) => {
-					if (translateRequestSeqRef.current !== requestSeq) return;
-					if (preserveReadyTranslation) {
-						const failure = toUnknownUiError(error, "翻译失败，请稍后重试。");
-						pushErrorToast("翻译失败", failure.summary, {
-							detail: failure.detail,
-						});
-						return;
-					}
-					setTranslateError(toUnknownUiError(error, "翻译失败，请稍后重试。"));
-				})
-				.finally(() => {
-					if (translateRequestSeqRef.current !== requestSeq) return;
-					setTranslating(false);
-				});
-		},
-		[detail, pushErrorToast, translating],
-	);
 
 	const onResolveSmart = useCallback(
 		(options?: { selectLane?: boolean; retryOnError?: boolean }) => {
@@ -534,46 +318,28 @@ export function AnnouncementDetailPage(props: {
 		if (selectedLane === "smart" && shouldFallbackToOriginal(detail.smart)) {
 			setSelectedLane("original");
 		}
-		if (
-			selectedLane === "translated" &&
-			shouldFallbackToOriginal(detail.translated)
-		) {
-			setSelectedLane("original");
-		}
 	}, [detail, selectedLane]);
 
 	const display = useMemo(() => {
 		if (!detail) return null;
 		const originalTitle = detail.title;
-		const translatedTitle = hasTranslatedProjection(detail.translated)
-			? detail.translated?.title
-			: null;
 		const smartTitle = hasSmartProjection(detail.smart)
 			? detail.smart?.title
 			: null;
 		const title =
-			selectedLane === "translated"
-				? translatedTitle?.trim() || originalTitle
-				: selectedLane === "smart"
-					? smartTitle?.trim() || originalTitle
-					: originalTitle;
-		const translatedBody = hasTranslatedProjection(detail.translated)
-			? detail.translated?.summary
-			: null;
+			selectedLane === "smart"
+				? smartTitle?.trim() || originalTitle
+				: originalTitle;
 		const smartBody = hasSmartProjection(detail.smart)
 			? detail.smart?.summary
 			: null;
 		const originalBody = detail.body?.trim() ? detail.body : null;
 		const body =
-			selectedLane === "translated"
-				? translatedBody?.trim()
-					? translatedBody
+			selectedLane === "smart"
+				? smartBody?.trim()
+					? smartBody
 					: originalBody
-				: selectedLane === "smart"
-					? smartBody?.trim()
-						? smartBody
-						: originalBody
-					: originalBody;
+				: originalBody;
 		return { title, body };
 	}, [detail, selectedLane]);
 
@@ -619,16 +385,11 @@ export function AnnouncementDetailPage(props: {
 							{ANNOUNCEMENT_DETAIL_LANES.map((option) => {
 								const isSelected = selectedLane === option.lane;
 								const isBusy =
-									(option.lane === "translated" &&
-										(translating || activeTranslationPending)) ||
-									(option.lane === "smart" &&
-										(smartResolving || activeSmartPending));
-								const wasSelected = selectedLane === option.lane;
+									option.lane === "smart" &&
+									(smartResolving || activeSmartPending);
 								const isDisabled =
 									loading ||
 									!detail ||
-									(option.lane === "translated" &&
-										detail.translated?.status === "disabled") ||
 									(option.lane === "smart" &&
 										detail.smart?.status === "disabled");
 								const Icon = isBusy ? RefreshCcw : option.icon;
@@ -648,14 +409,6 @@ export function AnnouncementDetailPage(props: {
 										)}
 										onClick={() => {
 											setSelectedLane(option.lane);
-											if (
-												option.lane === "translated" &&
-												(wasSelected ||
-													detail?.translated?.status !== "ready") &&
-												detail?.translated?.status !== "disabled"
-											) {
-												onTranslate();
-											}
 											if (
 												option.lane === "smart" &&
 												detail &&
@@ -713,36 +466,7 @@ export function AnnouncementDetailPage(props: {
 				) : loading ? (
 					<p className="text-sm text-muted-foreground">正在加载公告详情…</p>
 				) : detail ? (
-					activeTranslationError ? (
-						<ErrorStatePanel
-							title="翻译失败"
-							summary={activeTranslationError.summary}
-							detail={activeTranslationError.detail}
-							actions={
-								<div className="flex flex-wrap gap-2">
-									<Button
-										variant="outline"
-										size="sm"
-										className="font-mono text-xs"
-										onClick={() => onTranslate({ retry: true })}
-										disabled={translating}
-									>
-										<RefreshCcw className="size-4" />
-										{translating ? "翻译中…" : "重试翻译"}
-									</Button>
-									<Button
-										variant="ghost"
-										size="sm"
-										className="font-mono text-xs"
-										onClick={() => setSelectedLane("original")}
-									>
-										<Languages className="size-4" />
-										查看原文
-									</Button>
-								</div>
-							}
-						/>
-					) : activeSmartError ? (
+					activeSmartError ? (
 						<ErrorStatePanel
 							title="润色失败"
 							summary={activeSmartError.summary}
@@ -780,11 +504,6 @@ export function AnnouncementDetailPage(props: {
 						/>
 					) : display ? (
 						<div className="space-y-4">
-							{activeTranslationPending ? (
-								<p role="status" className="text-sm text-muted-foreground">
-									{pendingStatusMessage(detail?.translated?.status)}
-								</p>
-							) : null}
 							{activeSmartPending ? (
 								<p role="status" className="text-sm text-muted-foreground">
 									{pendingPolishStatusMessage(detail?.smart?.status)}

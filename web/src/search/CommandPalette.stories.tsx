@@ -24,7 +24,7 @@ const SEARCH_FIXTURE: SearchResponse = {
 			repo_full_name: "octo-demo/release-lab",
 			source_time: "2026-09-13T08:20:00Z",
 			unread: true,
-			matched_lane: "translated",
+			matched_lane: "smart",
 			target_path: "/octo-demo/release-lab/releases/tag/v2.31.0",
 			target_url: null,
 		},
@@ -207,7 +207,7 @@ export const SearchResults: Story = {
 		await waitFor(() =>
 			expect(canvas.getByText("v2.31.0 · 稳定的命令面板")).toBeVisible(),
 		);
-		await expect(canvas.getByText("翻译命中")).toBeVisible();
+		await expect(canvas.getByText("润色命中")).toBeVisible();
 		await expect(canvas.getByText(/剩余 47\/50/)).toBeVisible();
 	},
 };

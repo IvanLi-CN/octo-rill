@@ -225,7 +225,7 @@ function summarizeDailySlotEvents(detail: AdminRealtimeTaskDetailResponse) {
 	return { collectedUsers, progressedUsers, failedUsers };
 }
 
-function summarizeTranslateBatchResult(result: JsonRecord | null) {
+function summarizeBatchResult(result: JsonRecord | null) {
 	if (!result) {
 		return {
 			total: null as number | null,
@@ -285,9 +285,7 @@ function summarizeTranslateBatchResult(result: JsonRecord | null) {
 	};
 }
 
-function summarizeTranslateBatchProgress(
-	detail: AdminRealtimeTaskDetailResponse,
-) {
+function summarizeBatchProgress(detail: AdminRealtimeTaskDetailResponse) {
 	let processed = 0;
 	let lastStage: string | null = null;
 	const orderedEvents = [...detail.events].sort(
@@ -750,7 +748,6 @@ function buildTaskDetailPageModel(
 			const diagnostics = detail.diagnostics?.retry_recent_failures ?? null;
 			const daily = diagnostics?.daily_brief;
 			const polish = diagnostics?.polish;
-			const translation = diagnostics?.translation;
 			const scheduleKey =
 				diagnostics?.schedule_key ?? readString(payload, "schedule_key");
 			const intervalMinutes =
@@ -768,7 +765,7 @@ function buildTaskDetailPageModel(
 			return {
 				pageTitle: "失败数据重试详情页",
 				pageSummary:
-					"按日报、润色、翻译顺序展示最近 24 小时失败业务数据的定时重试结果。",
+					"按日报、润色顺序展示最近 24 小时失败业务数据的定时重试结果。",
 				fields: buildFields(
 					field("本轮状态", runState),
 					field("跳过原因", diagnostics?.skip_reason),
@@ -792,25 +789,15 @@ function buildTaskDetailPageModel(
 							: null,
 					),
 					field(
-						"翻译 成功/处理/总计",
-						translation
-							? `${translation.succeeded}/${translation.processed}/${translation.total}`
-							: null,
-					),
-					field(
 						"超时类别",
 						[
 							daily?.timed_out ? "日报" : null,
 							polish?.timed_out ? "润色" : null,
-							translation?.timed_out ? "翻译" : null,
 						]
 							.filter(Boolean)
 							.join("、") || null,
 					),
-					field(
-						"最后错误",
-						translation?.last_error ?? polish?.last_error ?? daily?.last_error,
-					),
+					field("最后错误", polish?.last_error ?? daily?.last_error),
 				),
 			};
 		}
@@ -899,25 +886,11 @@ function buildTaskDetailPageModel(
 				),
 			};
 		}
-		case "translate.release": {
-			const releaseId = readString(payload, "release_id");
-			const status = readString(result, "status");
-			return {
-				pageTitle: "Release 翻译详情页",
-				pageSummary: "展示单条 Release 翻译任务的目标对象与翻译状态。",
-				fields: buildFields(
-					field("目标用户", userId ? `#${userId}` : null),
-					field("Release ID", releaseId),
-					field("翻译结果", status),
-				),
-			};
-		}
-		case "translate.release.batch":
 		case "summarize.release.smart.batch": {
 			const diagnostics = detail.diagnostics?.translate_release_batch ?? null;
 			const releaseIds = readIdArray(payload, "release_ids");
-			const summary = summarizeTranslateBatchResult(result);
-			const progress = summarizeTranslateBatchProgress(detail);
+			const summary = summarizeBatchResult(result);
+			const progress = summarizeBatchProgress(detail);
 			const totalCount = diagnostics?.summary.total ?? summary.total;
 			const readyCount = diagnostics?.summary.ready ?? summary.ready;
 			const missingCount = diagnostics?.summary.missing ?? summary.missing;
@@ -931,14 +904,9 @@ function buildTaskDetailPageModel(
 						? `#${userId}`
 						: null;
 			return {
-				pageTitle:
-					task.task_type === "summarize.release.smart.batch"
-						? "批量润色 Release 详情页"
-						: "批量翻译 Release 详情页",
+				pageTitle: "批量润色 Release 详情页",
 				pageSummary:
-					task.task_type === "summarize.release.smart.batch"
-						? "展示批量润色任务的目标 Release 数量、进度与 ready/missing/error 结果分布。"
-						: "展示批量翻译任务的目标 Release 数量、进度与 ready/missing/error 结果分布。",
+					"展示批量润色任务的目标 Release 数量、进度与 ready/missing/error 结果分布。",
 				fields: buildFields(
 					field("目标用户", targetUser),
 					field(
@@ -966,32 +934,6 @@ function buildTaskDetailPageModel(
 					field("missing", missingCount !== null ? `${missingCount}` : null),
 					field("disabled", disabledCount !== null ? `${disabledCount}` : null),
 					field("error", errorCount !== null ? `${errorCount}` : null),
-				),
-			};
-		}
-		case "translate.release_detail": {
-			const releaseId = readString(payload, "release_id");
-			const status = readString(result, "status");
-			return {
-				pageTitle: "Release 详情翻译页",
-				pageSummary: "展示 Release 详情正文翻译任务的执行对象与状态。",
-				fields: buildFields(
-					field("目标用户", userId ? `#${userId}` : null),
-					field("Release ID", releaseId),
-					field("翻译结果", status),
-				),
-			};
-		}
-		case "translate.notification": {
-			const threadId = readString(payload, "thread_id");
-			const status = readString(result, "status");
-			return {
-				pageTitle: "通知翻译详情页",
-				pageSummary: "展示单条通知翻译任务的线程目标与翻译状态。",
-				fields: buildFields(
-					field("目标用户", userId ? `#${userId}` : null),
-					field("Thread ID", threadId),
-					field("翻译结果", status),
 				),
 			};
 		}
@@ -1023,7 +965,7 @@ function businessOutcomeClass(code: string | undefined) {
 	}
 }
 
-function translateItemStatusLabel(status: string) {
+function batchItemStatusLabel(status: string) {
 	switch (status) {
 		case "ready":
 			return "已就绪";
@@ -1133,7 +1075,7 @@ function llmCallStatusLabel(status: string) {
 }
 
 function shouldShowRelatedLlmCalls(taskType: string) {
-	return taskType.startsWith("translate.") || taskType.startsWith("brief.");
+	return taskType.startsWith("brief.");
 }
 
 type TaskTypeDetailSectionProps = {
@@ -1545,14 +1487,14 @@ export function TaskTypeDetailSection(props: TaskTypeDetailSectionProps) {
 			) : null}
 			{diagnostics?.translate_release_batch?.items?.length ? (
 				<div className={detailCardClass}>
-					<p className="text-muted-foreground text-[11px]">Release 翻译明细</p>
+					<p className="text-muted-foreground text-[11px]">Release 润色明细</p>
 					<div className="mt-2 space-y-2">
 						{diagnostics.translate_release_batch.items.map((item) => (
 							<div key={item.release_id} className="rounded-md border p-2">
 								<div className="flex flex-wrap items-center justify-between gap-2">
 									<p className="font-mono text-xs">#{item.release_id}</p>
 									<span className="text-xs font-medium">
-										{translateItemStatusLabel(item.item_status)}
+										{batchItemStatusLabel(item.item_status)}
 									</span>
 								</div>
 								{item.item_error ? (

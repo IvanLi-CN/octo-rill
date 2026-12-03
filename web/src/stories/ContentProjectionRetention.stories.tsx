@@ -19,12 +19,6 @@ const retainedPolishDetail: ReleaseDetailResponse = {
 	published_at: "2026-09-10T13:40:00Z",
 	is_prerelease: 0,
 	is_draft: 0,
-	translated: {
-		lang: "zh-CN",
-		status: "ready",
-		title: "已翻译标题",
-		summary: "已翻译摘要",
-	},
 	smart: {
 		lang: "zh-CN",
 		status: "ready",
@@ -45,12 +39,6 @@ const retainedAnnouncementDetail: AnnouncementDetailResponse = {
 	html_url: "https://github.com/octo-rill/example/discussions/42",
 	occurred_at: "2026-09-10T13:40:00Z",
 	actor: { login: "octo-rill" },
-	translated: {
-		lang: "zh-CN",
-		status: "ready",
-		title: "已翻译公告标题",
-		summary: "已翻译公告摘要",
-	},
 	smart: {
 		lang: "zh-CN",
 		status: "ready",
@@ -188,7 +176,6 @@ const releaseReadingDetail: ReleaseDetailResponse = {
 	published_at: "2026-09-10T13:40:00Z",
 	is_prerelease: 0,
 	is_draft: 0,
-	translated: null,
 	smart: {
 		lang: "zh-CN",
 		status: "ready",

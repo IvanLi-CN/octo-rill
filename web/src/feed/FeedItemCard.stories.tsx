@@ -49,7 +49,7 @@ function buildAnnouncementItem(
 		},
 		title: "路线图公告：信息流语义订正",
 		body: [
-			"- 公告卡与 release 卡共享原文 / 翻译 / 润色三 lane",
+			"- 公告卡与 release 卡共享原文 / 润色两 lane",
 			"- 标题走站内 discussion 详情页，右上角保留 GitHub 外跳",
 		].join("\n"),
 		body_truncated: false,
@@ -64,12 +64,6 @@ function buildAnnouncementItem(
 			login: "maintainer",
 			avatar_url: "https://github.com/maintainer.png?size=96",
 			html_url: "https://github.com/maintainer",
-		},
-		translated: {
-			lang: "zh-CN",
-			status: "ready",
-			title: "路线图公告：信息流语义校正",
-			summary: "- 译文 lane 已就绪\n- Discussion 标题保持站内跳转",
 		},
 		smart: {
 			lang: "zh-CN",
@@ -100,7 +94,6 @@ function buildReleaseItem(
 		html_url: "https://github.com/openai/codex/releases/tag/0.159.0-alpha.4",
 		unread: null,
 		actor: null,
-		translated: null,
 		smart: null,
 		reactions: null,
 		...overrides,
@@ -112,8 +105,6 @@ function FeedItemCardPreview(props: {
 	activeLane?: FeedLane;
 	sourceTab?: DashboardTab | null;
 	currentScope?: DashboardScope | null;
-	isTranslating?: boolean;
-	isTranslationAutoRetrying?: boolean;
 	isSmartGenerating?: boolean;
 	isSmartAutoRetrying?: boolean;
 }) {
@@ -122,8 +113,6 @@ function FeedItemCardPreview(props: {
 		activeLane = "original",
 		sourceTab = "all",
 		currentScope = null,
-		isTranslating = false,
-		isTranslationAutoRetrying = false,
 		isSmartGenerating = false,
 		isSmartAutoRetrying = false,
 	} = props;
@@ -140,14 +129,11 @@ function FeedItemCardPreview(props: {
 					activeLane={activeLane}
 					sourceTab={sourceTab}
 					currentScope={currentScope}
-					isTranslating={isTranslating}
-					isTranslationAutoRetrying={isTranslationAutoRetrying}
 					isSmartGenerating={isSmartGenerating}
 					isSmartAutoRetrying={isSmartAutoRetrying}
 					isReactionBusy={false}
 					reactionError={null}
 					onSelectLane={() => {}}
-					onTranslateNow={() => {}}
 					onSmartNow={() => {}}
 					onToggleReaction={() => {}}
 				/>
@@ -329,113 +315,6 @@ export const ReleaseReadingIncompatibleShowsRetry: Story = {
 	},
 };
 
-export const AnnouncementTranslatedMissing: Story = {
-	tags: ["!test", "!feed-blocked-config"],
-	render: () => (
-		<FeedItemCardPreview
-			activeLane="translated"
-			item={buildAnnouncementItem({
-				translated: {
-					lang: "zh-CN",
-					status: "missing",
-					title: null,
-					summary: null,
-				},
-			})}
-		/>
-	),
-	parameters: {
-		docs: {
-			description: {
-				story:
-					"公告翻译 lane 缺数据时，继续回退到原文内容卡，不让空态把正文打断。",
-			},
-		},
-	},
-	play: async ({ canvasElement }) => {
-		const canvas = within(canvasElement);
-		await expect(
-			canvas.getByRole("heading", { name: "路线图公告：信息流语义订正" }),
-		).toBeVisible();
-		await expect(
-			canvas.getByText("公告卡与 release 卡共享原文 / 翻译 / 润色三 lane"),
-		).toBeVisible();
-	},
-};
-
-export const AnnouncementTranslatedError: Story = {
-	tags: ["!test", "!feed-blocked-config"],
-	render: () => (
-		<FeedItemCardPreview
-			activeLane="translated"
-			item={buildAnnouncementItem({
-				translated: {
-					lang: "zh-CN",
-					status: "error",
-					title: null,
-					summary: null,
-					error_code: "upstream_timeout",
-					error_summary: "翻译服务暂时超时",
-					error_detail: "upstream gateway timeout",
-				},
-			})}
-		/>
-	),
-	parameters: {
-		docs: {
-			description: {
-				story: "公告翻译失败时沿用 release card 的紧凑错误面与立即重试入口。",
-			},
-		},
-	},
-	play: async ({ canvasElement }) => {
-		const canvas = within(canvasElement);
-		await expect(canvas.getByText("翻译失败", { exact: true })).toBeVisible();
-		await expect(
-			canvas.getByText("翻译服务暂时超时", { exact: true }),
-		).toBeVisible();
-		await expect(
-			canvas.getByRole("button", { name: "重试翻译" }),
-		).toBeVisible();
-	},
-};
-
-export const AnnouncementTranslatedBlockedConfig: Story = {
-	tags: ["!test", "!feed-blocked-config"],
-	render: () => (
-		<FeedItemCardPreview
-			activeLane="translated"
-			item={buildAnnouncementItem({
-				translated: {
-					lang: "zh-CN",
-					status: "blocked_config",
-					title: "保留的译文标题",
-					summary: "已有有效译文仍然可读。",
-					error_code: "configuration",
-				},
-			})}
-		/>
-	),
-	parameters: {
-		docs: {
-			description: {
-				story:
-					"模型配置恢复前显示可恢复等待状态；已发布的匹配源版本译文继续可读，且不提供手动重试。",
-			},
-		},
-	},
-	play: async ({ canvasElement }) => {
-		const canvas = within(canvasElement);
-		await expect(
-			canvas.getByText("等待模型配置恢复，恢复后会自动继续", {
-				exact: true,
-			}),
-		).toBeVisible();
-		await expect(canvas.getByText("已有有效译文仍然可读。")).toBeVisible();
-		expect(canvas.queryByRole("button", { name: "重试翻译" })).toBeNull();
-	},
-};
-
 export const AnnouncementSmartBlockedConfig: Story = {
 	globals: {
 		viewport: {
@@ -473,7 +352,7 @@ export const AnnouncementSmartBlockedConfig: Story = {
 			}),
 		).toBeVisible();
 		await expect(
-			canvas.getByText("公告卡与 release 卡共享原文 / 翻译 / 润色三 lane"),
+			canvas.getByText("公告卡与 release 卡共享原文 / 润色两 lane"),
 		).toBeVisible();
 		expect(canvas.queryByRole("button", { name: "立即润色" })).toBeNull();
 	},
@@ -518,32 +397,6 @@ export const AnnouncementSmartPending: Story = {
 		const smartIcon = smartTrigger.querySelector("svg");
 		expect(smartIcon).not.toBeNull();
 		expect(smartIcon?.parentElement).toHaveClass("motion-safe:animate-pulse");
-	},
-};
-
-export const AnnouncementTranslatedPendingInactive: Story = {
-	tags: ["!test", "!feed-blocked-config"],
-	render: () => (
-		<FeedItemCardPreview
-			activeLane="original"
-			isTranslating
-			item={buildAnnouncementItem({
-				translated: {
-					lang: "zh-CN",
-					status: "missing",
-					title: null,
-					summary: null,
-				},
-			})}
-		/>
-	),
-	parameters: {
-		docs: {
-			description: {
-				story:
-					"当前仍在查看原文时，后台翻译等待只让翻译图标呼吸，不为未选中 lane 增加外框。",
-			},
-		},
 	},
 };
 

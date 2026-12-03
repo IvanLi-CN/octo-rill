@@ -265,7 +265,7 @@ export type MeResponse = {
 	};
 };
 
-export type SearchLane = "original" | "translated" | "smart";
+export type SearchLane = "original" | "smart";
 export type SearchIndexStatus = "building" | "ready" | "paused_low_disk";
 export type SearchResultType =
 	| "release"
@@ -585,8 +585,6 @@ export type AdminPublicReleaseRepoItem = {
 	last_sync_status: "pending" | "ready" | "failed" | "inaccessible";
 	last_sync_error: string | null;
 	release_count: number;
-	translated_ready_count: number;
-	translated_missing_count: number;
 	polished_ready_count: number;
 	polished_missing_count: number;
 	created_at: string;
@@ -832,10 +830,6 @@ export type AdminDashboardTrendPoint = {
 	label: string;
 	total_users: number;
 	active_users: number;
-	translations_total: number;
-	translations_failed: number;
-	translations_partial: number;
-	translations_business_failed: number;
 	sync_total: number;
 	sync_failed: number;
 	sync_partial: number;
@@ -864,7 +858,6 @@ export type AdminDashboardResponse = {
 		queued_tasks: number;
 		running_tasks: number;
 		ongoing_by_task: {
-			translations: number;
 			sync: number;
 			briefs: number;
 			operations: number;
@@ -1093,7 +1086,6 @@ export type AdminRetryRecentFailuresDiagnostics = {
 	interval_minutes: number | null;
 	daily_brief: AdminRetryRecentFailuresKindDiagnostics;
 	polish: AdminRetryRecentFailuresKindDiagnostics;
-	translation: AdminRetryRecentFailuresKindDiagnostics;
 };
 export type AdminSyncSubscriptionsDiagnostics = {
 	trigger: string | null;
@@ -1279,14 +1271,6 @@ export type AdminLlmCallStreamEvent = {
 	source: string;
 	requested_by: LocalUserId | null;
 	parent_task_id: string | null;
-	event_type: string;
-	created_at: string;
-};
-export type AdminTranslationStreamEvent = {
-	event_id: string;
-	resource_type: "request" | "batch" | "worker";
-	resource_id: string;
-	status: string;
 	event_type: string;
 	created_at: string;
 };
@@ -1770,28 +1754,6 @@ export async function apiAuditAdminLlmDiagnosticAccess(
 		{ action },
 	);
 }
-export type ReleaseDetailTranslated = {
-	lang: string;
-	status:
-		| "ready"
-		| "missing"
-		| "disabled"
-		| "error"
-		| "not_applicable"
-		| "queued"
-		| "running"
-		| "deferred_provider"
-		| "blocked_config"
-		| "cancelled"
-		| "superseded";
-	title: string | null;
-	summary: string | null;
-	error_code?: string | null;
-	error_summary?: string | null;
-	error_detail?: string | null;
-	request_id?: string | null;
-	auto_translate?: boolean;
-};
 export type ReleaseDetailSmart = {
 	lang: string;
 	status:
@@ -1829,10 +1791,8 @@ export type ReleaseDetailResponse = {
 	published_at: string | null;
 	is_prerelease: number;
 	is_draft: number;
-	translated: ReleaseDetailTranslated | null;
 	smart: ReleaseDetailSmart | null;
 };
-export type AnnouncementDetailTranslated = ReleaseDetailTranslated;
 export type AnnouncementDetailSmart = ReleaseDetailSmart;
 export type AnnouncementDetailResponse = {
 	repo_full_name: string;
@@ -1848,7 +1808,6 @@ export type AnnouncementDetailResponse = {
 		avatar_url?: string | null;
 		html_url?: string | null;
 	} | null;
-	translated: AnnouncementDetailTranslated | null;
 	smart: AnnouncementDetailSmart | null;
 };
 export async function apiGetReleaseDetail(
@@ -1914,7 +1873,6 @@ export type PublicReleaseListItem = {
 	is_draft: number;
 	is_highlighted?: boolean;
 	is_active_highlight?: boolean;
-	translated: ReleaseDetailTranslated | null;
 	smart: ReleaseDetailSmart | null;
 };
 export type PublicReleaseHighlightTarget = {
@@ -1977,7 +1935,7 @@ export async function apiGetPublicRepoReleases(input: {
 	highlight_active?: string;
 	focus?: string;
 	direction?: "older" | "newer";
-	content?: "original" | "translated" | "polished" | "all";
+	content?: "original" | "polished" | "all";
 	include_original?: boolean;
 }): Promise<PublicReleaseResponse> {
 	const params = new URLSearchParams();
@@ -2016,7 +1974,7 @@ export async function apiGetPublicRepoReleaseDetail(input: {
 	repo: string;
 	tag: string;
 	source?: "page";
-	content?: "original" | "translated" | "polished" | "all";
+	content?: "original" | "polished" | "all";
 	include_original?: boolean;
 }): Promise<ReleaseDetailResponse | PublicReleasePendingResponse> {
 	const params = new URLSearchParams();
@@ -2034,38 +1992,13 @@ export async function apiGetPublicRepoReleaseDetail(input: {
 	return body as ReleaseDetailResponse;
 }
 
-export async function apiGetPublicRepoReleaseContent(input: {
-	owner: string;
-	repo: string;
-	release_ids: string[];
-	content: "translated" | "polished";
-}): Promise<{
-	items: Array<
-		Pick<PublicReleaseListItem, "release_id" | "translated" | "smart">
-	>;
-}> {
-	const params = new URLSearchParams();
-	params.set("release_ids", input.release_ids.join(","));
-	params.set("content", input.content);
-	params.set("lang", "zh-CN");
-	const path = `/api/public/repos/${encodeURIComponent(input.owner)}/${encodeURIComponent(input.repo)}/releases/content?${params.toString()}`;
-	return apiGet(path);
-}
 export type TranslationSourceBlock = {
 	slot: "title" | "excerpt" | "body_markdown" | "metadata";
 	text: string;
 };
 export type TranslationRequestItemInput = {
 	producer_ref: string;
-	kind:
-		| "release_summary"
-		| "release_smart"
-		| "release_detail"
-		| "announcement_summary"
-		| "announcement_smart"
-		| "announcement_detail"
-		| "notification"
-		| "notification_smart";
+	kind: "release_smart" | "announcement_smart" | "notification_smart";
 	variant: string;
 	entity_id: string;
 	target_lang: string;
@@ -2163,58 +2096,6 @@ export function isPendingTranslationResultStatus(
 	);
 }
 
-export async function apiRetryTranslationRequest(
-	requestId: string,
-): Promise<TranslationRequestResponse> {
-	try {
-		return await apiPostJson<TranslationRequestResponse>(
-			`/api/translate/requests/${encodeURIComponent(requestId)}/retry`,
-			{},
-		);
-	} catch (error) {
-		if (
-			error instanceof ApiError &&
-			error.status === 409 &&
-			error.code === "content_processing_active" &&
-			error.payload &&
-			typeof error.payload === "object" &&
-			"request_id" in error.payload
-		) {
-			return error.payload as TranslationRequestResponse;
-		}
-		throw error;
-	}
-}
-
-export function mapTranslationResultToReleaseDetailTranslated(
-	result: TranslationResultItem,
-): ReleaseDetailTranslated | null {
-	if (
-		result.status !== "ready" &&
-		result.status !== "disabled" &&
-		result.status !== "missing" &&
-		result.status !== "error" &&
-		result.status !== "failed" &&
-		result.status !== "not_applicable" &&
-		result.status !== "queued" &&
-		result.status !== "running" &&
-		result.status !== "deferred_provider" &&
-		result.status !== "blocked_config" &&
-		result.status !== "cancelled" &&
-		result.status !== "superseded"
-	) {
-		return null;
-	}
-	return {
-		lang: "zh-CN",
-		status: result.status === "failed" ? "error" : result.status,
-		title: result.title_zh,
-		summary: result.body_md,
-		error_code: result.error_code,
-		error_summary: result.error_summary,
-		error_detail: result.error_detail,
-	};
-}
 export function mapTranslationResultToReleaseDetailSmart(
 	result: TranslationResultItem,
 ): ReleaseDetailSmart | null {
@@ -2271,11 +2152,6 @@ export function mapTranslationResultToReleaseDetailSmart(
 				: retryable || undefined,
 	};
 }
-export function mapTranslationResultToAnnouncementDetailTranslated(
-	result: TranslationResultItem,
-): AnnouncementDetailTranslated | null {
-	return mapTranslationResultToReleaseDetailTranslated(result);
-}
 export function mapTranslationResultToAnnouncementDetailSmart(
 	result: TranslationResultItem,
 ): AnnouncementDetailSmart | null {
@@ -2326,132 +2202,6 @@ export type TranslationRequestStreamEvent = {
 	result?: TranslationResultItem | null;
 	error?: string | null;
 };
-export type AdminTranslationWorkerStatus = {
-	worker_id: string;
-	worker_slot: number;
-	worker_kind: "general" | "user_dedicated";
-	status: "idle" | "running" | "error";
-	current_batch_id: string | null;
-	request_count: number;
-	work_item_count: number;
-	trigger_reason: string | null;
-	updated_at: string;
-	error_text: string | null;
-	error_code: string | null;
-	error_summary: string | null;
-	error_detail: string | null;
-};
-export type AdminTranslationStatusResponse = {
-	scheduler_enabled: boolean;
-	llm_enabled: boolean;
-	scan_interval_ms: number;
-	batch_token_threshold: number;
-	ai_model_context_limit: number | null;
-	effective_model_input_limit: number;
-	effective_model_input_limit_source: string;
-	general_worker_concurrency: number;
-	dedicated_worker_concurrency: number;
-	worker_concurrency: number;
-	target_general_worker_concurrency: number;
-	target_dedicated_worker_concurrency: number;
-	target_worker_concurrency: number;
-	idle_workers: number;
-	busy_workers: number;
-	workers: AdminTranslationWorkerStatus[];
-	queued_requests: number;
-	queued_work_items: number;
-	running_batches: number;
-	requests_24h: number;
-	completed_batches_24h: number;
-	clean_completed_batches_24h: number;
-	completed_with_issues_batches_24h: number;
-	failed_batches_24h: number;
-	error_work_items_24h: number;
-	missing_work_items_24h: number;
-	avg_wait_ms_24h: number | null;
-	last_batch_finished_at: string | null;
-};
-export type AdminTranslationRuntimeConfigUpdateRequest = {
-	general_worker_concurrency: number;
-	dedicated_worker_concurrency: number;
-};
-export type AdminTranslationRequestListItem = {
-	id: string;
-	status: string;
-	source: string;
-	request_origin: "user" | "system" | string;
-	requested_by: LocalUserId | null;
-	scope_user_id: LocalUserId;
-	producer_ref: string;
-	kind: string;
-	variant: string;
-	entity_id: string;
-	batch_id: string | null;
-	retry_count: number;
-	created_at: string;
-	started_at: string | null;
-	last_attempt_at: string | null;
-	finished_at: string | null;
-	updated_at: string;
-};
-export type AdminTranslationRequestsResponse = {
-	items: AdminTranslationRequestListItem[];
-	page: number;
-	page_size: number;
-	total: number;
-};
-export type AdminTranslationAttemptEvent = {
-	id: number;
-	work_item_id: string;
-	request_id: string | null;
-	batch_id: string | null;
-	scope_user_id: LocalUserId;
-	kind: string;
-	variant: string;
-	entity_id: string;
-	target_lang: string;
-	attempt_no: number;
-	trigger:
-		| "initial"
-		| "manual_retry"
-		| "automatic_recovery"
-		| "system_requeue"
-		| string;
-	event_type:
-		| "attempt_queued"
-		| "attempt_started"
-		| "attempt_completed"
-		| "retry_scheduled"
-		| string;
-	result_status: string | null;
-	error_code: string | null;
-	error_summary: string | null;
-	failure_class: string | null;
-	processing_stage?: string | null;
-	provider_status?: string | null;
-	output_contract_status?: string | null;
-	retry_disposition?: string | null;
-	retry_eligible: boolean;
-	next_retry_at: string | null;
-	llm_call_ids: string[];
-	llm_calls: AdminTranslationLinkedLlmCall[];
-	created_at: string;
-};
-export type AdminTranslationAttemptEventsResponse = {
-	items: AdminTranslationAttemptEvent[];
-	page: number;
-	page_size: number;
-	total: number;
-};
-export type AdminTranslationRequestDetailResponse = {
-	request: AdminTranslationRequestListItem;
-	result: TranslationResultItem & {
-		error_code: string | null;
-		error_summary: string | null;
-		error_detail: string | null;
-	};
-	attempts: AdminTranslationAttemptEvent[];
-};
 export type AdminCollectionTaskSummary = {
 	status: string;
 	display_status: string;
@@ -2490,7 +2240,6 @@ export type AdminCollectionRecordItem = {
 	occurred_at: string | null;
 	detected_at: string | null;
 	generated_at: string | null;
-	translation: AdminCollectionTaskSummary | null;
 	polish: AdminCollectionTaskSummary;
 };
 export type AdminCollectionRecordsResponse = {
@@ -2509,7 +2258,6 @@ export type AdminCollectionActivityCell = {
 	title: string;
 	repository: string | null;
 	source_time: string;
-	translation_status: string | null;
 	polish_status: string;
 	composite_status: AdminCollectionActivityStatus;
 };
@@ -2535,7 +2283,7 @@ export type AdminCollectionActivityResponse = {
 };
 export type AdminCollectionAttempt = {
 	id: string;
-	pipeline: "translation" | "polish";
+	pipeline: "polish";
 	attempt_no: number;
 	trigger: string;
 	status: string;
@@ -2556,56 +2304,6 @@ export type AdminCollectionAttempt = {
 export type AdminCollectionRecordDetail = {
 	record: AdminCollectionRecordItem;
 	attempts: AdminCollectionAttempt[];
-};
-export type AdminTranslationBatchListItem = {
-	id: string;
-	status: string;
-	trigger_reason: string;
-	worker_slot: number;
-	request_count: number;
-	item_count: number;
-	estimated_input_tokens: number;
-	created_at: string;
-	started_at: string | null;
-	finished_at: string | null;
-	updated_at: string;
-	result_summary: {
-		ready: number;
-		error: number;
-		missing: number;
-		disabled: number;
-		queued: number;
-		running: number;
-	};
-	business_outcome: AdminBusinessOutcome;
-};
-export type AdminTranslationBatchesResponse = {
-	items: AdminTranslationBatchListItem[];
-	page: number;
-	page_size: number;
-	total: number;
-};
-export type AdminTranslationLinkedLlmCall = {
-	id: string;
-	status: string;
-	source: string;
-	model: string;
-	scheduler_wait_ms: number;
-	duration_ms: number | null;
-	stage?: string | null;
-	relation_role?: string | null;
-	evidence_availability?: string | null;
-	created_at: string;
-};
-export type AdminTranslationBatchResultItem = TranslationResultItem & {
-	error_code: string | null;
-	error_summary: string | null;
-	error_detail: string | null;
-};
-export type AdminTranslationBatchDetailResponse = {
-	batch: AdminTranslationBatchListItem;
-	items: AdminTranslationBatchResultItem[];
-	llm_calls: AdminTranslationLinkedLlmCall[];
 };
 export async function apiSubmitTranslationRequest(
 	body: TranslationSingleSubmitRequest,
@@ -2670,33 +2368,6 @@ export async function apiResolveTranslationResults(
 		init,
 	);
 }
-export async function apiGetAdminTranslationStatus(): Promise<AdminTranslationStatusResponse> {
-	return apiGet<AdminTranslationStatusResponse>(
-		"/api/admin/jobs/translations/status",
-	);
-}
-export async function apiPatchAdminTranslationRuntimeConfig(
-	body: AdminTranslationRuntimeConfigUpdateRequest,
-): Promise<AdminTranslationStatusResponse> {
-	return apiPatchJson<AdminTranslationStatusResponse>(
-		"/api/admin/jobs/translations/runtime-config",
-		body,
-	);
-}
-export async function apiGetAdminTranslationRequests(
-	params: URLSearchParams,
-): Promise<AdminTranslationRequestsResponse> {
-	return apiGet<AdminTranslationRequestsResponse>(
-		`/api/admin/jobs/translations/requests?${params.toString()}`,
-	);
-}
-export async function apiGetAdminTranslationAttemptEvents(
-	params: URLSearchParams,
-): Promise<AdminTranslationAttemptEventsResponse> {
-	return apiGet<AdminTranslationAttemptEventsResponse>(
-		`/api/admin/jobs/translations/attempt-events?${params.toString()}`,
-	);
-}
 export async function apiGetAdminCollectionRecords(
 	kind: AdminCollectionRecordItem["kind"],
 	params: URLSearchParams,
@@ -2725,85 +2396,4 @@ export async function apiGetAdminCollectionRecordDetail(
 		`/api/admin/jobs/ai-records/${kind}/${encodeURIComponent(id)}`,
 		{ signal },
 	);
-}
-export async function apiGetAdminTranslationRequestDetail(
-	requestId: string,
-): Promise<AdminTranslationRequestDetailResponse> {
-	return apiGet<AdminTranslationRequestDetailResponse>(
-		`/api/admin/jobs/translations/requests/${encodeURIComponent(requestId)}`,
-	);
-}
-export async function apiGetAdminTranslationBatches(
-	params: URLSearchParams,
-): Promise<AdminTranslationBatchesResponse> {
-	return apiGet<AdminTranslationBatchesResponse>(
-		`/api/admin/jobs/translations/batches?${params.toString()}`,
-	);
-}
-export async function apiGetAdminTranslationBatchDetail(
-	batchId: string,
-): Promise<AdminTranslationBatchDetailResponse> {
-	return apiGet<AdminTranslationBatchDetailResponse>(
-		`/api/admin/jobs/translations/batches/${encodeURIComponent(batchId)}`,
-	);
-}
-export async function apiTranslateReleaseDetail(
-	detail: ReleaseDetailResponse,
-): Promise<TranslationRequestResponse> {
-	const originalTitle = detail.name?.trim() || detail.tag_name;
-	const body = detail.body?.trim();
-	const metadata = [detail.repo_full_name, detail.published_at]
-		.filter((value): value is string => Boolean(value?.trim()))
-		.join("\n");
-	const source_blocks: TranslationSourceBlock[] = [
-		{ slot: "title", text: originalTitle },
-		...(body ? [{ slot: "body_markdown" as const, text: body }] : []),
-		...(metadata ? [{ slot: "metadata" as const, text: metadata }] : []),
-	];
-	const requestItem: TranslationRequestItemInput = {
-		producer_ref: `release_detail:${detail.release_id}`,
-		kind: "release_detail",
-		variant: "detail_card",
-		entity_id: detail.release_id,
-		target_lang: "zh-CN",
-		max_wait_ms: 5_000,
-		source_blocks,
-		target_slots: ["title_zh", "body_md"],
-	};
-	return apiSubmitTranslationRequest({
-		mode: "wait",
-		item: requestItem,
-	});
-}
-export async function apiTranslateAnnouncementDetail(
-	detail: AnnouncementDetailResponse,
-): Promise<TranslationRequestResponse> {
-	const originalTitle =
-		detail.title.trim() || `discussion:${detail.discussion_number}`;
-	const body = detail.body?.trim();
-	const metadata = [
-		detail.repo_full_name,
-		`discussion_number=${detail.discussion_number}`,
-	]
-		.filter((value): value is string => Boolean(value?.trim()))
-		.join("\n");
-	const source_blocks: TranslationSourceBlock[] = [
-		{ slot: "title", text: originalTitle },
-		...(body ? [{ slot: "body_markdown" as const, text: body }] : []),
-		...(metadata ? [{ slot: "metadata" as const, text: metadata }] : []),
-	];
-	const requestItem: TranslationRequestItemInput = {
-		producer_ref: `announcement_detail:${detail.discussion_key}`,
-		kind: "announcement_detail",
-		variant: "detail_card",
-		entity_id: detail.discussion_key,
-		target_lang: "zh-CN",
-		max_wait_ms: 5_000,
-		source_blocks,
-		target_slots: ["title_zh", "body_md"],
-	};
-	return apiSubmitTranslationRequest({
-		mode: "wait",
-		item: requestItem,
-	});
 }

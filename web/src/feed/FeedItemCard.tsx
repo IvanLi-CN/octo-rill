@@ -180,7 +180,7 @@ function EmptyPanel(props: {
 function AutoRetryPendingPanel(props: {
 	title: string;
 	description: string;
-	lane: "translated" | "smart";
+	lane: "smart";
 }) {
 	const { title, description, lane } = props;
 	return (
@@ -201,9 +201,6 @@ function AutoRetryPendingPanel(props: {
 
 function displayTitleForLane(item: ReadableFeedItem, lane: FeedLane) {
 	const originalTitle = item.title ?? "(no title)";
-	if (lane === "translated") {
-		return item.translated?.title?.trim() || originalTitle;
-	}
 	if (lane === "smart") {
 		return item.smart?.title?.trim() || originalTitle;
 	}
@@ -255,82 +252,11 @@ function OriginalLane(props: { item: ReadableFeedItem }) {
 			title={isAnnouncement ? "公告暂无可读正文" : "原文暂无可读正文"}
 			description={
 				isAnnouncement
-					? "这条公告没有可直接展示的正文，主人可以切到翻译或润色，或者进入详情页查看。"
-					: "这个 release 没有可直接展示的正文，主人可以切到翻译或润色看看。"
+					? "这条公告没有可直接展示的正文，主人可以切到润色，或者进入详情页查看。"
+					: "这个 release 没有可直接展示的正文，主人可以切到润色看看。"
 			}
 		/>
 	);
-}
-
-function TranslatedLane(props: {
-	item: ReadableFeedItem;
-	onTranslateNow: () => void;
-	isAutoRetrying: boolean;
-}) {
-	const { item, onTranslateNow, isAutoRetrying } = props;
-
-	if (item.translated?.status === "blocked_config") {
-		return (
-			<div className="space-y-3">
-				<p role="status" className="text-sm text-muted-foreground">
-					等待模型配置恢复，恢复后会自动继续
-				</p>
-				{item.translated.summary?.trim() ? (
-					<Markdown content={item.translated.summary} />
-				) : (
-					<OriginalLane item={item} />
-				)}
-			</div>
-		);
-	}
-
-	if (item.translated?.status === "ready" && item.translated.summary?.trim()) {
-		return <Markdown content={item.translated.summary} />;
-	}
-	if (
-		(item.translated?.status === "queued" ||
-			item.translated?.status === "running" ||
-			item.translated?.status === "deferred_provider") &&
-		item.translated.summary?.trim()
-	) {
-		return <Markdown content={item.translated.summary} />;
-	}
-
-	if (item.translated?.status === "disabled") {
-		return (
-			<EmptyPanel
-				title="翻译不可用"
-				description="当前环境没有可用的 AI 翻译能力。"
-			/>
-		);
-	}
-
-	if (item.translated?.status === "error") {
-		if (isAutoRetrying) {
-			return (
-				<AutoRetryPendingPanel
-					title="翻译结果准备中"
-					description="刚发现这条结果还没准备好，正在自动重试，请稍候。"
-					lane="translated"
-				/>
-			);
-		}
-		return (
-			<ErrorStatePanel
-				title="翻译失败"
-				summary={resolveErrorSummary(
-					item.translated,
-					"这次翻译没有成功，可以重新触发一次。",
-				)}
-				detail={resolveErrorDetail(item.translated)}
-				actionLabel="重试翻译"
-				onAction={onTranslateNow}
-				size="compact"
-			/>
-		);
-	}
-
-	return <OriginalLane item={item} />;
 }
 
 function ReleaseReadingContent(props: { reading: ReleaseReading }) {
@@ -507,18 +433,11 @@ function buildAnnouncementTitleHref(
 
 function FeedCardLaneTabs(props: {
 	activeLane: FeedLane;
-	isTranslating: boolean;
 	isSmartGenerating: boolean;
 	size?: "default" | "compact";
 	className?: string;
 }) {
-	const {
-		activeLane,
-		isTranslating,
-		isSmartGenerating,
-		size = "default",
-		className,
-	} = props;
+	const { activeLane, isSmartGenerating, size = "default", className } = props;
 	const compact = size === "compact";
 
 	return (
@@ -532,9 +451,7 @@ function FeedCardLaneTabs(props: {
 			{FEED_LANE_OPTIONS.map((option) => {
 				const Icon = option.icon;
 				const active = option.lane === activeLane;
-				const isLoading =
-					(option.lane === "translated" && isTranslating) ||
-					(option.lane === "smart" && isSmartGenerating);
+				const isLoading = option.lane === "smart" && isSmartGenerating;
 				const loadingClass = isLoading
 					? active
 						? "ring-2 ring-foreground/15 ring-offset-1 ring-offset-background"
@@ -1331,8 +1248,6 @@ type ReleaseCardEmphasis =
 export function ReleaseFeedCard(props: {
 	item: ReadableFeedItem;
 	activeLane: FeedLane;
-	isTranslating: boolean;
-	isTranslationAutoRetrying: boolean;
 	isSmartGenerating: boolean;
 	isSmartAutoRetrying: boolean;
 	isReactionBusy: boolean;
@@ -1350,15 +1265,12 @@ export function ReleaseFeedCard(props: {
 	onTitleActivate?: () => void;
 	emphasis?: ReleaseCardEmphasis;
 	onSelectLane: (lane: FeedLane) => void;
-	onTranslateNow: () => void;
 	onSmartNow: () => void;
 	onToggleReaction: (content: ReactionContent) => void;
 }) {
 	const {
 		item,
 		activeLane,
-		isTranslating,
-		isTranslationAutoRetrying,
 		isSmartGenerating,
 		isSmartAutoRetrying,
 		isReactionBusy,
@@ -1376,7 +1288,6 @@ export function ReleaseFeedCard(props: {
 		onTitleActivate,
 		emphasis = "default",
 		onSelectLane,
-		onTranslateNow,
 		onSmartNow,
 		onToggleReaction,
 	} = props;
@@ -1557,7 +1468,6 @@ export function ReleaseFeedCard(props: {
 								{isVersionOnly || !isArticleSurface ? null : (
 									<FeedCardLaneTabs
 										activeLane={activeLane}
-										isTranslating={isTranslating}
 										isSmartGenerating={isSmartGenerating}
 										size="compact"
 									/>
@@ -1584,7 +1494,6 @@ export function ReleaseFeedCard(props: {
 						{isVersionOnly ? null : (
 							<FeedCardLaneTabs
 								activeLane={activeLane}
-								isTranslating={isTranslating}
 								isSmartGenerating={isSmartGenerating}
 								size={isArticleSurface ? "compact" : "default"}
 							/>
@@ -1757,7 +1666,6 @@ export function ReleaseFeedCard(props: {
 							</div>
 							<FeedCardLaneTabs
 								activeLane={activeLane}
-								isTranslating={isTranslating}
 								isSmartGenerating={isSmartGenerating}
 								size="compact"
 								className="shrink-0 self-center"
@@ -1771,13 +1679,6 @@ export function ReleaseFeedCard(props: {
 						</h1>
 						<TabsContent value="original" className="mt-0">
 							<OriginalLane item={item} />
-						</TabsContent>
-						<TabsContent value="translated" className="mt-0">
-							<TranslatedLane
-								item={item}
-								onTranslateNow={onTranslateNow}
-								isAutoRetrying={isTranslationAutoRetrying}
-							/>
 						</TabsContent>
 						<TabsContent value="smart" className="mt-0">
 							<SmartLane
@@ -1818,13 +1719,6 @@ export function ReleaseFeedCard(props: {
 						<TabsContent value="original" className="mt-0">
 							<OriginalLane item={item} />
 						</TabsContent>
-						<TabsContent value="translated" className="mt-0">
-							<TranslatedLane
-								item={item}
-								onTranslateNow={onTranslateNow}
-								isAutoRetrying={isTranslationAutoRetrying}
-							/>
-						</TabsContent>
 						<TabsContent value="smart" className="mt-0">
 							<SmartLane
 								item={item}
@@ -1846,8 +1740,6 @@ export function FeedItemCard(props: {
 	item: FeedItem;
 	currentViewer?: FeedViewer | null;
 	activeLane: FeedLane;
-	isTranslating: boolean;
-	isTranslationAutoRetrying: boolean;
 	isSmartGenerating: boolean;
 	isSmartAutoRetrying: boolean;
 	isReactionBusy: boolean;
@@ -1856,7 +1748,6 @@ export function FeedItemCard(props: {
 	sourceTab?: DashboardTab | null;
 	currentScope?: DashboardScope | null;
 	onSelectLane: (lane: FeedLane) => void;
-	onTranslateNow: () => void;
 	onSmartNow: () => void;
 	onToggleReaction: (content: ReactionContent) => void;
 }) {

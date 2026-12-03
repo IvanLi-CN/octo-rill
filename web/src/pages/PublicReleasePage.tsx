@@ -25,7 +25,6 @@ import {
 	type PublicReleasePendingResponse,
 	type PublicReleaseResponse,
 	type ReleaseDetailResponse,
-	apiGetPublicRepoReleaseContent,
 	apiGetPublicRepoReleases,
 	apiPostJson,
 } from "@/api";
@@ -1127,34 +1126,6 @@ export function PublicReleasePage(props: {
 		],
 	);
 
-	const hydrateItems = useCallback(
-		(
-			items: Array<Pick<PublicReleaseListItem, "release_id" | "translated">>,
-		) => {
-			setState((current) => {
-				if (current.status !== "list") return current;
-				const translatedById = new Map(
-					items.map((item) => [item.release_id, item.translated]),
-				);
-				return {
-					status: "list",
-					data: {
-						...current.data,
-						items: current.data.items.map((item) =>
-							translatedById.has(item.release_id)
-								? {
-										...item,
-										translated: translatedById.get(item.release_id) ?? null,
-									}
-								: item,
-						),
-					},
-				};
-			});
-		},
-		[],
-	);
-
 	const activateHighlight = useCallback((releaseId: string, index: number) => {
 		setState((current) => {
 			if (current.status !== "list" || !current.data.highlight) return current;
@@ -1385,7 +1356,6 @@ export function PublicReleasePage(props: {
 					loadingGap={loadingGap}
 					highlightSelection={highlight}
 					selectedLane={selectedLane}
-					onHydrateItems={hydrateItems}
 					onActivateHighlight={activateHighlight}
 					reactionControls={reactionControls}
 				/>
@@ -1450,9 +1420,6 @@ type ReleaseTimelineProps = {
 	onLoadMore: () => Promise<void>;
 	onLoadNewer: () => Promise<void>;
 	onLoadGap: (gap: PublicReleaseGap) => Promise<void>;
-	onHydrateItems: (
-		items: Array<Pick<PublicReleaseListItem, "release_id" | "translated">>,
-	) => void;
 	onActivateHighlight: (releaseId: string, index: number) => void;
 };
 
@@ -1464,7 +1431,6 @@ function ReleaseTimeline(props: ReleaseTimelineProps) {
 		useState<HTMLDivElement | null>(null);
 	const [directoryScrollElement, setDirectoryScrollElement] =
 		useState<HTMLDivElement | null>(null);
-	const hydratedTranslatedRef = useRef(new Set<string>());
 	const programmaticUntilRef = useRef(0);
 	const pendingFocusIdRef = useRef<string | null>(null);
 	const pendingDomFocusIdRef = useRef<string | null>(null);
@@ -2019,39 +1985,6 @@ function ReleaseTimeline(props: ReleaseTimelineProps) {
 		focusedReleaseId,
 		props.selectedLane,
 		routeKey,
-		visibleReleaseSignature,
-	]);
-
-	useEffect(() => {
-		if (props.selectedLane !== "translated" || !visibleReleaseSignature) return;
-		const ids = visibleReleaseIds.filter(
-			(id) => !hydratedTranslatedRef.current.has(id),
-		);
-		if (ids.length === 0) return;
-		for (const id of ids) hydratedTranslatedRef.current.add(id);
-		void apiGetPublicRepoReleaseContent({
-			owner: props.owner,
-			repo: props.repo,
-			release_ids: ids.slice(0, 30),
-			content: "translated",
-		})
-			.then((response) =>
-				props.onHydrateItems(
-					response.items.map((item) => ({
-						release_id: item.release_id,
-						translated: item.translated,
-					})),
-				),
-			)
-			.catch(() => {
-				for (const id of ids) hydratedTranslatedRef.current.delete(id);
-			});
-	}, [
-		props.onHydrateItems,
-		props.owner,
-		props.repo,
-		props.selectedLane,
-		visibleReleaseIds,
 		visibleReleaseSignature,
 	]);
 
@@ -2881,14 +2814,10 @@ function _ReleaseList(props: {
 	onLoadMore: () => Promise<void>;
 	onLoadNewer: () => Promise<void>;
 	onLoadGap: (gap: PublicReleaseGap) => Promise<void>;
-	onHydrateItems: (
-		items: Array<Pick<PublicReleaseListItem, "release_id" | "translated">>,
-	) => void;
 	onActivateHighlight: (releaseId: string, index: number) => void;
 }) {
 	const listRef = useRef<HTMLDivElement | null>(null);
 	const focusedHighlightSignatureRef = useRef<string | null>(null);
-	const hydratedTranslatedRef = useRef(new Set<string>());
 
 	type VirtualRow =
 		| { kind: "release"; item: PublicReleaseListItem }
@@ -2922,47 +2851,6 @@ function _ReleaseList(props: {
 	});
 
 	const virtualItems = virtualizer.getVirtualItems();
-	const visibleReleaseIds = virtualItems
-		.map((virtualItem) => rows[virtualItem.index])
-		.filter(
-			(row): row is Extract<VirtualRow, { kind: "release" }> =>
-				row?.kind === "release",
-		)
-		.map((row) => row.item.release_id);
-	const visibleReleaseSignature = visibleReleaseIds.join(",");
-
-	useEffect(() => {
-		if (props.selectedLane !== "translated" || !visibleReleaseSignature) return;
-		const ids = visibleReleaseIds.filter(
-			(id) => !hydratedTranslatedRef.current.has(id),
-		);
-		if (ids.length === 0) return;
-		for (const id of ids) hydratedTranslatedRef.current.add(id);
-		void apiGetPublicRepoReleaseContent({
-			owner: props.owner,
-			repo: props.repo,
-			release_ids: ids.slice(0, 30),
-			content: "translated",
-		})
-			.then((response) =>
-				props.onHydrateItems(
-					response.items.map((item) => ({
-						release_id: item.release_id,
-						translated: item.translated,
-					})),
-				),
-			)
-			.catch(() => {
-				for (const id of ids) hydratedTranslatedRef.current.delete(id);
-			});
-	}, [
-		props.onHydrateItems,
-		props.owner,
-		props.repo,
-		props.selectedLane,
-		visibleReleaseIds,
-		visibleReleaseSignature,
-	]);
 
 	useLayoutEffect(() => {
 		if (!props.highlight || props.items.length === 0) return;
@@ -3344,8 +3232,6 @@ function ReleaseVirtualRow(props: {
 				item={feedItem}
 				activeLane={props.lane}
 				emphasis={emphasis}
-				isTranslating={false}
-				isTranslationAutoRetrying={false}
 				isSmartGenerating={false}
 				isSmartAutoRetrying={false}
 				isReactionBusy={props.reactionControls.busyReleaseIds.has(
@@ -3375,7 +3261,6 @@ function ReleaseVirtualRow(props: {
 				titleSearch={props.titleSearch}
 				onTitleActivate={props.onTitleActivate}
 				onSelectLane={() => undefined}
-				onTranslateNow={() => undefined}
 				onSmartNow={() => undefined}
 				onToggleReaction={(content) =>
 					props.reactionControls.onToggle(props.item.release_id, content)
@@ -3404,7 +3289,6 @@ function publicReleaseToFeedItem(
 		subject_type: null,
 		html_url: item.html_url,
 		unread: null,
-		translated: item.translated,
 		smart: item.smart,
 		reactions,
 	};
@@ -3427,8 +3311,6 @@ function _ReleaseDetail({ detail }: { detail: ReleaseDetailResponse }) {
 			<ReleaseFeedCard
 				item={feedItem}
 				activeLane={selectedLane}
-				isTranslating={false}
-				isTranslationAutoRetrying={false}
 				isSmartGenerating={false}
 				isSmartAutoRetrying={false}
 				isReactionBusy={false}
@@ -3436,7 +3318,6 @@ function _ReleaseDetail({ detail }: { detail: ReleaseDetailResponse }) {
 				showReactions={false}
 				surface="article"
 				onSelectLane={setSelectedLane}
-				onTranslateNow={() => undefined}
 				onSmartNow={() => undefined}
 				onToggleReaction={() => undefined}
 			/>
@@ -3463,7 +3344,6 @@ function publicReleaseDetailToFeedItem(
 		subject_type: null,
 		html_url: detail.html_url,
 		unread: null,
-		translated: detail.translated,
 		smart: detail.smart,
 		reactions: null,
 	};

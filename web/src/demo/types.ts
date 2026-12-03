@@ -9,12 +9,6 @@ import type {
 	AdminRealtimeTaskItem,
 	AdminSubscriptionRunItem,
 	AdminSyncRuntimeConfigResponse,
-	AdminTranslationAttemptEvent,
-	AdminTranslationBatchDetailResponse,
-	AdminTranslationBatchListItem,
-	AdminTranslationRequestDetailResponse,
-	AdminTranslationRequestListItem,
-	AdminTranslationStatusResponse,
 	AdminUserProfileResponse,
 	AdminWebhookPushRuntimeConfigResponse,
 	WebhookPushSettingsResponse,
@@ -56,7 +50,6 @@ export type DemoSceneId =
 	| "admin-dashboard-overview"
 	| "admin-repos-overview"
 	| "admin-jobs-running"
-	| "admin-translation-audit"
 	| "bind-github-pending"
 	| "announcement-detail"
 	| "not-found"
@@ -141,15 +134,6 @@ export type DemoJobsModel = {
 	llmCalls: AdminLlmCallItem[];
 	taskDetails: Record<string, AdminRealtimeTaskDetailResponse>;
 	llmCallDetails: Record<string, AdminLlmCallDetailResponse>;
-	translationStatus: AdminTranslationStatusResponse;
-	translationRequests: AdminTranslationRequestListItem[];
-	translationBatches: AdminTranslationBatchListItem[];
-	translationAttemptEvents: AdminTranslationAttemptEvent[];
-	translationRequestDetails: Record<
-		string,
-		AdminTranslationRequestDetailResponse
-	>;
-	translationBatchDetails: Record<string, AdminTranslationBatchDetailResponse>;
 };
 
 export type DemoModel = {

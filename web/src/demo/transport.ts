@@ -20,7 +20,6 @@ import type {
 	AdminRealtimeTaskDetailResponse,
 	AdminRealtimeTaskItem,
 	AdminSyncRuntimeConfigResponse,
-	AdminTranslationRuntimeConfigUpdateRequest,
 	AdminRepoGovernanceListResponse,
 	AnnouncementDetailResponse,
 	AuthBindContextResponse,
@@ -547,9 +546,6 @@ function buildDemoSearchResponse(
 	const items: SearchResult[] = [];
 	for (const item of model.feed.items) {
 		if (item.kind !== "release" && item.kind !== "announcement") continue;
-		const translated = [item.translated?.title, item.translated?.summary]
-			.filter(Boolean)
-			.join(" ");
 		const smart = [item.smart?.title, item.smart?.summary]
 			.filter(Boolean)
 			.join(" ");
@@ -558,23 +554,18 @@ function buildDemoSearchResponse(
 		const laneMatches = (text: string) =>
 			terms.length > 0 &&
 			terms.every((term) => text.toLocaleLowerCase().includes(term));
-		const matchedLane = laneMatches(smart)
-			? "smart"
-			: laneMatches(translated)
-				? "translated"
-				: "original";
+		const matchedLane = laneMatches(smart) ? "smart" : "original";
 		const matchedLanes = [
 			["original", laneMatches(original)],
-			["translated", laneMatches(translated)],
 			["smart", laneMatches(smart)],
 		]
 			.filter(([, matches]) => matches)
-			.map(([lane]) => lane as "original" | "translated" | "smart");
+			.map(([lane]) => lane as "original" | "smart");
 		items.push({
 			id: item.id,
 			resource_type: item.kind,
 			title: item.title ?? item.id,
-			snippet: [original, translated, smart].filter(Boolean).join(" "),
+			snippet: [original, smart].filter(Boolean).join(" "),
 			repo_full_name: item.repo_full_name,
 			source_time: item.ts,
 			updated_at: item.ts,
@@ -977,7 +968,6 @@ function demoCollectionRecords() {
 				occurred_at: "2026-07-08T09:45:00+08:00",
 				detected_at: null,
 				generated_at: null,
-				translation: notRecorded,
 				polish: notRecorded,
 			},
 			{
@@ -988,7 +978,6 @@ function demoCollectionRecords() {
 				occurred_at: "2026-07-08T09:08:00+08:00",
 				detected_at: "2026-07-08T09:10:00+08:00",
 				generated_at: null,
-				translation: completed,
 				polish: recovered,
 			},
 		],
@@ -1001,7 +990,6 @@ function demoCollectionRecords() {
 				occurred_at: "2026-07-08T08:40:00+08:00",
 				detected_at: "2026-07-08T08:44:00+08:00",
 				generated_at: null,
-				translation: completed,
 				polish: queued,
 			},
 		],
@@ -1014,7 +1002,6 @@ function demoCollectionRecords() {
 				occurred_at: "2026-07-08T08:20:00+08:00",
 				detected_at: "2026-07-08T08:21:00+08:00",
 				generated_at: null,
-				translation: completed,
 				polish: queued,
 			},
 		],
@@ -1027,7 +1014,6 @@ function demoCollectionRecords() {
 				occurred_at: null,
 				detected_at: null,
 				generated_at: "2026-07-08T10:30:00+08:00",
-				translation: null,
 				polish: completed,
 			},
 		],
@@ -1099,10 +1085,9 @@ function demoCollectionActivity(
 			(time - windowStartedAt.getTime()) / (60 * 60 * 1000),
 		);
 		if (bucketIndex < 0 || bucketIndex >= buckets.length) continue;
-		const statuses = [
-			record.translation?.display_status,
-			record.polish.display_status,
-		].filter((status): status is string => status !== undefined);
+		const statuses = [record.polish.display_status].filter(
+			(status): status is string => status !== undefined,
+		);
 		let compositeStatus: AdminCollectionActivityStatus = "neutral";
 		if (statuses.some((status) => ["failed", "missing"].includes(status))) {
 			compositeStatus = "exception";
@@ -1123,7 +1108,6 @@ function demoCollectionActivity(
 			title: record.title,
 			repository: record.repository,
 			source_time: sourceTime,
-			translation_status: record.translation?.display_status ?? null,
 			polish_status: record.polish.display_status,
 			composite_status: compositeStatus,
 		});
@@ -1323,8 +1307,7 @@ function demoSummaryAttemptCount(summary: AdminCollectionTaskSummary | null) {
 }
 
 function demoAttemptCountKnown(item: AdminCollectionRecordItem) {
-	const summaries =
-		item.kind === "brief" ? [item.polish] : [item.translation, item.polish];
+	const summaries = [item.polish];
 	return summaries.every(
 		(summary) =>
 			summary !== null &&
@@ -1335,11 +1318,7 @@ function demoAttemptCountKnown(item: AdminCollectionRecordItem) {
 }
 
 function demoRecordAttemptCount(item: AdminCollectionRecordItem) {
-	if (item.kind === "brief") return demoSummaryAttemptCount(item.polish);
-	return Math.max(
-		demoSummaryAttemptCount(item.translation),
-		demoSummaryAttemptCount(item.polish),
-	);
+	return demoSummaryAttemptCount(item.polish);
 }
 
 function demoCollectionDetail(
@@ -1392,9 +1371,7 @@ function demoCollectionDetail(
 					failure_class: "transient",
 				}
 			: {};
-	const translationStatus = attemptStatus(record.translation);
 	const polishStatus = attemptStatus(record.polish);
-	const translationCount = demoSummaryAttemptCount(record.translation);
 	const polishCount = demoSummaryAttemptCount(record.polish);
 	const attempts: AdminCollectionAttempt[] =
 		kind === "brief"
@@ -1412,19 +1389,6 @@ function demoCollectionDetail(
 					]
 				: []
 			: [
-					...(translationCount > 0
-						? [
-								{
-									id: `${id}:translation:1`,
-									pipeline: "translation" as const,
-									attempt_no: 1,
-									trigger: "initial",
-									status: translationStatus,
-									...common,
-									...attemptError(record.translation),
-								},
-							]
-						: []),
 					...(polishCount > 1
 						? [
 								{
@@ -1928,21 +1892,6 @@ function buildAdminDashboardResponse(
 
 	const statusItems: AdminDashboardResponse["status_breakdown"]["items"] = [
 		{
-			task_type: "translation.generate",
-			task_group: "translation",
-			task_group_label: "翻译",
-			label: "翻译生成",
-			queued: 0,
-			running: 1,
-			succeeded: 1,
-			failed: 0,
-			canceled: 0,
-			business_counts: { ok: 1, partial: 1, failed: 0, disabled: 0 },
-			total: 2,
-			success_rate: 0.5,
-			business_success_rate: 0.5,
-		},
-		{
 			task_type: "sync.releases",
 			task_group: "sync",
 			task_group_label: "同步",
@@ -2010,7 +1959,6 @@ function buildAdminDashboardResponse(
 			queued_tasks: queuedTotal,
 			running_tasks: runningTotal,
 			ongoing_by_task: {
-				translations: 1,
 				sync: 1,
 				briefs: 1,
 				operations: 1,
@@ -2051,10 +1999,6 @@ function buildAdminDashboardResponse(
 				label: "07-02",
 				total_users: totalUsers - 1,
 				active_users: Math.max(1, activeUsers - 1),
-				translations_total: 1,
-				translations_failed: 0,
-				translations_partial: 0,
-				translations_business_failed: 0,
 				sync_total: 0,
 				sync_failed: 0,
 				sync_partial: 0,
@@ -2073,10 +2017,6 @@ function buildAdminDashboardResponse(
 				label: "07-03",
 				total_users: totalUsers,
 				active_users: Math.max(1, activeUsers - 1),
-				translations_total: 1,
-				translations_failed: 0,
-				translations_partial: 1,
-				translations_business_failed: 0,
 				sync_total: 1,
 				sync_failed: 0,
 				sync_partial: 0,
@@ -2095,10 +2035,6 @@ function buildAdminDashboardResponse(
 				label: "07-04",
 				total_users: totalUsers,
 				active_users: activeUsers,
-				translations_total: 2,
-				translations_failed: 0,
-				translations_partial: 1,
-				translations_business_failed: 0,
 				sync_total: 1,
 				sync_failed: 0,
 				sync_partial: 0,
@@ -2117,10 +2053,6 @@ function buildAdminDashboardResponse(
 				label: "07-05",
 				total_users: totalUsers,
 				active_users: activeUsers,
-				translations_total: 1,
-				translations_failed: 0,
-				translations_partial: 0,
-				translations_business_failed: 0,
 				sync_total: 1,
 				sync_failed: 0,
 				sync_partial: 0,
@@ -2139,10 +2071,6 @@ function buildAdminDashboardResponse(
 				label: "07-06",
 				total_users: totalUsers,
 				active_users: activeUsers,
-				translations_total: 2,
-				translations_failed: 0,
-				translations_partial: 1,
-				translations_business_failed: 0,
 				sync_total: 1,
 				sync_failed: 0,
 				sync_partial: 0,
@@ -2161,10 +2089,6 @@ function buildAdminDashboardResponse(
 				label: "07-07",
 				total_users: totalUsers,
 				active_users: activeUsers,
-				translations_total: 1,
-				translations_failed: 0,
-				translations_partial: 0,
-				translations_business_failed: 0,
 				sync_total: 1,
 				sync_failed: 0,
 				sync_partial: 0,
@@ -2183,10 +2107,6 @@ function buildAdminDashboardResponse(
 				label: "07-08",
 				total_users: totalUsers,
 				active_users: activeUsers,
-				translations_total: 2,
-				translations_failed: 0,
-				translations_partial: 1,
-				translations_business_failed: 0,
 				sync_total: 1,
 				sync_failed: 0,
 				sync_partial: 0,
@@ -2758,7 +2678,6 @@ export const demoHandlers = [
 					)
 					.map((item) => ({
 						release_id: item.release_id,
-						translated: item.translated,
 						smart: item.smart,
 					})),
 			});
@@ -3375,55 +3294,6 @@ export const demoHandlers = [
 			return json({ task_id: params.taskId, status: "canceled" });
 		},
 	),
-	http.get("/api/admin/jobs/translations/status", async ({ request }) => {
-		const network = await applyNetworkProfile(request);
-		if (network) return network;
-		return json(currentModel().adminJobs.translationStatus);
-	}),
-	http.patch(
-		"/api/admin/jobs/translations/runtime-config",
-		async ({ request }) => {
-			const network = await applyNetworkProfile(request);
-			if (network) return network;
-			const payload =
-				(await request.json()) as Partial<AdminTranslationRuntimeConfigUpdateRequest>;
-			const access = requireRuntimeAccess();
-			access.updateModel((model) => {
-				const current = model.adminJobs.translationStatus;
-				const general = Math.max(
-					1,
-					Math.floor(
-						payload.general_worker_concurrency ??
-							current.target_general_worker_concurrency,
-					),
-				);
-				const dedicated = Math.max(
-					0,
-					Math.floor(
-						payload.dedicated_worker_concurrency ??
-							current.target_dedicated_worker_concurrency,
-					),
-				);
-				return {
-					...model,
-					adminJobs: {
-						...model.adminJobs,
-						translationStatus: {
-							...current,
-							target_general_worker_concurrency: general,
-							target_dedicated_worker_concurrency: dedicated,
-							target_worker_concurrency: general + dedicated,
-						},
-					},
-				};
-			});
-			access.recordMutation(
-				"Save translation worker settings",
-				"Updated translation worker targets in demo memory only.",
-			);
-			return json(currentModel().adminJobs.translationStatus);
-		},
-	),
 	http.get("/api/admin/jobs/ai-records/:kind", async ({ params, request }) => {
 		const config = scopedAdminJobsConfig(request);
 		const network = await applyNetworkProfile(request, config);
@@ -3453,7 +3323,6 @@ export const demoHandlers = [
 				.split(",")
 				.map((value) => value.trim())
 				.filter(Boolean);
-		const translationStatuses = parseStatuses("translation_status");
 		const polishStatuses = parseStatuses("polish_status");
 		const attemptCountFiltered = attemptMin > 0 || attemptMax !== null;
 		if (!Number.isInteger(attemptMin) || attemptMin < 0 || attemptMin > 10) {
@@ -3478,7 +3347,6 @@ export const demoHandlers = [
 				item.kind === "brief" ? item.generated_at : item.occurred_at;
 			const value = timestamp ? new Date(timestamp).getTime() : Number.NaN;
 			const attemptCount = demoRecordAttemptCount(item);
-			const translationStatus = item.translation?.display_status;
 			const polishStatus = item.polish.display_status;
 			return (
 				(!from ||
@@ -3488,10 +3356,6 @@ export const demoHandlers = [
 				(!attemptCountFiltered || demoAttemptCountKnown(item)) &&
 				attemptCount >= attemptMin &&
 				(attemptMax === null || attemptCount <= attemptMax) &&
-				(kind === "brief" ||
-					translationStatuses.length === 0 ||
-					(translationStatus !== undefined &&
-						translationStatuses.includes(translationStatus))) &&
 				(polishStatuses.length === 0 || polishStatuses.includes(polishStatus))
 			);
 		});
@@ -3546,114 +3410,6 @@ export const demoHandlers = [
 						},
 						{ status: 404 },
 					);
-		},
-	),
-	http.get("/api/admin/jobs/translations/requests", async ({ request }) => {
-		const url = new URL(request.url);
-		const network = await applyNetworkProfile(request);
-		if (network) return network;
-		const status = url.searchParams.get("status") ?? "all";
-		const taskGroup = url.searchParams.get("task_group") ?? "all";
-		const discoveredFrom = url.searchParams.get("discovered_from");
-		const discoveredBefore = url.searchParams.get("discovered_before");
-		const lowerBound = discoveredFrom
-			? new Date(discoveredFrom).getTime()
-			: Number.NaN;
-		const upperBound = discoveredBefore
-			? new Date(discoveredBefore).getTime()
-			: Number.NaN;
-		const items = currentModel().adminJobs.translationRequests.filter(
-			(item) => {
-				if (status !== "all" && item.status !== status) return false;
-				if (taskGroup === "translation" && item.kind === "release_smart")
-					return false;
-				if (taskGroup === "polish" && item.kind !== "release_smart")
-					return false;
-				const discoveredAt = new Date(item.created_at).getTime();
-				return (
-					(Number.isNaN(lowerBound) || discoveredAt >= lowerBound) &&
-					(Number.isNaN(upperBound) || discoveredAt < upperBound)
-				);
-			},
-		);
-		return json(paginateItems(items, url.searchParams));
-	}),
-	http.get(
-		"/api/admin/jobs/translations/requests/:requestId",
-		async ({ params, request }) => {
-			const network = await applyNetworkProfile(request);
-			if (network) return network;
-			const detail =
-				currentModel().adminJobs.translationRequestDetails[
-					String(params.requestId)
-				];
-			if (!detail) {
-				return json(
-					{
-						error: {
-							code: "not_found",
-							message: "Translation request not found.",
-						},
-					},
-					{ status: 404 },
-				);
-			}
-			return json(detail);
-		},
-	),
-	http.get("/api/admin/jobs/translations/batches", async ({ request }) => {
-		const url = new URL(request.url);
-		const network = await applyNetworkProfile(request);
-		if (network) return network;
-		const status = url.searchParams.get("status") ?? "all";
-		const items = currentModel().adminJobs.translationBatches.filter(
-			(item) => status === "all" || item.status === status,
-		);
-		return json(paginateItems(items, url.searchParams));
-	}),
-	http.get(
-		"/api/admin/jobs/translations/batches/:batchId",
-		async ({ params, request }) => {
-			const network = await applyNetworkProfile(request);
-			if (network) return network;
-			const detail =
-				currentModel().adminJobs.translationBatchDetails[
-					String(params.batchId)
-				];
-			if (!detail) {
-				return json(
-					{
-						error: {
-							code: "not_found",
-							message: "Translation batch not found.",
-						},
-					},
-					{ status: 404 },
-				);
-			}
-			return json(detail);
-		},
-	),
-	http.get(
-		"/api/admin/jobs/translations/attempt-events",
-		async ({ request }) => {
-			const url = new URL(request.url);
-			const network = await applyNetworkProfile(request);
-			if (network) return network;
-			const entityId = url.searchParams.get("entity_id");
-			const requestId = url.searchParams.get("request_id");
-			const workItemId = url.searchParams.get("work_item_id");
-			const kind = url.searchParams.get("kind");
-			const variant = url.searchParams.get("variant");
-			const items = currentModel().adminJobs.translationAttemptEvents.filter(
-				(item) =>
-					(!entityId || item.entity_id === entityId) &&
-					(!requestId || item.request_id === requestId) &&
-					(!workItemId || item.work_item_id === workItemId) &&
-					(!kind || item.kind === kind) &&
-					(!variant || item.variant === variant),
-			);
-			return json(paginateItems(items, url.searchParams));
 		},
 	),
 	http.get(
@@ -4145,7 +3901,7 @@ function resolveFrames(url: string): DemoEventFrame[] {
 						? "llm.call"
 						: frame.type === "scheduler"
 							? "llm.scheduler"
-							: "translation.event",
+							: "job.event",
 		}));
 	}
 

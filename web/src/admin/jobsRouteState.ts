@@ -4,10 +4,7 @@ export type AdminJobsPrimaryTab =
 	| "user_sync"
 	| "subscriptions"
 	| "llm"
-	| "translations"
 	| "ai_records";
-
-export type TranslationViewTab = "queue" | "history";
 
 export type LlmCallRouteStatus =
 	| "all"
@@ -51,7 +48,6 @@ export type AiRecordRouteFilters = {
 	preset: AiRecordTimePreset;
 	from: string;
 	before: string;
-	translationStatus: AiRecordStatus[];
 	polishStatus: AiRecordStatus[];
 	attemptMin: number;
 	attemptMax: number | null;
@@ -62,7 +58,6 @@ export const DEFAULT_AI_RECORD_ROUTE_FILTERS: AiRecordRouteFilters = {
 	preset: "24h",
 	from: "",
 	before: "",
-	translationStatus: [],
 	polishStatus: [],
 	attemptMin: 0,
 	attemptMax: null,
@@ -70,7 +65,6 @@ export const DEFAULT_AI_RECORD_ROUTE_FILTERS: AiRecordRouteFilters = {
 
 export type AdminJobsSearchInput = {
 	from?: string;
-	view?: string;
 	llm_status?: string;
 	llm_model?: string;
 	llm_source?: string;
@@ -89,7 +83,6 @@ export type AdminJobsSearchInput = {
 	ai_preset?: string;
 	ai_from?: string;
 	ai_before?: string;
-	ai_translation_status?: string;
 	ai_polish_status?: string;
 	ai_attempt_min?: string;
 	ai_attempt_max?: string;
@@ -109,7 +102,6 @@ export type AiRecordDetailRoute = {
 
 export type AdminJobsRouteState = {
 	primaryTab: AdminJobsPrimaryTab;
-	translationView: TranslationViewTab;
 	taskDrawerRoute: TaskDrawerRoute | null;
 	drawerFromTab: AdminJobsPrimaryTab | null;
 	subscriptionDetailTaskId?: string | null;
@@ -123,14 +115,12 @@ export const ADMIN_JOBS_SCHEDULED_PATH = `${ADMIN_JOBS_BASE_PATH}/scheduled`;
 export const ADMIN_JOBS_USER_SYNC_PATH = `${ADMIN_JOBS_BASE_PATH}/user-sync`;
 export const ADMIN_JOBS_SUBSCRIPTIONS_PATH = `${ADMIN_JOBS_BASE_PATH}/subscriptions`;
 export const ADMIN_JOBS_LLM_PATH = `${ADMIN_JOBS_BASE_PATH}/llm`;
-export const ADMIN_JOBS_TRANSLATIONS_PATH = `${ADMIN_JOBS_BASE_PATH}/translations`;
 export const ADMIN_JOBS_AI_RECORDS_PATH = `${ADMIN_JOBS_BASE_PATH}/ai-records`;
 export const ADMIN_SUBSCRIPTION_SETTINGS_AUTO_OPEN_SESSION_KEY =
 	"admin.jobs.subscription-settings.auto-open";
 
 const ADMIN_JOBS_ROUTE_QUERY_KEYS = [
 	"from",
-	"view",
 	"llm_status",
 	"llm_model",
 	"llm_source",
@@ -148,7 +138,6 @@ const ADMIN_JOBS_ROUTE_QUERY_KEYS = [
 	"ai_preset",
 	"ai_from",
 	"ai_before",
-	"ai_translation_status",
 	"ai_polish_status",
 	"ai_attempt_min",
 	"ai_attempt_max",
@@ -173,7 +162,6 @@ function isPrimaryTab(
 		value === "user_sync" ||
 		value === "subscriptions" ||
 		value === "llm" ||
-		value === "translations" ||
 		value === "ai_records"
 	);
 }
@@ -222,7 +210,6 @@ export function parseAiRecordRouteFilters(
 		| "ai_preset"
 		| "ai_from"
 		| "ai_before"
-		| "ai_translation_status"
 		| "ai_polish_status"
 		| "ai_attempt_min"
 		| "ai_attempt_max"
@@ -253,7 +240,6 @@ export function parseAiRecordRouteFilters(
 		preset,
 		from: search.ai_from ?? "",
 		before: search.ai_before ?? "",
-		translationStatus: parseAiRecordStatuses(search.ai_translation_status),
 		polishStatus: parseAiRecordStatuses(search.ai_polish_status),
 		attemptMin,
 		attemptMax:
@@ -269,7 +255,6 @@ export function aiRecordRouteFiltersToSearch(
 		ai_preset: filters.preset === "24h" ? undefined : filters.preset,
 		ai_from: filters.from || undefined,
 		ai_before: filters.before || undefined,
-		ai_translation_status: filters.translationStatus.join(",") || undefined,
 		ai_polish_status: filters.polishStatus.join(",") || undefined,
 		ai_attempt_min:
 			filters.attemptMin > 0 ? String(filters.attemptMin) : undefined,
@@ -342,16 +327,6 @@ export function llmCallRouteFiltersToSearch(
 	};
 }
 
-export function parseTranslationView(
-	value: string | URLSearchParams | null | undefined,
-): TranslationViewTab {
-	if (value instanceof URLSearchParams) {
-		return value.get("view") === "history" ? "history" : "queue";
-	}
-
-	return value === "history" ? "history" : "queue";
-}
-
 export function buildAdminJobsBasePath(primaryTab: AdminJobsPrimaryTab) {
 	switch (primaryTab) {
 		case "scheduled":
@@ -362,8 +337,6 @@ export function buildAdminJobsBasePath(primaryTab: AdminJobsPrimaryTab) {
 			return ADMIN_JOBS_SUBSCRIPTIONS_PATH;
 		case "llm":
 			return ADMIN_JOBS_LLM_PATH;
-		case "translations":
-			return ADMIN_JOBS_TRANSLATIONS_PATH;
 		case "ai_records":
 			return ADMIN_JOBS_AI_RECORDS_PATH;
 		default:
@@ -436,14 +409,11 @@ export function parseAdminJobsRoute(
 		llm_time_from: searchParams.get("llm_time_from") ?? undefined,
 		llm_time_to: searchParams.get("llm_time_to") ?? undefined,
 	});
-	const translationView = parseTranslationView(searchParams);
 	const parsedAiRecordFilters = parseAiRecordRouteFilters({
 		ai_kind: searchParams.get("ai_kind") ?? undefined,
 		ai_preset: searchParams.get("ai_preset") ?? undefined,
 		ai_from: searchParams.get("ai_from") ?? undefined,
 		ai_before: searchParams.get("ai_before") ?? undefined,
-		ai_translation_status:
-			searchParams.get("ai_translation_status") ?? undefined,
 		ai_polish_status: searchParams.get("ai_polish_status") ?? undefined,
 		ai_attempt_min: searchParams.get("ai_attempt_min") ?? undefined,
 		ai_attempt_max: searchParams.get("ai_attempt_max") ?? undefined,
@@ -462,7 +432,6 @@ export function parseAdminJobsRoute(
 	if (taskDrawerRoute) {
 		return {
 			primaryTab: drawerFromTab ?? "realtime",
-			translationView,
 			taskDrawerRoute,
 			drawerFromTab,
 			subscriptionDetailTaskId: null,
@@ -473,7 +442,6 @@ export function parseAdminJobsRoute(
 	if (aiRecordDetailRoute) {
 		return {
 			primaryTab: "ai_records",
-			translationView,
 			taskDrawerRoute: null,
 			drawerFromTab: null,
 			subscriptionDetailTaskId: null,
@@ -490,7 +458,6 @@ export function parseAdminJobsRoute(
 	if (subscriptionDetailMatch) {
 		return {
 			primaryTab: "subscriptions",
-			translationView,
 			taskDrawerRoute: null,
 			drawerFromTab: null,
 			subscriptionDetailTaskId: decodeURIComponent(
@@ -510,15 +477,12 @@ export function parseAdminJobsRoute(
 		primaryTab = "subscriptions";
 	} else if (normalizedPath === ADMIN_JOBS_LLM_PATH) {
 		primaryTab = "llm";
-	} else if (normalizedPath === ADMIN_JOBS_TRANSLATIONS_PATH) {
-		primaryTab = "translations";
 	} else if (normalizedPath === ADMIN_JOBS_AI_RECORDS_PATH) {
 		primaryTab = "ai_records";
 	}
 
 	return {
 		primaryTab,
-		translationView,
 		taskDrawerRoute: null,
 		drawerFromTab: null,
 		subscriptionDetailTaskId: null,
@@ -556,12 +520,7 @@ export function buildAdminJobsRouteUrl(
 	if (route.taskDrawerRoute) {
 		if (route.drawerFromTab) {
 			searchParams.set("from", route.drawerFromTab);
-			if (route.drawerFromTab === "translations") {
-				searchParams.set("view", route.translationView);
-			}
 		}
-	} else if (route.primaryTab === "translations") {
-		searchParams.set("view", route.translationView);
 	} else if (route.primaryTab === "llm") {
 		const filters = llmCallRouteFiltersToSearch(
 			route.llmCallFilters ?? parseLlmCallRouteFilters({}),
@@ -599,7 +558,6 @@ export function buildAdminJobsRouteState(input: {
 	aiRecordAttemptId?: string;
 	aiRecordLlmCallId?: string;
 }): AdminJobsRouteState {
-	const translationView = parseTranslationView(input.search.view);
 	const drawerFromTab = isPrimaryTab(input.search.from)
 		? input.search.from
 		: null;
@@ -609,7 +567,6 @@ export function buildAdminJobsRouteState(input: {
 	if (input.taskId) {
 		return {
 			primaryTab: drawerFromTab ?? "realtime",
-			translationView,
 			taskDrawerRoute: {
 				taskId: input.taskId,
 				llmCallId: input.llmCallId ?? null,
@@ -623,7 +580,6 @@ export function buildAdminJobsRouteState(input: {
 	if (input.aiRecordKind && input.aiRecordId) {
 		return {
 			primaryTab: "ai_records",
-			translationView,
 			taskDrawerRoute: null,
 			drawerFromTab: null,
 			subscriptionDetailTaskId: null,
@@ -642,7 +598,6 @@ export function buildAdminJobsRouteState(input: {
 		primaryTab: input.subscriptionDetailTaskId
 			? "subscriptions"
 			: input.primaryTab,
-		translationView,
 		taskDrawerRoute: null,
 		drawerFromTab: null,
 		subscriptionDetailTaskId: input.subscriptionDetailTaskId ?? null,
@@ -654,7 +609,6 @@ export function buildAdminJobsRouteState(input: {
 export function validateAdminJobsSearch(search: Record<string, unknown>) {
 	return {
 		from: typeof search.from === "string" ? search.from : undefined,
-		view: typeof search.view === "string" ? search.view : undefined,
 		llm_status:
 			typeof search.llm_status === "string" ? search.llm_status : undefined,
 		llm_model:
@@ -700,10 +654,6 @@ export function validateAdminJobsSearch(search: Record<string, unknown>) {
 		ai_from: typeof search.ai_from === "string" ? search.ai_from : undefined,
 		ai_before:
 			typeof search.ai_before === "string" ? search.ai_before : undefined,
-		ai_translation_status:
-			typeof search.ai_translation_status === "string"
-				? search.ai_translation_status
-				: undefined,
 		ai_polish_status:
 			typeof search.ai_polish_status === "string"
 				? search.ai_polish_status

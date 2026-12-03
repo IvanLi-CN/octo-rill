@@ -6,18 +6,10 @@ import {
 	CircleHelp,
 	LayoutGrid,
 	Plus,
-	Search,
 	Settings2,
 	Trash2,
 } from "lucide-react";
-import {
-	type FormEvent,
-	useCallback,
-	useEffect,
-	useMemo,
-	useRef,
-	useState,
-} from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { TaskTypeDetailSection } from "@/admin/TaskTypeDetailSection";
 import { AiOperationsRecordsSection } from "@/admin/AiOperationsRecordsSection";
@@ -29,7 +21,6 @@ import {
 	type LlmCallDrilldown,
 } from "@/admin/LlmCallContextMenu";
 import { LlmCallFilters, type LlmStatusFilter } from "@/admin/LlmCallFilters";
-import { TranslationWorkerBoard } from "@/admin/TranslationWorkerBoard";
 import {
 	ADMIN_JOBS_BASE_PATH,
 	ADMIN_SUBSCRIPTION_SETTINGS_AUTO_OPEN_SESSION_KEY,
@@ -40,7 +31,6 @@ import {
 	type AdminJobsPrimaryTab,
 	type AdminJobsRouteState,
 	type LlmCallRouteFilters,
-	type TranslationViewTab,
 } from "@/admin/jobsRouteState";
 import {
 	type AdminLlmCallDetailResponse,
@@ -55,13 +45,6 @@ import {
 	type AdminRealtimeTaskItem,
 	type AdminSubscriptionRunItem,
 	type AdminTaskEventItem,
-	type AdminTranslationBatchDetailResponse,
-	type AdminTranslationStreamEvent,
-	type AdminTranslationAttemptEvent,
-	type AdminTranslationBatchListItem,
-	type AdminTranslationRequestDetailResponse,
-	type AdminTranslationRequestListItem,
-	type AdminTranslationStatusResponse,
 	type AdminSyncRuntimeConfigResponse,
 	type AdminWebhookPushRuntimeConfigResponse,
 	type AdminSyncSubscriptionsDiagnostics,
@@ -82,17 +65,10 @@ import {
 	apiTriggerAdminPlanTask,
 	type AdminPlanTaskType,
 	apiGetAdminSubscriptionRuns,
-	apiGetAdminTranslationBatchDetail,
-	apiGetAdminTranslationBatches,
-	apiGetAdminTranslationAttemptEvents,
-	apiGetAdminTranslationRequestDetail,
-	apiGetAdminTranslationRequests,
-	apiGetAdminTranslationStatus,
 	apiOpenAdminJobsEventsStream,
 	apiPatchAdminLlmRuntimeConfig,
 	apiPatchAdminSyncRuntimeConfig,
 	apiPatchAdminWebhookPushRuntimeConfig,
-	apiPatchAdminTranslationRuntimeConfig,
 	apiRetryAdminRealtimeTask,
 } from "@/api";
 import { PlanTaskColumn } from "./PlanTaskColumn";
@@ -130,14 +106,6 @@ import {
 	SheetTrigger,
 } from "@/components/ui/sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import {
-	Table,
-	TableBody,
-	TableCell,
-	TableHead,
-	TableHeader,
-	TableRow,
-} from "@/components/ui/table";
 import {
 	Tooltip,
 	TooltipContent,
@@ -394,19 +362,6 @@ function createLlmModelInputRow(value = ""): LlmModelInputRow {
 		id: `llm-model-row-${llmModelInputIdCounter}`,
 		value,
 	};
-}
-
-function formatTranslationWorkerBoardDescription(
-	generalWorkerConcurrency: number | null | undefined,
-	dedicatedWorkerConcurrency: number | null | undefined,
-) {
-	if (
-		typeof generalWorkerConcurrency !== "number" ||
-		typeof dedicatedWorkerConcurrency !== "number"
-	) {
-		return "当前展示翻译工作者的实时槽位状态。";
-	}
-	return `目标配置为 ${generalWorkerConcurrency} 个通用 worker 与 ${dedicatedWorkerConcurrency} 个用户专用 worker；下方展示实时槽位状态。`;
 }
 
 function localInputToUtc(value: string) {
@@ -1122,39 +1077,6 @@ function CardListSkeleton(props: { count?: number; itemClassName?: string }) {
 	);
 }
 
-function TranslationTableSkeleton() {
-	return (
-		<div className="rounded-lg border">
-			<div className="grid grid-cols-[18%_16%_10%_17%_13%_13%_11%_88px] gap-0 border-b bg-muted/35 px-3 py-3">
-				{Array.from({ length: 8 }, (_, index) => (
-					<div
-						key={`translation-table-head-skeleton-${index + 1}`}
-						className="h-4 animate-pulse rounded-full bg-muted"
-					/>
-				))}
-			</div>
-			<div className="space-y-0">
-				{Array.from({ length: 4 }, (_, rowIndex) => (
-					<div
-						key={`translation-table-row-skeleton-${rowIndex + 1}`}
-						className="grid grid-cols-[18%_16%_10%_17%_13%_13%_11%_88px] gap-3 border-b px-3 py-4 last:border-b-0"
-					>
-						{Array.from({ length: 8 }, (_, cellIndex) => (
-							<div
-								key={`translation-table-cell-skeleton-${rowIndex + 1}-${cellIndex + 1}`}
-								className="space-y-2"
-							>
-								<div className="h-4 animate-pulse rounded-full bg-muted" />
-								<div className="h-3 w-4/5 animate-pulse rounded-full bg-muted/80" />
-							</div>
-						))}
-					</div>
-				))}
-			</div>
-		</div>
-	);
-}
-
 /** Server labels cover runtime and imported types; unknown types stay raw. */
 function taskLabel(task: { task_type: string; label?: string | null }) {
 	return task.label ?? task.task_type;
@@ -1551,1977 +1473,6 @@ function shouldReuseInitialListRequest(
 		!hasLoadedOnce &&
 		initialRequestInFlight &&
 		activeRequestKey === nextRequestKey
-	);
-}
-
-type TranslationStatusFilter =
-	| "all"
-	| "queued"
-	| "running"
-	| "completed"
-	| "failed";
-
-type TranslationDrawerState =
-	| { kind: "request"; id: string }
-	| { kind: "batch"; id: string }
-	| { kind: "worker"; id: string }
-	| null;
-
-const TRANSLATION_STATUS_FILTER_OPTIONS: Array<{
-	value: TranslationStatusFilter;
-	label: string;
-}> = [
-	{ value: "all", label: "状态：全部" },
-	{ value: "queued", label: "状态：排队" },
-	{ value: "running", label: "状态：运行中" },
-	{ value: "completed", label: "状态：已完成" },
-	{ value: "failed", label: "状态：失败" },
-];
-
-function translationRunStatusLabel(status: string) {
-	switch (status) {
-		case "completed":
-			return "已完成";
-		case "queued":
-			return "排队中";
-		case "running":
-			return "运行中";
-		case "failed":
-			return "失败";
-		default:
-			return status;
-	}
-}
-
-function translationItemStatusLabel(status: string) {
-	switch (status) {
-		case "ready":
-			return "就绪";
-		case "disabled":
-			return "已禁用";
-		case "missing":
-			return "缺失";
-		case "error":
-			return "错误";
-		case "queued":
-			return "排队中";
-		case "running":
-			return "处理中";
-		default:
-			return status;
-	}
-}
-
-function translationRunTone(status: string): TaskStatusTone {
-	switch (status) {
-		case "completed":
-			return taskStatusTone("succeeded");
-		case "error":
-			return taskStatusTone("failed");
-		case "idle":
-			return taskStatusTone("canceled");
-		default:
-			return taskStatusTone(status);
-	}
-}
-
-function translationBusinessOutcomeTone(code: string): BadgeTone {
-	switch (code) {
-		case "ok":
-			return taskStatusTone("succeeded");
-		case "partial":
-			return taskStatusTone("canceled");
-		case "failed":
-			return taskStatusTone("failed");
-		case "disabled":
-			return {
-				badgeClass:
-					"border-slate-300 bg-slate-100/90 text-slate-900 dark:border-slate-500/60 dark:bg-slate-500/20 dark:text-slate-100",
-				dotClass: "bg-slate-500",
-			};
-		default:
-			return {
-				badgeClass:
-					"border-border bg-muted/60 text-foreground dark:border-border dark:bg-muted/50 dark:text-foreground",
-				dotClass: "bg-muted-foreground",
-			};
-	}
-}
-
-function translationBatchResultSummaryText(
-	summary:
-		| AdminTranslationBatchListItem["result_summary"]
-		| AdminTranslationBatchDetailResponse["batch"]["result_summary"],
-) {
-	const segments = [
-		{ label: "就绪", count: summary.ready },
-		{ label: "错误", count: summary.error },
-		{ label: "缺失", count: summary.missing },
-		{ label: "禁用", count: summary.disabled },
-		{ label: "排队", count: summary.queued },
-		{ label: "运行中", count: summary.running },
-	]
-		.filter((item) => item.count > 0)
-		.map((item) => `${item.label} ${formatCount(item.count)}`);
-	return segments.length > 0 ? segments.join(" · ") : "暂无条目汇总";
-}
-
-function translationItemTone(status: string): BadgeTone {
-	switch (status) {
-		case "ready":
-			return taskStatusTone("succeeded");
-		case "disabled":
-			return taskStatusTone("canceled");
-		case "missing":
-			return taskStatusTone("queued");
-		case "error":
-			return taskStatusTone("failed");
-		case "queued":
-			return taskStatusTone("queued");
-		case "running":
-			return taskStatusTone("running");
-		default:
-			return taskStatusTone(status);
-	}
-}
-
-function translationResultBadge(status: string, runStatus?: string) {
-	if (status === "queued" && runStatus === "running") {
-		return {
-			label: "处理中",
-			tone: taskStatusTone("running"),
-		};
-	}
-
-	return {
-		label: translationItemStatusLabel(status),
-		tone: translationItemTone(status),
-	};
-}
-
-function translationRequestOriginLabel(origin: string) {
-	switch (origin) {
-		case "user":
-			return "用户";
-		case "system":
-			return "系统";
-		default:
-			return origin || "-";
-	}
-}
-
-function translationAttemptTriggerLabel(trigger: string) {
-	switch (trigger) {
-		case "initial":
-			return "首次";
-		case "manual_retry":
-			return "手动重试";
-		case "automatic_recovery":
-			return "自动重试";
-		case "system_requeue":
-			return "系统重排";
-		default:
-			return trigger || "-";
-	}
-}
-
-function translationAttemptEventLabel(eventType: string) {
-	switch (eventType) {
-		case "attempt_queued":
-			return "已入队";
-		case "attempt_started":
-			return "已开始";
-		case "attempt_completed":
-			return "已完成";
-		case "retry_scheduled":
-			return "已安排重试";
-		default:
-			return eventType || "-";
-	}
-}
-
-function translationAttemptEventTone(eventType: string): BadgeTone {
-	switch (eventType) {
-		case "attempt_queued":
-		case "retry_scheduled":
-			return taskStatusTone("queued");
-		case "attempt_started":
-			return taskStatusTone("running");
-		default:
-			return {
-				badgeClass:
-					"border-border bg-muted/60 text-foreground dark:border-border dark:bg-muted/50 dark:text-foreground",
-				dotClass: "bg-muted-foreground",
-			};
-	}
-}
-
-function translationAttemptResultLabel(event: AdminTranslationAttemptEvent) {
-	if (event.result_status) {
-		return translationItemStatusLabel(event.result_status);
-	}
-	return event.retry_eligible ? "可重试" : "-";
-}
-
-function translationAttemptResultTone(
-	event: AdminTranslationAttemptEvent,
-): BadgeTone {
-	if (event.result_status) {
-		return translationItemTone(event.result_status);
-	}
-	if (event.retry_eligible) {
-		return taskStatusTone("queued");
-	}
-	return {
-		badgeClass:
-			"border-border bg-muted/60 text-foreground dark:border-border dark:bg-muted/50 dark:text-foreground",
-		dotClass: "bg-muted-foreground",
-	};
-}
-
-function translationWorkerKindLabel(kind: string) {
-	switch (kind) {
-		case "general":
-			return "通用";
-		case "user_dedicated":
-			return "用户专用";
-		default:
-			return kind || "-";
-	}
-}
-
-function translationWorkerSlotLabel(workerSlot: number | null | undefined) {
-	if (typeof workerSlot !== "number") return "-";
-	if (workerSlot <= 0) return "历史";
-	return `W${workerSlot}`;
-}
-
-function translationErrorSummaryText(error: {
-	error_summary?: string | null;
-	error?: string | null;
-	error_text?: string | null;
-}) {
-	return error.error_summary ?? error.error ?? error.error_text ?? null;
-}
-
-function translationErrorDetailText(error: {
-	error_detail?: string | null;
-	error_text?: string | null;
-	error?: string | null;
-}) {
-	const detail = error.error_detail ?? error.error_text ?? null;
-	const summary = translationErrorSummaryText(error);
-	if (!detail || detail === summary) return null;
-	return detail;
-}
-
-function TranslationSchedulerSection(props: {
-	viewTab: TranslationViewTab;
-	onViewTabChange: (nextValue: TranslationViewTab) => void;
-	refreshNonce: number;
-	onOpenLlmCallDetail: (callId: string) => void;
-}) {
-	const { refreshNonce, onOpenLlmCallDetail, onViewTabChange, viewTab } = props;
-	const [status, setStatus] = useState<AdminTranslationStatusResponse | null>(
-		null,
-	);
-	const [statusLoading, setStatusLoading] = useState(false);
-	const [requestStatusFilter, setRequestStatusFilter] =
-		useState<TranslationStatusFilter>("all");
-	const [requests, setRequests] = useState<AdminTranslationRequestListItem[]>(
-		[],
-	);
-	const [requestTotal, setRequestTotal] = useState(0);
-	const [requestPage, setRequestPage] = useState(1);
-	const [requestLoadPhase, setRequestLoadPhase] =
-		useState<ListLoadPhase>("idle");
-	const [batchStatusFilter, setBatchStatusFilter] =
-		useState<TranslationStatusFilter>("all");
-	const [batches, setBatches] = useState<AdminTranslationBatchListItem[]>([]);
-	const [batchTotal, setBatchTotal] = useState(0);
-	const [batchPage, setBatchPage] = useState(1);
-	const [batchLoadPhase, setBatchLoadPhase] = useState<ListLoadPhase>("idle");
-	const [auditEntityIdInput, setAuditEntityIdInput] = useState("");
-	const [auditEntityId, setAuditEntityId] = useState("");
-	const [auditEvents, setAuditEvents] = useState<
-		AdminTranslationAttemptEvent[]
-	>([]);
-	const [auditTotal, setAuditTotal] = useState(0);
-	const [auditPage, setAuditPage] = useState(1);
-	const [auditLoadPhase, setAuditLoadPhase] = useState<ListLoadPhase>("idle");
-	const [auditError, setAuditError] = useState<string | null>(null);
-	const [drawer, setDrawer] = useState<TranslationDrawerState>(null);
-	const [requestDetail, setRequestDetail] =
-		useState<AdminTranslationRequestDetailResponse | null>(null);
-	const [batchDetail, setBatchDetail] =
-		useState<AdminTranslationBatchDetailResponse | null>(null);
-	const [drawerLoading, setDrawerLoading] = useState(false);
-	const [listError, setListError] = useState<string | null>(null);
-	const [detailError, setDetailError] = useState<string | null>(null);
-	const [settingsDialogOpen, setSettingsDialogOpen] = useState(false);
-	const [generalWorkerInput, setGeneralWorkerInput] = useState("");
-	const [dedicatedWorkerInput, setDedicatedWorkerInput] = useState("");
-	const [settingsSaveError, setSettingsSaveError] = useState<string | null>(
-		null,
-	);
-	const [settingsSaving, setSettingsSaving] = useState(false);
-	const requestLoadedRef = useRef(false);
-	const batchLoadedRef = useRef(false);
-	const auditRequestIdRef = useRef(0);
-	const requestTotalPages = useMemo(
-		() => Math.max(1, Math.ceil(requestTotal / TASK_PAGE_SIZE)),
-		[requestTotal],
-	);
-	const batchTotalPages = useMemo(
-		() => Math.max(1, Math.ceil(batchTotal / TASK_PAGE_SIZE)),
-		[batchTotal],
-	);
-	const auditTotalPages = useMemo(
-		() => Math.max(1, Math.ceil(auditTotal / TASK_PAGE_SIZE)),
-		[auditTotal],
-	);
-	const requestListSurface = useListSurfaceState({
-		loading: requestLoadPhase !== "idle",
-		hasData: requests.length > 0,
-		hasError: listError !== null,
-	});
-	const batchListSurface = useListSurfaceState({
-		loading: batchLoadPhase !== "idle",
-		hasData: batches.length > 0,
-		hasError: listError !== null,
-	});
-	const auditListSurface = useListSurfaceState({
-		loading: auditLoadPhase !== "idle",
-		hasData: auditEvents.length > 0,
-		hasError: auditError !== null,
-	});
-	const selectedWorker = useMemo(() => {
-		if (drawer?.kind !== "worker") {
-			return null;
-		}
-		return (
-			status?.workers.find((worker) => worker.worker_id === drawer.id) ?? null
-		);
-	}, [drawer, status]);
-	const workerBoardDescription = useMemo(
-		() =>
-			formatTranslationWorkerBoardDescription(
-				status?.target_general_worker_concurrency,
-				status?.target_dedicated_worker_concurrency,
-			),
-		[status],
-	);
-
-	useEffect(() => {
-		if (drawer?.kind !== "worker") {
-			return;
-		}
-		if (!status || selectedWorker) {
-			return;
-		}
-		setDrawer(null);
-	}, [drawer, selectedWorker, status]);
-
-	const loadStatus = useCallback(async () => {
-		setStatusLoading(true);
-		try {
-			setStatus(await apiGetAdminTranslationStatus());
-		} finally {
-			setStatusLoading(false);
-		}
-	}, []);
-
-	const loadRequests = useCallback(
-		async (background = false) => {
-			setRequestLoadPhase(
-				resolveListLoadPhase(requestLoadedRef.current, { background }),
-			);
-			try {
-				const params = new URLSearchParams();
-				if (requestStatusFilter !== "all") {
-					params.set("status", requestStatusFilter);
-				}
-				params.set("page", String(requestPage));
-				params.set("page_size", String(TASK_PAGE_SIZE));
-				const res = await apiGetAdminTranslationRequests(params);
-				setRequests(res.items);
-				setRequestTotal(res.total);
-				requestLoadedRef.current = true;
-			} finally {
-				setRequestLoadPhase("idle");
-			}
-		},
-		[requestPage, requestStatusFilter],
-	);
-
-	const loadBatches = useCallback(
-		async (background = false) => {
-			setBatchLoadPhase(
-				resolveListLoadPhase(batchLoadedRef.current, { background }),
-			);
-			try {
-				const params = new URLSearchParams();
-				if (batchStatusFilter !== "all") {
-					params.set("status", batchStatusFilter);
-				}
-				params.set("page", String(batchPage));
-				params.set("page_size", String(TASK_PAGE_SIZE));
-				const res = await apiGetAdminTranslationBatches(params);
-				setBatches(res.items);
-				setBatchTotal(res.total);
-				batchLoadedRef.current = true;
-			} finally {
-				setBatchLoadPhase("idle");
-			}
-		},
-		[batchPage, batchStatusFilter],
-	);
-
-	const loadAuditEvents = useCallback(
-		async (entityId: string, page: number) => {
-			const requestId = auditRequestIdRef.current + 1;
-			auditRequestIdRef.current = requestId;
-			setAuditLoadPhase("initial");
-			setAuditError(null);
-			try {
-				const params = new URLSearchParams({
-					entity_id: entityId,
-					kind: "release_detail",
-					variant: "feed_body",
-					page: String(page),
-					page_size: String(TASK_PAGE_SIZE),
-				});
-				const res = await apiGetAdminTranslationAttemptEvents(params);
-				if (requestId !== auditRequestIdRef.current) return;
-				setAuditEvents(res.items);
-				setAuditTotal(res.total);
-			} catch (err) {
-				if (requestId !== auditRequestIdRef.current) return;
-				setAuditEvents([]);
-				setAuditTotal(0);
-				setAuditError(normalizeErrorMessage(err));
-			} finally {
-				if (requestId === auditRequestIdRef.current) {
-					setAuditLoadPhase("idle");
-				}
-			}
-		},
-		[],
-	);
-
-	const openRequestDetail = useCallback(async (requestId: string) => {
-		setDrawer({ kind: "request", id: requestId });
-		setDrawerLoading(true);
-		setDetailError(null);
-		try {
-			setBatchDetail(null);
-			setRequestDetail(await apiGetAdminTranslationRequestDetail(requestId));
-		} catch (err) {
-			setDetailError(normalizeErrorMessage(err));
-		} finally {
-			setDrawerLoading(false);
-		}
-	}, []);
-
-	const openBatchDetail = useCallback(async (batchId: string) => {
-		setDrawer({ kind: "batch", id: batchId });
-		setDrawerLoading(true);
-		setDetailError(null);
-		try {
-			setRequestDetail(null);
-			setBatchDetail(await apiGetAdminTranslationBatchDetail(batchId));
-		} catch (err) {
-			setDetailError(normalizeErrorMessage(err));
-		} finally {
-			setDrawerLoading(false);
-		}
-	}, []);
-
-	const openWorkerDetail = useCallback((workerId: string) => {
-		setDrawer({ kind: "worker", id: workerId });
-		setRequestDetail(null);
-		setBatchDetail(null);
-		setDrawerLoading(false);
-		setDetailError(null);
-	}, []);
-
-	const openSettingsDialog = useCallback(() => {
-		setSettingsSaveError(null);
-		setGeneralWorkerInput(
-			String(status?.target_general_worker_concurrency ?? ""),
-		);
-		setDedicatedWorkerInput(
-			String(status?.target_dedicated_worker_concurrency ?? ""),
-		);
-		setSettingsDialogOpen(true);
-	}, [status]);
-
-	const saveSettings = useCallback(async () => {
-		const generalWorkerConcurrency =
-			parsePositiveIntegerInput(generalWorkerInput);
-		if (!generalWorkerConcurrency) {
-			setSettingsSaveError("通用 worker 数量必须是大于 0 的整数。");
-			return;
-		}
-		const dedicatedWorkerConcurrency =
-			parsePositiveIntegerInput(dedicatedWorkerInput);
-		if (!dedicatedWorkerConcurrency) {
-			setSettingsSaveError("用户专用 worker 数量必须是大于 0 的整数。");
-			return;
-		}
-
-		setSettingsSaving(true);
-		setSettingsSaveError(null);
-		try {
-			const nextStatus = await apiPatchAdminTranslationRuntimeConfig({
-				general_worker_concurrency: generalWorkerConcurrency,
-				dedicated_worker_concurrency: dedicatedWorkerConcurrency,
-			});
-			setStatus(nextStatus);
-			setSettingsDialogOpen(false);
-		} catch (err) {
-			setSettingsSaveError(normalizeErrorMessage(err));
-		} finally {
-			setSettingsSaving(false);
-		}
-	}, [dedicatedWorkerInput, generalWorkerInput]);
-
-	const submitAuditSearch = useCallback(
-		(event: FormEvent<HTMLFormElement>) => {
-			event.preventDefault();
-			const nextEntityId = auditEntityIdInput.trim();
-			if (!nextEntityId) {
-				auditRequestIdRef.current += 1;
-				setAuditEntityId("");
-				setAuditEvents([]);
-				setAuditTotal(0);
-				setAuditPage(1);
-				setAuditLoadPhase("idle");
-				setAuditError(null);
-				return;
-			}
-			if (nextEntityId === auditEntityId && auditPage === 1) {
-				void loadAuditEvents(nextEntityId, 1);
-			}
-			setAuditPage(1);
-			setAuditEntityId(nextEntityId);
-		},
-		[auditEntityId, auditEntityIdInput, auditPage, loadAuditEvents],
-	);
-
-	useEffect(
-		() => () => {
-			auditRequestIdRef.current += 1;
-		},
-		[],
-	);
-
-	useEffect(() => {
-		if (refreshNonce < 0) return;
-		setListError(null);
-		void loadStatus().catch((err) => {
-			setListError(normalizeErrorMessage(err));
-		});
-	}, [loadStatus, refreshNonce]);
-
-	useEffect(() => {
-		setListError(null);
-		void loadRequests(refreshNonce > 0).catch((err) => {
-			setListError(normalizeErrorMessage(err));
-		});
-	}, [loadRequests, refreshNonce]);
-
-	useEffect(() => {
-		setListError(null);
-		void loadBatches(refreshNonce > 0).catch((err) => {
-			setListError(normalizeErrorMessage(err));
-		});
-	}, [loadBatches, refreshNonce]);
-
-	useEffect(() => {
-		if (!auditEntityId) return;
-		void loadAuditEvents(auditEntityId, auditPage);
-	}, [auditEntityId, auditPage, loadAuditEvents, refreshNonce]);
-
-	useEffect(() => {
-		if (refreshNonce < 0) return;
-		if (!drawer) {
-			setRequestDetail(null);
-			setBatchDetail(null);
-			setDrawerLoading(false);
-			return;
-		}
-		if (drawer.kind === "worker") {
-			setRequestDetail(null);
-			setBatchDetail(null);
-			setDrawerLoading(false);
-			return;
-		}
-		let canceled = false;
-		setDrawerLoading(true);
-		const load = async () => {
-			try {
-				if (drawer.kind === "request") {
-					const detail = await apiGetAdminTranslationRequestDetail(drawer.id);
-					if (!canceled) {
-						setRequestDetail(detail);
-						setBatchDetail(null);
-					}
-				} else {
-					const detail = await apiGetAdminTranslationBatchDetail(drawer.id);
-					if (!canceled) {
-						setBatchDetail(detail);
-						setRequestDetail(null);
-					}
-				}
-			} catch (err) {
-				if (!canceled) {
-					setDetailError(normalizeErrorMessage(err));
-				}
-			} finally {
-				if (!canceled) {
-					setDrawerLoading(false);
-				}
-			}
-		};
-		void load();
-		return () => {
-			canceled = true;
-		};
-	}, [drawer, refreshNonce]);
-
-	return (
-		<>
-			{detailError ? (
-				<p className="text-destructive text-sm">{detailError}</p>
-			) : null}
-			<Card>
-				<CardHeader>
-					<CardTitle>翻译调度</CardTitle>
-				</CardHeader>
-				<CardContent className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-					<div className="bg-card/70 rounded-lg border p-3">
-						<p className="text-muted-foreground text-xs">调度器 / LLM</p>
-						<p className="mt-1 text-sm font-semibold">
-							{status?.scheduler_enabled ? "已启用" : "未启用"} /{" "}
-							{status?.llm_enabled ? "可翻译" : "AI未配置"}
-						</p>
-						<p className="text-muted-foreground mt-1 text-xs">
-							扫描 {formatDurationMs(status?.scan_interval_ms ?? null)}
-						</p>
-					</div>
-					<div className="bg-card/70 rounded-lg border p-3">
-						<p className="text-muted-foreground text-xs">请求 / 工作项</p>
-						<p className="mt-1 text-sm font-semibold">
-							{formatCount(status?.queued_requests)} /{" "}
-							{formatCount(status?.queued_work_items)}
-						</p>
-						<p className="text-muted-foreground mt-1 text-xs">
-							待处理请求 / 待处理 work item
-						</p>
-					</div>
-					<div className="bg-card/70 rounded-lg border p-3">
-						<p className="text-muted-foreground text-xs">运行中批次</p>
-						<p className="mt-1 text-sm font-semibold">
-							{formatCount(status?.running_batches)}
-						</p>
-						<p className="text-muted-foreground mt-1 text-xs">
-							预算 {formatCount(status?.batch_token_threshold)} tokens ·
-							模型输入 {formatCount(status?.effective_model_input_limit)} tokens
-						</p>
-					</div>
-					<div className="bg-card/70 rounded-lg border p-3">
-						<p className="text-muted-foreground text-xs">近24h 批次</p>
-						<p className="mt-1 text-sm font-semibold">
-							{formatCount(status?.clean_completed_batches_24h)} /{" "}
-							{formatCount(status?.completed_with_issues_batches_24h)} /{" "}
-							{formatCount(status?.failed_batches_24h)}
-						</p>
-						<p className="text-muted-foreground mt-1 text-xs">
-							干净完成 / 带问题完成 / 失败 · error items{" "}
-							{formatCount(status?.error_work_items_24h)} · missing items{" "}
-							{formatCount(status?.missing_work_items_24h)} · 平均等待{" "}
-							{formatDurationMs(status?.avg_wait_ms_24h ?? null)}
-						</p>
-					</div>
-				</CardContent>
-			</Card>
-
-			<TranslationWorkerBoard
-				workers={status?.workers ?? []}
-				loading={statusLoading && !status}
-				description={workerBoardDescription}
-				headerAction={
-					<Button
-						type="button"
-						variant="outline"
-						size="icon"
-						aria-label="配置翻译 worker 数量"
-						onClick={openSettingsDialog}
-						disabled={!status || settingsSaving}
-					>
-						<Settings2 />
-					</Button>
-				}
-				onWorkerClick={(worker) => openWorkerDetail(worker.worker_id)}
-			/>
-
-			<Card>
-				<CardHeader>
-					<CardTitle>发布记录重试审计</CardTitle>
-					<p className="text-muted-foreground text-sm">
-						按发布记录 ID 查看首次执行、自动恢复和手动重试的完整事件链。
-					</p>
-				</CardHeader>
-				<CardContent className="space-y-4">
-					<form
-						onSubmit={submitAuditSearch}
-						className="flex flex-col gap-2 sm:flex-row sm:items-end"
-					>
-						<div className="grid flex-1 gap-2">
-							<Label htmlFor="translation-audit-entity-id">发布记录 ID</Label>
-							<Input
-								id="translation-audit-entity-id"
-								value={auditEntityIdInput}
-								onChange={(event) => setAuditEntityIdInput(event.target.value)}
-								placeholder="例如 377359238"
-								autoComplete="off"
-							/>
-						</div>
-						<Button
-							type="submit"
-							variant="outline"
-							size="icon"
-							className="max-lg:size-11"
-							aria-label="查询发布记录重试审计"
-							disabled={auditLoadPhase !== "idle"}
-						>
-							<Search />
-						</Button>
-					</form>
-
-					{!auditEntityId ? (
-						<p className="text-muted-foreground text-sm">
-							输入发布记录 ID 后显示对应翻译工作项的尝试历史。
-						</p>
-					) : (
-						<section
-							aria-busy={auditLoadPhase !== "idle"}
-							aria-label="发布记录重试审计结果"
-							className="space-y-3"
-						>
-							<p
-								aria-atomic="true"
-								aria-live="polite"
-								className="sr-only"
-								role="status"
-							>
-								{auditLoadPhase !== "idle"
-									? `正在加载发布记录 ${auditEntityId} 的重试审计。`
-									: auditError
-										? ""
-										: auditEvents.length === 0
-											? `发布记录 ${auditEntityId} 暂无尝试记录。`
-											: `已加载发布记录 ${auditEntityId} 的 ${formatCount(auditTotal)} 条重试审计事件。`}
-							</p>
-							<div className="flex flex-wrap items-center justify-between gap-2">
-								<p className="text-sm">
-									发布记录{" "}
-									<span className="font-mono font-medium">{auditEntityId}</span>
-								</p>
-								<span className="text-muted-foreground text-xs">
-									共 {formatCount(auditTotal)} 条事件
-								</span>
-							</div>
-
-							<ListSurfaceShell
-								state={auditListSurface.state}
-								refreshing={auditListSurface.showRefreshing}
-								className="space-y-3"
-							>
-								{auditListSurface.showRefreshing ? (
-									<ListRefreshingNotice label="重试审计更新中..." />
-								) : null}
-								{auditListSurface.state === "blocking-error" ? (
-									<ListBlockingErrorState
-										title="重试审计加载失败"
-										summary={
-											auditError ?? "当前无法读取这条发布记录的尝试历史。"
-										}
-										actionLabel="重试"
-										onAction={() =>
-											void loadAuditEvents(auditEntityId, auditPage)
-										}
-									/>
-								) : auditListSurface.state === "initial-loading" ? (
-									<CardListSkeleton count={3} itemClassName="h-32" />
-								) : auditListSurface.state === "empty" ? (
-									<ListEmptyState
-										title="暂无尝试记录"
-										description="这条发布记录尚未进入结构化翻译调度，或记录产生于审计功能启用之前。"
-									/>
-								) : (
-									<>
-										<div className="hidden lg:block">
-											<Table
-												containerClassName="rounded-lg border"
-												className="w-full table-fixed text-sm"
-											>
-												<TableHeader>
-													<TableRow>
-														<TableHead className="w-[8%]">尝试</TableHead>
-														<TableHead className="w-[16%]">事件</TableHead>
-														<TableHead className="w-[12%]">结果</TableHead>
-														<TableHead className="w-[27%]">
-															错误与恢复
-														</TableHead>
-														<TableHead className="w-[25%]">关联</TableHead>
-														<TableHead className="w-[12%]">时间</TableHead>
-													</TableRow>
-												</TableHeader>
-												<TableBody>
-													{auditEvents.map((event) => (
-														<TableRow key={event.id}>
-															<TableCell className="px-3 py-3 font-mono font-semibold">
-																#{event.attempt_no}
-															</TableCell>
-															<TableCell className="px-3 py-3">
-																<p>
-																	{translationAttemptEventLabel(
-																		event.event_type,
-																	)}
-																</p>
-																<p className="text-muted-foreground mt-1 text-xs">
-																	{translationAttemptTriggerLabel(
-																		event.trigger,
-																	)}
-																</p>
-															</TableCell>
-															<TableCell className="px-3 py-3">
-																<StatusBadge
-																	label={translationAttemptResultLabel(event)}
-																	tone={translationAttemptResultTone(event)}
-																/>
-															</TableCell>
-															<TableCell className="px-3 py-3">
-																{event.error_summary ? (
-																	<p
-																		className="line-clamp-2 break-words text-xs leading-5"
-																		title={event.error_summary}
-																	>
-																		{event.error_summary}
-																	</p>
-																) : (
-																	<p className="text-muted-foreground text-xs">
-																		-
-																	</p>
-																)}
-																{event.error_code || event.failure_class ? (
-																	<p className="text-muted-foreground mt-1 font-mono text-[11px]">
-																		{[event.error_code, event.failure_class]
-																			.filter(Boolean)
-																			.join(" · ")}
-																	</p>
-																) : null}
-																{event.next_retry_at ? (
-																	<p className="mt-1 text-xs text-amber-700 dark:text-amber-200">
-																		下次重试{" "}
-																		{formatLocalDateTime(event.next_retry_at)}
-																	</p>
-																) : null}
-															</TableCell>
-															<TableCell className="px-3 py-3">
-																<div className="flex flex-wrap gap-1.5">
-																	<span
-																		className="max-w-full break-all font-mono text-[11px] text-muted-foreground"
-																		title={event.work_item_id}
-																	>
-																		工作项 {event.work_item_id}
-																	</span>
-																	{event.request_id ? (
-																		<Button
-																			variant="outline"
-																			size="sm"
-																			onClick={() =>
-																				void openRequestDetail(
-																					event.request_id!,
-																				)
-																			}
-																		>
-																			请求
-																		</Button>
-																	) : null}
-																	{event.batch_id ? (
-																		<Button
-																			variant="outline"
-																			size="sm"
-																			onClick={() =>
-																				void openBatchDetail(event.batch_id!)
-																			}
-																		>
-																			批次
-																		</Button>
-																	) : null}
-																	{event.llm_call_ids.map((callId) => (
-																		<Button
-																			key={callId}
-																			variant="outline"
-																			size="sm"
-																			className="max-w-full font-mono text-[11px]"
-																			onClick={() =>
-																				onOpenLlmCallDetail(callId)
-																			}
-																		>
-																			{callId}
-																		</Button>
-																	))}
-																	{!event.request_id &&
-																	!event.batch_id &&
-																	event.llm_call_ids.length === 0 ? (
-																		<span className="text-muted-foreground text-xs">
-																			-
-																		</span>
-																	) : null}
-																</div>
-															</TableCell>
-															<TableCell className="px-3 py-3 text-xs">
-																{formatLocalDateTime(event.created_at)}
-															</TableCell>
-														</TableRow>
-													))}
-												</TableBody>
-											</Table>
-										</div>
-										<div className="space-y-2 lg:hidden">
-											{auditEvents.map((event) => (
-												<div key={event.id} className="border p-3">
-													<div className="flex flex-wrap items-center gap-2">
-														<p className="font-mono font-semibold text-sm">
-															#{event.attempt_no}
-														</p>
-														<StatusBadge
-															label={translationAttemptEventLabel(
-																event.event_type,
-															)}
-															tone={translationAttemptEventTone(
-																event.event_type,
-															)}
-														/>
-														<StatusBadge
-															label={translationAttemptResultLabel(event)}
-															tone={translationAttemptResultTone(event)}
-														/>
-													</div>
-													<p className="text-muted-foreground mt-1 text-xs">
-														{translationAttemptTriggerLabel(event.trigger)} ·{" "}
-														{formatLocalDateTime(event.created_at)}
-													</p>
-													{event.error_summary ? (
-														<p className="mt-2 break-words text-sm">
-															{event.error_summary}
-														</p>
-													) : null}
-													{event.error_code ||
-													event.failure_class ||
-													event.next_retry_at ? (
-														<p className="text-muted-foreground mt-1 text-xs">
-															{[event.error_code, event.failure_class]
-																.filter(Boolean)
-																.join(" · ") || "-"}
-															{event.next_retry_at
-																? ` · 下次重试 ${formatLocalDateTime(event.next_retry_at)}`
-																: ""}
-														</p>
-													) : null}
-													<div className="mt-3 flex flex-wrap gap-2">
-														<span
-															className="max-w-full break-all font-mono text-[11px] text-muted-foreground"
-															title={event.work_item_id}
-														>
-															工作项 {event.work_item_id}
-														</span>
-														{event.request_id ? (
-															<Button
-																variant="outline"
-																size="sm"
-																className="min-h-11"
-																onClick={() =>
-																	void openRequestDetail(event.request_id!)
-																}
-															>
-																请求详情
-															</Button>
-														) : null}
-														{event.batch_id ? (
-															<Button
-																variant="outline"
-																size="sm"
-																className="min-h-11"
-																onClick={() =>
-																	void openBatchDetail(event.batch_id!)
-																}
-															>
-																批次详情
-															</Button>
-														) : null}
-														{event.llm_call_ids.map((callId) => (
-															<Button
-																key={callId}
-																variant="outline"
-																size="sm"
-																className="min-h-11"
-																onClick={() => onOpenLlmCallDetail(callId)}
-															>
-																LLM 详情
-															</Button>
-														))}
-													</div>
-												</div>
-											))}
-										</div>
-									</>
-								)}
-							</ListSurfaceShell>
-
-							<div className="flex items-center justify-between">
-								<p className="text-muted-foreground text-xs">
-									第 {auditPage}/{auditTotalPages} 页
-								</p>
-								<div className="flex gap-2">
-									<Button
-										variant="outline"
-										size="sm"
-										className="max-lg:min-h-11"
-										disabled={auditPage <= 1 || auditLoadPhase !== "idle"}
-										onClick={() =>
-											setAuditPage((previous) => Math.max(1, previous - 1))
-										}
-									>
-										上一页
-									</Button>
-									<Button
-										variant="outline"
-										size="sm"
-										className="max-lg:min-h-11"
-										disabled={
-											auditPage >= auditTotalPages || auditLoadPhase !== "idle"
-										}
-										onClick={() =>
-											setAuditPage((previous) =>
-												Math.min(auditTotalPages, previous + 1),
-											)
-										}
-									>
-										下一页
-									</Button>
-								</div>
-							</div>
-						</section>
-					)}
-				</CardContent>
-			</Card>
-
-			<Tabs
-				value={viewTab}
-				onValueChange={(nextValue) =>
-					onViewTabChange(nextValue as TranslationViewTab)
-				}
-				className="space-y-4"
-			>
-				<TabsList>
-					<TabsTrigger value="queue">需求队列</TabsTrigger>
-					<TabsTrigger value="history">任务记录</TabsTrigger>
-				</TabsList>
-
-				<TabsContent value="queue">
-					<Card>
-						<CardHeader>
-							<CardTitle>需求队列</CardTitle>
-						</CardHeader>
-						<CardContent className="space-y-4">
-							<div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-								<FilterSelect
-									value={requestStatusFilter}
-									onValueChange={(value) => {
-										setRequestPage(1);
-										setRequestStatusFilter(value);
-									}}
-									options={TRANSLATION_STATUS_FILTER_OPTIONS}
-									placeholder="状态筛选"
-									ariaLabel="翻译请求状态筛选"
-									className="w-full sm:w-[220px]"
-								/>
-								<span className="text-muted-foreground text-xs">
-									共 {formatCount(requestTotal)} 条
-								</span>
-							</div>
-							<ListSurfaceShell
-								state={requestListSurface.state}
-								refreshing={requestListSurface.showRefreshing}
-								className="space-y-3"
-							>
-								{requestListSurface.showRefreshing ? (
-									<ListRefreshingNotice label="需求队列更新中..." />
-								) : null}
-								{listError && requests.length > 0 ? (
-									<ListInlineError
-										title="需求队列刷新失败"
-										summary={listError}
-										actionLabel="重试"
-										onAction={() => void loadRequests(true)}
-									/>
-								) : null}
-								{requestListSurface.state === "blocking-error" ? (
-									<ListBlockingErrorState
-										title="需求队列加载失败"
-										summary={listError ?? "当前无法读取需求队列。"}
-										actionLabel="重试"
-										onAction={() => void loadRequests()}
-									/>
-								) : requestListSurface.state === "initial-loading" ? (
-									<TranslationTableSkeleton />
-								) : requestListSurface.state === "empty" ? (
-									<ListEmptyState
-										title="暂无需求"
-										description="当前筛选条件下没有待展示的翻译请求。"
-									/>
-								) : (
-									<>
-										<div className="hidden md:block">
-											<Table
-												containerClassName="rounded-lg border"
-												className="w-full table-fixed text-sm"
-											>
-												<TableHeader>
-													<TableRow>
-														<TableHead className="w-[18%]">来源</TableHead>
-														<TableHead className="w-[16%]">请求</TableHead>
-														<TableHead className="w-[10%]">状态</TableHead>
-														<TableHead className="w-[17%]">请求ID</TableHead>
-														<TableHead className="w-[13%]">请求人</TableHead>
-														<TableHead className="w-[13%]">作用域</TableHead>
-														<TableHead className="w-[11%]">更新时间</TableHead>
-														<TableHead className="w-[88px] text-right">
-															操作
-														</TableHead>
-													</TableRow>
-												</TableHeader>
-												<TableBody>
-													{requests.map((request) => (
-														<TableRow key={request.id}>
-															<TableCell className="px-3 py-3">
-																<div className="truncate whitespace-nowrap">
-																	{request.source}
-																</div>
-																<p className="text-muted-foreground mt-1 truncate whitespace-nowrap text-xs">
-																	{request.producer_ref}
-																</p>
-															</TableCell>
-															<TableCell className="px-3 py-3">
-																<p className="truncate whitespace-nowrap">
-																	{request.kind} · {request.variant}
-																</p>
-																<p className="text-muted-foreground mt-1 truncate whitespace-nowrap text-xs">
-																	entity {request.entity_id} ·{" "}
-																	{translationRequestOriginLabel(
-																		request.request_origin,
-																	)}
-																</p>
-															</TableCell>
-															<TableCell className="px-3 py-3 whitespace-nowrap">
-																<StatusBadge
-																	label={translationRunStatusLabel(
-																		request.status,
-																	)}
-																	tone={translationRunTone(request.status)}
-																/>
-															</TableCell>
-															<TableCell className="px-3 py-3">
-																<div className="truncate whitespace-nowrap font-mono text-xs">
-																	{request.id}
-																</div>
-															</TableCell>
-															<TableCell className="px-3 py-3">
-																<div className="truncate whitespace-nowrap font-mono text-xs">
-																	{request.requested_by ?? "-"}
-																</div>
-															</TableCell>
-															<TableCell className="px-3 py-3">
-																<div className="truncate whitespace-nowrap font-mono text-xs">
-																	#{request.scope_user_id}
-																</div>
-															</TableCell>
-															<TableCell className="px-3 py-3 whitespace-nowrap text-xs">
-																{formatLocalDateTime(request.updated_at)}
-															</TableCell>
-															<TableCell className="px-3 py-3 text-right">
-																<Button
-																	variant="outline"
-																	size="sm"
-																	onClick={() =>
-																		void openRequestDetail(request.id)
-																	}
-																>
-																	详情
-																</Button>
-															</TableCell>
-														</TableRow>
-													))}
-												</TableBody>
-											</Table>
-										</div>
-										<div className="space-y-2 md:hidden">
-											{requests.map((request) => (
-												<div key={request.id} className="rounded-lg border p-3">
-													<div className="flex items-center gap-2">
-														<p className="truncate whitespace-nowrap font-medium text-sm">
-															{request.source}
-														</p>
-														<StatusBadge
-															label={translationRunStatusLabel(request.status)}
-															tone={translationRunTone(request.status)}
-														/>
-													</div>
-													<p className="text-muted-foreground mt-1 truncate whitespace-nowrap text-xs">
-														{request.kind} · {request.variant} · entity{" "}
-														{request.entity_id}
-													</p>
-													<p className="text-muted-foreground mt-1 truncate whitespace-nowrap text-xs">
-														{translationRequestOriginLabel(
-															request.request_origin,
-														)}{" "}
-														· requested_by {request.requested_by ?? "-"}
-													</p>
-													<p className="text-muted-foreground mt-1 truncate whitespace-nowrap text-xs">
-														scope #{request.scope_user_id} · producer_ref{" "}
-														{request.producer_ref}
-													</p>
-													<p className="text-muted-foreground mt-1 truncate whitespace-nowrap text-xs">
-														{request.batch_id
-															? `batch ${request.batch_id} · `
-															: ""}
-														更新 {formatLocalDateTime(request.updated_at)}
-													</p>
-													<div className="mt-2 flex justify-end">
-														<Button
-															variant="outline"
-															size="sm"
-															onClick={() => void openRequestDetail(request.id)}
-														>
-															详情
-														</Button>
-													</div>
-												</div>
-											))}
-										</div>
-									</>
-								)}
-							</ListSurfaceShell>
-
-							<div className="flex items-center justify-between">
-								<p className="text-muted-foreground text-xs">
-									第 {requestPage}/{requestTotalPages} 页
-								</p>
-								<div className="flex gap-2">
-									<Button
-										variant="outline"
-										size="sm"
-										disabled={requestPage <= 1 || requestLoadPhase !== "idle"}
-										onClick={() =>
-											setRequestPage((prev) => Math.max(1, prev - 1))
-										}
-									>
-										上一页
-									</Button>
-									<Button
-										variant="outline"
-										size="sm"
-										disabled={
-											requestPage >= requestTotalPages ||
-											requestLoadPhase !== "idle"
-										}
-										onClick={() =>
-											setRequestPage((prev) =>
-												Math.min(requestTotalPages, prev + 1),
-											)
-										}
-									>
-										下一页
-									</Button>
-								</div>
-							</div>
-						</CardContent>
-					</Card>
-				</TabsContent>
-
-				<TabsContent value="history">
-					<Card>
-						<CardHeader>
-							<CardTitle>任务记录</CardTitle>
-						</CardHeader>
-						<CardContent className="space-y-4">
-							<div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-								<FilterSelect
-									value={batchStatusFilter}
-									onValueChange={(value) => {
-										setBatchPage(1);
-										setBatchStatusFilter(value);
-									}}
-									options={TRANSLATION_STATUS_FILTER_OPTIONS}
-									placeholder="状态筛选"
-									ariaLabel="翻译批次状态筛选"
-									className="w-full sm:w-[220px]"
-								/>
-								<span className="text-muted-foreground text-xs">
-									共 {formatCount(batchTotal)} 条
-								</span>
-							</div>
-							<ListSurfaceShell
-								state={batchListSurface.state}
-								refreshing={batchListSurface.showRefreshing}
-								className="space-y-3"
-							>
-								{batchListSurface.showRefreshing ? (
-									<ListRefreshingNotice label="任务记录更新中..." />
-								) : null}
-								{listError && batches.length > 0 ? (
-									<ListInlineError
-										title="任务记录刷新失败"
-										summary={listError}
-										actionLabel="重试"
-										onAction={() => void loadBatches(true)}
-									/>
-								) : null}
-								{batchListSurface.state === "blocking-error" ? (
-									<ListBlockingErrorState
-										title="任务记录加载失败"
-										summary={listError ?? "当前无法读取翻译任务记录。"}
-										actionLabel="重试"
-										onAction={() => void loadBatches()}
-									/>
-								) : batchListSurface.state === "initial-loading" ? (
-									<TranslationTableSkeleton />
-								) : batchListSurface.state === "empty" ? (
-									<ListEmptyState
-										title="暂无任务记录"
-										description="当前筛选条件下没有匹配的翻译批次记录。"
-									/>
-								) : (
-									<>
-										<div className="hidden md:block">
-											<Table
-												containerClassName="rounded-lg border"
-												className="w-full table-fixed text-sm"
-											>
-												<TableHeader>
-													<TableRow>
-														<TableHead className="w-[11%]">触发原因</TableHead>
-														<TableHead className="w-[11%]">状态</TableHead>
-														<TableHead className="w-[7%]">槽位</TableHead>
-														<TableHead className="w-[7%]">请求数</TableHead>
-														<TableHead className="w-[7%]">Items</TableHead>
-														<TableHead className="w-[9%]">预算</TableHead>
-														<TableHead className="w-[20%]">批次ID</TableHead>
-														<TableHead className="w-[10%]">更新时间</TableHead>
-														<TableHead className="w-[88px] text-right">
-															操作
-														</TableHead>
-													</TableRow>
-												</TableHeader>
-												<TableBody>
-													{batches.map((batch) => (
-														<TableRow key={batch.id}>
-															<TableCell className="px-3 py-3">
-																<div className="truncate whitespace-nowrap">
-																	{batch.trigger_reason}
-																</div>
-															</TableCell>
-															<TableCell className="px-3 py-3 whitespace-nowrap">
-																<div className="flex flex-wrap items-center gap-2">
-																	<StatusBadge
-																		label={translationRunStatusLabel(
-																			batch.status,
-																		)}
-																		tone={translationRunTone(batch.status)}
-																	/>
-																	<StatusBadge
-																		label={batch.business_outcome.label}
-																		tone={translationBusinessOutcomeTone(
-																			batch.business_outcome.code,
-																		)}
-																	/>
-																</div>
-																<p className="text-muted-foreground mt-1 whitespace-normal text-[11px] leading-5">
-																	{translationBatchResultSummaryText(
-																		batch.result_summary,
-																	)}
-																</p>
-															</TableCell>
-															<TableCell className="px-3 py-3 whitespace-nowrap">
-																{translationWorkerSlotLabel(batch.worker_slot)}
-															</TableCell>
-															<TableCell className="px-3 py-3 whitespace-nowrap text-sm">
-																{formatCount(batch.request_count)}
-															</TableCell>
-															<TableCell className="px-3 py-3 whitespace-nowrap text-sm">
-																{formatCount(batch.item_count)}
-															</TableCell>
-															<TableCell className="px-3 py-3 whitespace-nowrap text-sm">
-																{formatCount(batch.estimated_input_tokens)}
-															</TableCell>
-															<TableCell className="px-3 py-3">
-																<div className="truncate whitespace-nowrap font-mono text-xs">
-																	{batch.id}
-																</div>
-															</TableCell>
-															<TableCell className="px-3 py-3 whitespace-nowrap text-xs">
-																{formatLocalDateTime(batch.updated_at)}
-															</TableCell>
-															<TableCell className="px-3 py-3 text-right">
-																<Button
-																	variant="outline"
-																	size="sm"
-																	onClick={() => void openBatchDetail(batch.id)}
-																>
-																	详情
-																</Button>
-															</TableCell>
-														</TableRow>
-													))}
-												</TableBody>
-											</Table>
-										</div>
-										<div className="space-y-2 md:hidden">
-											{batches.map((batch) => (
-												<div key={batch.id} className="rounded-lg border p-3">
-													<div className="flex items-center gap-2">
-														<p className="truncate whitespace-nowrap font-medium text-sm">
-															{batch.trigger_reason}
-														</p>
-														<StatusBadge
-															label={translationRunStatusLabel(batch.status)}
-															tone={translationRunTone(batch.status)}
-														/>
-														<StatusBadge
-															label={batch.business_outcome.label}
-															tone={translationBusinessOutcomeTone(
-																batch.business_outcome.code,
-															)}
-														/>
-													</div>
-													<p className="text-muted-foreground mt-1 truncate whitespace-nowrap text-xs">
-														{translationWorkerSlotLabel(batch.worker_slot)} ·
-														请求 {formatCount(batch.request_count)} · work items{" "}
-														{formatCount(batch.item_count)}
-													</p>
-													<p className="text-muted-foreground mt-1 truncate whitespace-nowrap text-xs">
-														预算 {formatCount(batch.estimated_input_tokens)}{" "}
-														tokens · 更新{" "}
-														{formatLocalDateTime(batch.updated_at)}
-													</p>
-													<p className="text-muted-foreground mt-1 text-xs">
-														{translationBatchResultSummaryText(
-															batch.result_summary,
-														)}
-													</p>
-													<p className="text-muted-foreground mt-1 truncate whitespace-nowrap font-mono text-[11px]">
-														{batch.id}
-													</p>
-													<div className="mt-2 flex justify-end">
-														<Button
-															variant="outline"
-															size="sm"
-															onClick={() => void openBatchDetail(batch.id)}
-														>
-															详情
-														</Button>
-													</div>
-												</div>
-											))}
-										</div>
-									</>
-								)}
-							</ListSurfaceShell>
-
-							<div className="flex items-center justify-between">
-								<p className="text-muted-foreground text-xs">
-									第 {batchPage}/{batchTotalPages} 页
-								</p>
-								<div className="flex gap-2">
-									<Button
-										variant="outline"
-										size="sm"
-										disabled={batchPage <= 1 || batchLoadPhase !== "idle"}
-										onClick={() =>
-											setBatchPage((prev) => Math.max(1, prev - 1))
-										}
-									>
-										上一页
-									</Button>
-									<Button
-										variant="outline"
-										size="sm"
-										disabled={
-											batchPage >= batchTotalPages || batchLoadPhase !== "idle"
-										}
-										onClick={() =>
-											setBatchPage((prev) =>
-												Math.min(batchTotalPages, prev + 1),
-											)
-										}
-									>
-										下一页
-									</Button>
-								</div>
-							</div>
-						</CardContent>
-					</Card>
-				</TabsContent>
-			</Tabs>
-
-			<Sheet
-				open={Boolean(drawer)}
-				onOpenChange={(open) => {
-					if (!open) {
-						setDrawer(null);
-					}
-				}}
-			>
-				<SheetContent
-					side="right"
-					showCloseButton={false}
-					className="w-full gap-0 overflow-y-auto p-0 sm:max-w-3xl"
-				>
-					<SheetHeader className="gap-3 border-b px-5 py-4 text-left">
-						<div className="flex items-start justify-between gap-3">
-							<div className="min-w-0 space-y-2">
-								<SheetTitle className="text-lg">
-									{drawer?.kind === "batch"
-										? "翻译批次详情"
-										: drawer?.kind === "worker"
-											? "工作者详情"
-											: "翻译请求详情"}
-								</SheetTitle>
-								<SheetDescription>
-									{drawer?.kind === "batch"
-										? "查看批次 item、工作者槽位、错误原因与关联 LLM 调用。"
-										: drawer?.kind === "worker"
-											? "查看当前槽位状态、负载与关联批次。"
-											: "查看单条请求结果与 fan-out 归属。"}
-								</SheetDescription>
-							</div>
-							<Button variant="outline" onClick={() => setDrawer(null)}>
-								关闭
-							</Button>
-						</div>
-					</SheetHeader>
-					<div className="space-y-4 px-5 py-4">
-						{drawerLoading ? (
-							<LoadingMessage>正在加载详情...</LoadingMessage>
-						) : drawer?.kind === "request" && requestDetail ? (
-							<>
-								<div className="grid gap-2 md:grid-cols-2">
-									<div className="rounded-lg border p-3">
-										<p className="text-muted-foreground text-xs">请求状态</p>
-										<p className="mt-1 font-medium">
-											{translationRunStatusLabel(requestDetail.request.status)}
-										</p>
-										<p className="text-muted-foreground mt-1 text-xs">
-											来源类型{" "}
-											{translationRequestOriginLabel(
-												requestDetail.request.request_origin,
-											)}
-										</p>
-									</div>
-									<div className="rounded-lg border p-3">
-										<p className="text-muted-foreground text-xs">
-											来源 / 请求人
-										</p>
-										<p className="mt-1 font-medium">
-											{requestDetail.request.source}
-										</p>
-										<p className="text-muted-foreground mt-1 text-xs">
-											requested_by {requestDetail.request.requested_by ?? "-"} ·
-											scope #{requestDetail.request.scope_user_id}
-										</p>
-									</div>
-								</div>
-								<div className="rounded-lg border p-3">
-									<div className="flex flex-wrap items-center gap-2">
-										<p className="font-medium text-sm">
-											{requestDetail.result.kind} ·{" "}
-											{requestDetail.result.variant}
-										</p>
-										<StatusBadge
-											label={
-												translationResultBadge(
-													requestDetail.result.status,
-													requestDetail.request.status,
-												).label
-											}
-											tone={
-												translationResultBadge(
-													requestDetail.result.status,
-													requestDetail.request.status,
-												).tone
-											}
-										/>
-									</div>
-									<p className="text-muted-foreground mt-1 text-xs">
-										entity {requestDetail.result.entity_id} · producer_ref{" "}
-										{requestDetail.result.producer_ref}
-									</p>
-									{requestDetail.result.title_zh ||
-									requestDetail.result.summary_md ||
-									requestDetail.result.body_md ? (
-										<div className="text-muted-foreground mt-2 space-y-1 text-xs">
-											{requestDetail.result.title_zh ? (
-												<p>标题：{requestDetail.result.title_zh}</p>
-											) : null}
-											{requestDetail.result.summary_md ? (
-												<p>摘要：{requestDetail.result.summary_md}</p>
-											) : null}
-											{requestDetail.result.body_md ? (
-												<p>正文：{requestDetail.result.body_md}</p>
-											) : null}
-										</div>
-									) : null}
-									<div className="mt-2 flex flex-wrap items-center gap-2">
-										{requestDetail.result.batch_id ? (
-											<Button
-												variant="outline"
-												size="sm"
-												onClick={() =>
-													void openBatchDetail(requestDetail.result.batch_id!)
-												}
-											>
-												查看批次
-											</Button>
-										) : null}
-										{translationErrorSummaryText(requestDetail.result) ? (
-											<div className="space-y-1 text-xs">
-												<span className="text-destructive block">
-													{translationErrorSummaryText(requestDetail.result)}
-												</span>
-												{requestDetail.result.error_code ? (
-													<span className="text-muted-foreground font-mono block text-[11px]">
-														{requestDetail.result.error_code}
-													</span>
-												) : null}
-												{translationErrorDetailText(requestDetail.result) ? (
-													<span className="text-muted-foreground block">
-														{translationErrorDetailText(requestDetail.result)}
-													</span>
-												) : null}
-											</div>
-										) : null}
-									</div>
-								</div>
-							</>
-						) : drawer?.kind === "worker" && selectedWorker ? (
-							<>
-								<div className="grid gap-2 md:grid-cols-2">
-									<div className="rounded-lg border p-3">
-										<p className="text-muted-foreground text-xs">工作者</p>
-										<p className="mt-1 font-medium">
-											{translationWorkerSlotLabel(selectedWorker.worker_slot)} ·{" "}
-											{translationWorkerKindLabel(selectedWorker.worker_kind)}
-										</p>
-										<p className="text-muted-foreground mt-1 font-mono text-[11px]">
-											{selectedWorker.worker_id}
-										</p>
-									</div>
-									<div className="rounded-lg border p-3">
-										<p className="text-muted-foreground text-xs">当前状态</p>
-										<div className="mt-1">
-											<StatusBadge
-												label={translationRunStatusLabel(selectedWorker.status)}
-												tone={translationRunTone(selectedWorker.status)}
-											/>
-										</div>
-										<p className="text-muted-foreground mt-1 text-xs">
-											最近更新 {formatLocalDateTime(selectedWorker.updated_at)}
-										</p>
-									</div>
-									<div className="rounded-lg border p-3">
-										<p className="text-muted-foreground text-xs">当前负载</p>
-										<p className="mt-1 font-medium">
-											{formatCount(selectedWorker.request_count)} requests ·{" "}
-											{formatCount(selectedWorker.work_item_count)} items
-										</p>
-										<p className="text-muted-foreground mt-1 text-xs">
-											trigger {selectedWorker.trigger_reason ?? "-"}
-										</p>
-									</div>
-									<div className="rounded-lg border p-3">
-										<p className="text-muted-foreground text-xs">当前批次</p>
-										<p className="mt-1 font-medium">
-											{selectedWorker.current_batch_id ?? "-"}
-										</p>
-										<p className="text-muted-foreground mt-1 text-xs">
-											槽位{" "}
-											{translationWorkerSlotLabel(selectedWorker.worker_slot)}
-										</p>
-									</div>
-								</div>
-
-								<div className="rounded-lg border p-3">
-									<div className="flex flex-wrap items-center justify-between gap-2">
-										<div>
-											<p className="text-muted-foreground text-xs">
-												错误与跳转
-											</p>
-											<p className="mt-1 text-sm">
-												{translationErrorSummaryText(selectedWorker) ??
-													"当前没有错误信息。"}
-											</p>
-											{selectedWorker.error_code ? (
-												<p className="text-muted-foreground mt-1 font-mono text-[11px]">
-													{selectedWorker.error_code}
-												</p>
-											) : null}
-											{translationErrorDetailText(selectedWorker) ? (
-												<p className="text-muted-foreground mt-1 text-xs">
-													{translationErrorDetailText(selectedWorker)}
-												</p>
-											) : null}
-										</div>
-										{selectedWorker.current_batch_id ? (
-											<Button
-												variant="outline"
-												size="sm"
-												onClick={() =>
-													void openBatchDetail(selectedWorker.current_batch_id!)
-												}
-											>
-												查看当前批次
-											</Button>
-										) : null}
-									</div>
-								</div>
-							</>
-						) : drawer?.kind === "batch" && batchDetail ? (
-							<>
-								<div className="grid gap-2 md:grid-cols-2">
-									<div className="rounded-lg border p-3">
-										<p className="text-muted-foreground text-xs">批次状态</p>
-										<div className="mt-1 flex flex-wrap items-center gap-2">
-											<StatusBadge
-												label={translationRunStatusLabel(
-													batchDetail.batch.status,
-												)}
-												tone={translationRunTone(batchDetail.batch.status)}
-											/>
-											<StatusBadge
-												label={batchDetail.batch.business_outcome.label}
-												tone={translationBusinessOutcomeTone(
-													batchDetail.batch.business_outcome.code,
-												)}
-											/>
-										</div>
-										<p className="text-muted-foreground mt-1 text-xs">
-											{batchDetail.batch.trigger_reason}
-										</p>
-										<p className="text-muted-foreground mt-1 text-xs leading-5">
-											{batchDetail.batch.business_outcome.message}
-										</p>
-									</div>
-									<div className="rounded-lg border p-3">
-										<p className="text-muted-foreground text-xs">
-											槽位 / 请求数
-										</p>
-										<p className="mt-1 font-medium">
-											{translationWorkerSlotLabel(
-												batchDetail.batch.worker_slot,
-											)}{" "}
-											· {formatCount(batchDetail.batch.request_count)} requests
-										</p>
-										<p className="text-muted-foreground mt-1 text-xs">
-											items {formatCount(batchDetail.batch.item_count)} ·{" "}
-											{formatCount(batchDetail.batch.estimated_input_tokens)}{" "}
-											tokens
-										</p>
-										<p className="text-muted-foreground mt-1 text-xs leading-5">
-											{translationBatchResultSummaryText(
-												batchDetail.batch.result_summary,
-											)}
-										</p>
-									</div>
-								</div>
-								<div className="space-y-2">
-									<p className="text-muted-foreground text-xs">批次条目</p>
-									{batchDetail.items.map((item) => (
-										<div
-											key={`${item.work_item_id ?? "batch-item"}:${item.entity_id}:${item.kind}:${item.variant}`}
-											className="rounded-lg border p-3"
-										>
-											<div className="flex flex-wrap items-center gap-2">
-												<p className="font-medium text-sm">
-													{item.kind} · {item.variant}
-												</p>
-												<StatusBadge
-													label={
-														translationResultBadge(
-															item.status,
-															batchDetail.batch.status,
-														).label
-													}
-													tone={
-														translationResultBadge(
-															item.status,
-															batchDetail.batch.status,
-														).tone
-													}
-												/>
-											</div>
-											<p className="text-muted-foreground mt-1 text-xs">
-												entity {item.entity_id} · fan-out batch{" "}
-												{item.batch_id ?? "-"}
-											</p>
-											{translationErrorSummaryText(item) ? (
-												<p className="text-destructive mt-1 text-xs">
-													{translationErrorSummaryText(item)}
-												</p>
-											) : null}
-											{item.error_code ? (
-												<p className="text-muted-foreground mt-1 font-mono text-[11px]">
-													{item.error_code}
-												</p>
-											) : null}
-											{translationErrorDetailText(item) ? (
-												<p className="text-muted-foreground mt-1 text-xs">
-													{translationErrorDetailText(item)}
-												</p>
-											) : null}
-										</div>
-									))}
-								</div>
-								<div className="space-y-2 border-t pt-4">
-									<div className="flex items-center justify-between gap-2">
-										<p className="text-muted-foreground text-xs">
-											关联 LLM 调用
-										</p>
-										<span className="text-muted-foreground text-xs">
-											{formatCount(batchDetail.llm_calls.length)} 条
-										</span>
-									</div>
-									{batchDetail.llm_calls.length === 0 ? (
-										<p className="text-muted-foreground text-sm">
-											暂无关联 LLM 调用。
-										</p>
-									) : (
-										batchDetail.llm_calls.map((call) => (
-											<div key={call.id} className="rounded-lg border p-3">
-												<div className="flex flex-wrap items-center justify-between gap-2">
-													<div>
-														<p className="font-medium text-sm">{call.source}</p>
-														<p className="text-muted-foreground mt-1 font-mono text-[11px]">
-															{call.id}
-														</p>
-														<p className="text-muted-foreground mt-1 text-xs">
-															等待 {formatDurationMs(call.scheduler_wait_ms)} ·
-															耗时 {formatDurationMs(call.duration_ms)}
-														</p>
-													</div>
-													<Button
-														variant="outline"
-														size="sm"
-														onClick={() => onOpenLlmCallDetail(call.id)}
-													>
-														打开 LLM 详情
-													</Button>
-												</div>
-											</div>
-										))
-									)}
-								</div>
-							</>
-						) : (
-							<p className="text-muted-foreground text-sm">未找到详情数据。</p>
-						)}
-					</div>
-				</SheetContent>
-			</Sheet>
-
-			<Dialog
-				open={settingsDialogOpen}
-				onOpenChange={(open) => {
-					setSettingsDialogOpen(open);
-					if (!open) {
-						setSettingsSaveError(null);
-					}
-				}}
-			>
-				<DialogContent className="max-w-md">
-					<DialogHeader>
-						<DialogTitle>配置翻译 worker 数量</DialogTitle>
-						<DialogDescription>
-							保存后立即生效；缩容不会打断当前批次，超出的 worker
-							会在当前工作完成后自然退场。
-						</DialogDescription>
-					</DialogHeader>
-
-					<div className="space-y-4">
-						<div className="space-y-2">
-							<Label htmlFor="translation-general-worker-concurrency">
-								通用 worker 数量
-							</Label>
-							<Input
-								id="translation-general-worker-concurrency"
-								type="number"
-								min={1}
-								step={1}
-								inputMode="numeric"
-								value={generalWorkerInput}
-								onChange={(event) => setGeneralWorkerInput(event.target.value)}
-							/>
-						</div>
-						<div className="space-y-2">
-							<Label htmlFor="translation-dedicated-worker-concurrency">
-								用户专用 worker 数量
-							</Label>
-							<Input
-								id="translation-dedicated-worker-concurrency"
-								type="number"
-								min={1}
-								step={1}
-								inputMode="numeric"
-								value={dedicatedWorkerInput}
-								onChange={(event) =>
-									setDedicatedWorkerInput(event.target.value)
-								}
-							/>
-						</div>
-						{settingsSaveError ? (
-							<p className="text-destructive text-sm">{settingsSaveError}</p>
-						) : (
-							<p className="text-muted-foreground text-xs">
-								工作者板会按通用 worker 在前、用户专用 worker
-								在后的顺序连续编号。
-							</p>
-						)}
-					</div>
-
-					<DialogFooter>
-						<Button
-							type="button"
-							variant="outline"
-							onClick={() => setSettingsDialogOpen(false)}
-							disabled={settingsSaving}
-						>
-							取消
-						</Button>
-						<Button
-							type="button"
-							onClick={() => void saveSettings()}
-							disabled={settingsSaving}
-						>
-							{settingsSaving ? "保存中…" : "保存设置"}
-						</Button>
-					</DialogFooter>
-				</DialogContent>
-			</Dialog>
-		</>
 	);
 }
 
@@ -4378,7 +2329,6 @@ export function JobManagement({
 	const [listError, setListError] = useState<string | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const [streamStatus, setStreamStatus] = useState<StreamStatus>("connecting");
-	const [refreshNonce, setRefreshNonce] = useState(0);
 
 	const overviewLoadedOnceRef = useRef(false);
 	const overviewInitialRequestInFlightRef = useRef(false);
@@ -4438,7 +2388,6 @@ export function JobManagement({
 	const streamPendingDetailTaskIdRef = useRef<string | null>(null);
 	const streamPendingLlmRefreshRef = useRef(false);
 	const streamPendingLlmDetailCallIdRef = useRef<string | null>(null);
-	const streamPendingTranslationRefreshRef = useRef(false);
 
 	useEffect(() => {
 		llmStatusControllerRef.current?.abort();
@@ -4511,7 +2460,6 @@ export function JobManagement({
 		[detailTask],
 	);
 	const tab = routeState.primaryTab;
-	const translationView = routeState.translationView;
 	const aiRecordDetailRoute = routeState.aiRecordDetailRoute ?? null;
 	const aiRecordFilters =
 		routeState.aiRecordFilters ?? DEFAULT_AI_RECORD_ROUTE_FILTERS;
@@ -4666,7 +2614,6 @@ export function JobManagement({
 			navigateAdminJobsRoute(
 				{
 					primaryTab: "llm",
-					translationView,
 					taskDrawerRoute: null,
 					drawerFromTab: null,
 					subscriptionDetailTaskId: null,
@@ -4675,7 +2622,7 @@ export function JobManagement({
 				options,
 			);
 		},
-		[navigateAdminJobsRoute, translationView],
+		[navigateAdminJobsRoute],
 	);
 
 	const openLlmCallInvestigation = useCallback(
@@ -5664,12 +3611,10 @@ export function JobManagement({
 		try {
 			const needFullRefresh = streamPendingFullRefreshRef.current;
 			const needLlmRefresh = streamPendingLlmRefreshRef.current;
-			const needTranslationRefresh = streamPendingTranslationRefreshRef.current;
 			const pendingDetailTaskId = streamPendingDetailTaskIdRef.current;
 			const pendingLlmDetailCallId = streamPendingLlmDetailCallIdRef.current;
 			streamPendingFullRefreshRef.current = false;
 			streamPendingLlmRefreshRef.current = false;
-			streamPendingTranslationRefreshRef.current = false;
 			streamPendingDetailTaskIdRef.current = null;
 			streamPendingLlmDetailCallIdRef.current = null;
 
@@ -5693,9 +3638,6 @@ export function JobManagement({
 				if (activeLlmDetailId) {
 					await refreshLlmDetail(activeLlmDetailId);
 				}
-				if (needTranslationRefresh) {
-					setRefreshNonce((prev) => prev + 1);
-				}
 				return;
 			}
 
@@ -5705,10 +3647,6 @@ export function JobManagement({
 					loadLlmActivity({ background: true }),
 					loadLlmCalls({ background: true }),
 				]);
-			}
-
-			if (needTranslationRefresh) {
-				setRefreshNonce((prev) => prev + 1);
 			}
 
 			if (pendingDetailTaskId) {
@@ -5725,7 +3663,6 @@ export function JobManagement({
 			if (
 				streamPendingFullRefreshRef.current ||
 				streamPendingLlmRefreshRef.current ||
-				streamPendingTranslationRefreshRef.current ||
 				streamPendingDetailTaskIdRef.current ||
 				streamPendingLlmDetailCallIdRef.current
 			) {
@@ -5747,10 +3684,7 @@ export function JobManagement({
 	]);
 
 	const scheduleStreamRefresh = useCallback(
-		(
-			mode: "all" | "detail" | "llm" | "llm_detail" | "translation",
-			id?: string,
-		) => {
+		(mode: "all" | "detail" | "llm" | "llm_detail", id?: string) => {
 			if (mode === "all") {
 				streamPendingFullRefreshRef.current = true;
 				streamPendingDetailTaskIdRef.current = null;
@@ -5763,8 +3697,6 @@ export function JobManagement({
 			} else if (mode === "llm_detail" && id) {
 				streamPendingLlmRefreshRef.current = true;
 				streamPendingLlmDetailCallIdRef.current = id;
-			} else if (mode === "translation") {
-				streamPendingTranslationRefreshRef.current = true;
 			}
 
 			if (streamRefreshTimerRef.current !== null) {
@@ -6037,31 +3969,11 @@ export function JobManagement({
 			const onLlmSchedulerEvent = () => {
 				scheduleStreamRefresh("llm");
 			};
-			const onTranslationEvent = (evt: Event) => {
-				const message = evt as MessageEvent<string>;
-				let parsed: AdminTranslationStreamEvent | null = null;
-				try {
-					parsed = JSON.parse(message.data) as AdminTranslationStreamEvent;
-				} catch {
-					parsed = null;
-				}
-				if (!parsed) {
-					scheduleStreamRefresh("translation");
-					return;
-				}
-
-				scheduleStreamRefresh("translation");
-			};
-
 			nextSource.addEventListener("job.event", onJobEvent as EventListener);
 			nextSource.addEventListener("llm.call", onLlmCallEvent as EventListener);
 			nextSource.addEventListener(
 				"llm.scheduler",
 				onLlmSchedulerEvent as EventListener,
-			);
-			nextSource.addEventListener(
-				"translation.event",
-				onTranslationEvent as EventListener,
 			);
 			nextSource.onopen = () => {
 				if (disposed) return;
@@ -6079,10 +3991,6 @@ export function JobManagement({
 				nextSource.removeEventListener(
 					"llm.scheduler",
 					onLlmSchedulerEvent as EventListener,
-				);
-				nextSource.removeEventListener(
-					"translation.event",
-					onTranslationEvent as EventListener,
 				);
 				closeSource();
 				if (disposed) return;
@@ -6116,7 +4024,6 @@ export function JobManagement({
 			if (tab === "subscriptions") {
 				navigateAdminJobsRoute({
 					primaryTab: "subscriptions",
-					translationView,
 					taskDrawerRoute: null,
 					drawerFromTab: null,
 					subscriptionDetailTaskId: taskId,
@@ -6125,13 +4032,12 @@ export function JobManagement({
 			}
 			navigateAdminJobsRoute({
 				primaryTab: tab,
-				translationView,
 				taskDrawerRoute: { taskId, llmCallId: null },
 				drawerFromTab: tab,
 				subscriptionDetailTaskId: null,
 			});
 		},
-		[navigateAdminJobsRoute, tab, translationView],
+		[navigateAdminJobsRoute, tab],
 	);
 
 	const onOpenSubscriptionRunTask = useCallback(
@@ -6140,13 +4046,12 @@ export function JobManagement({
 			setLlmDetail(null);
 			navigateAdminJobsRoute({
 				primaryTab: "subscriptions",
-				translationView,
 				taskDrawerRoute: { taskId, llmCallId: null },
 				drawerFromTab: "subscriptions",
 				subscriptionDetailTaskId: null,
 			});
 		},
-		[navigateAdminJobsRoute, translationView],
+		[navigateAdminJobsRoute],
 	);
 
 	const onOpenSyncTaskDetailFromSettings = useCallback(
@@ -6166,12 +4071,11 @@ export function JobManagement({
 	const onBackToSubscriptionRuns = useCallback(() => {
 		navigateAdminJobsRoute({
 			primaryTab: "subscriptions",
-			translationView,
 			taskDrawerRoute: null,
 			drawerFromTab: null,
 			subscriptionDetailTaskId: null,
 		});
-	}, [navigateAdminJobsRoute, translationView]);
+	}, [navigateAdminJobsRoute]);
 
 	const onOpenLlmCallDetail = useCallback(
 		async (callId: string) => {
@@ -6196,7 +4100,6 @@ export function JobManagement({
 			setError(null);
 			navigateAdminJobsRoute({
 				primaryTab: tab,
-				translationView,
 				taskDrawerRoute: {
 					taskId: activeTaskDrawerTaskId,
 					llmCallId: callId,
@@ -6204,42 +4107,28 @@ export function JobManagement({
 				drawerFromTab: taskDrawerFromTab,
 			});
 		},
-		[
-			activeTaskDrawerTaskId,
-			navigateAdminJobsRoute,
-			tab,
-			taskDrawerFromTab,
-			translationView,
-		],
+		[activeTaskDrawerTaskId, navigateAdminJobsRoute, tab, taskDrawerFromTab],
 	);
 
 	const onCloseTaskDrawer = useCallback(() => {
 		navigateAdminJobsRoute({
 			primaryTab: taskDrawerFromTab ?? "realtime",
-			translationView,
 			taskDrawerRoute: null,
 			drawerFromTab: null,
 		});
-	}, [navigateAdminJobsRoute, taskDrawerFromTab, translationView]);
+	}, [navigateAdminJobsRoute, taskDrawerFromTab]);
 
 	const onBackToTaskDetail = useCallback(() => {
 		if (!activeTaskDrawerTaskId) return;
 		navigateAdminJobsRoute({
 			primaryTab: tab,
-			translationView,
 			taskDrawerRoute: {
 				taskId: activeTaskDrawerTaskId,
 				llmCallId: null,
 			},
 			drawerFromTab: taskDrawerFromTab,
 		});
-	}, [
-		activeTaskDrawerTaskId,
-		navigateAdminJobsRoute,
-		tab,
-		taskDrawerFromTab,
-		translationView,
-	]);
+	}, [activeTaskDrawerTaskId, navigateAdminJobsRoute, tab, taskDrawerFromTab]);
 
 	const onOpenParentTaskFromLlm = useCallback(
 		(taskId: string | null) => {
@@ -6343,7 +4232,6 @@ export function JobManagement({
 				onValueChange={(nextValue) =>
 					navigateAdminJobsRoute({
 						primaryTab: nextValue as AdminJobsPrimaryTab,
-						translationView,
 						taskDrawerRoute: null,
 						drawerFromTab: null,
 					})
@@ -6395,7 +4283,6 @@ export function JobManagement({
 							size="sm"
 							disabled={isRefreshingData}
 							onClick={() => {
-								setRefreshNonce((prev) => prev + 1);
 								void loadAll({ background: true });
 							}}
 						>
@@ -7907,22 +5794,6 @@ export function JobManagement({
 					</Card>
 				</TabsContent>
 
-				<TabsContent value="translations" className="space-y-4">
-					<TranslationSchedulerSection
-						viewTab={translationView}
-						onViewTabChange={(nextValue) =>
-							navigateAdminJobsRoute({
-								primaryTab: "translations",
-								translationView: nextValue,
-								taskDrawerRoute: null,
-								drawerFromTab: null,
-							})
-						}
-						refreshNonce={refreshNonce}
-						onOpenLlmCallDetail={(callId) => void onOpenLlmCallDetail(callId)}
-					/>
-				</TabsContent>
-
 				<TabsContent value="ai_records" className="space-y-4">
 					<AiOperationsRecordsSection
 						detailRoute={aiRecordDetailRoute}
@@ -7930,7 +5801,6 @@ export function JobManagement({
 						onFiltersChange={(nextFilters) =>
 							navigateAdminJobsRoute({
 								primaryTab: "ai_records",
-								translationView,
 								taskDrawerRoute: null,
 								drawerFromTab: null,
 								subscriptionDetailTaskId: null,
@@ -7942,7 +5812,6 @@ export function JobManagement({
 							navigateAdminJobsRoute(
 								{
 									primaryTab: "ai_records",
-									translationView,
 									taskDrawerRoute: null,
 									drawerFromTab: null,
 									subscriptionDetailTaskId: null,
@@ -7962,7 +5831,6 @@ export function JobManagement({
 							navigateAdminJobsRoute(
 								{
 									primaryTab: "ai_records",
-									translationView,
 									taskDrawerRoute: null,
 									drawerFromTab: null,
 									subscriptionDetailTaskId: null,
@@ -7981,7 +5849,6 @@ export function JobManagement({
 							navigateAdminJobsRoute(
 								{
 									primaryTab: "ai_records",
-									translationView,
 									taskDrawerRoute: null,
 									drawerFromTab: null,
 									subscriptionDetailTaskId: null,
@@ -7998,7 +5865,6 @@ export function JobManagement({
 							navigateAdminJobsRoute(
 								{
 									primaryTab: "ai_records",
-									translationView,
 									taskDrawerRoute: null,
 									drawerFromTab: null,
 									subscriptionDetailTaskId: null,
@@ -8195,7 +6061,7 @@ export function JobManagement({
 								))}
 							</div>
 							<p className="text-muted-foreground text-xs">
-								按日报、润色、翻译顺序重试最近 24
+								按日报、润色顺序重试最近 24
 								小时失败数据；上一轮未完成时下一轮自动跳过。
 							</p>
 						</div>
@@ -8807,7 +6673,7 @@ export function JobManagement({
 						<DialogTitle>配置 LLM 运行参数</DialogTitle>
 						<DialogDescription>
 							保存后立即生效；并发上限控制同时 in-flight
-							调用数，输入长度上限为空时会自动跟随当前模型能力，后续翻译分块会据此计算。
+							调用数，输入长度上限为空时会自动跟随当前模型能力，后续内容分块会据此计算。
 						</DialogDescription>
 					</DialogHeader>
 
@@ -8854,14 +6720,14 @@ export function JobManagement({
 						<div className="space-y-2 rounded-lg border p-3">
 							<div className="flex items-center justify-between gap-3">
 								<div>
-									<Label htmlFor="llm-recovery-enabled">翻译失败自动恢复</Label>
+									<Label htmlFor="llm-recovery-enabled">生成失败自动恢复</Label>
 									<p className="text-muted-foreground mt-1 text-xs">
 										默认关闭；只恢复已分类的空内容、瞬态和限流失败。
 									</p>
 								</div>
 								<Switch
 									id="llm-recovery-enabled"
-									aria-label="启用翻译失败自动恢复"
+									aria-label="启用生成失败自动恢复"
 									checked={llmRecoveryEnabledInput}
 									onCheckedChange={setLlmRecoveryEnabledInput}
 									disabled={llmSettingsSaving}

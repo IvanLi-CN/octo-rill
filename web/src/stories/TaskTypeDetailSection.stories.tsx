@@ -1247,7 +1247,7 @@ export const TranslateReleaseBatch: Story = {
 					business_outcome: {
 						code: "partial",
 						label: "部分成功",
-						message: "部分 Release 翻译成功，部分失败或缺失。",
+						message: "部分 Release 润色成功，部分失败或缺失。",
 					},
 					translate_release_batch: {
 						target_user_id: TARGET_USER_ID,

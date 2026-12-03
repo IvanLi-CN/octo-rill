@@ -11,7 +11,6 @@ import type {
 	FeedResponse,
 	ReleaseReactions,
 	SmartItem,
-	TranslatedItem,
 } from "@/feed/types";
 import {
 	isLaneCapableFeedItem,
@@ -351,28 +350,6 @@ export function useFeed(
 		[loadInitial],
 	);
 
-	const applyTranslation = useCallback(
-		(item: Pick<FeedItem, "kind" | "id">, translated: TranslatedItem) => {
-			const key = itemKey(item);
-			queryClient.setQueryData<DashboardFeedQueryData>(queryKey, (current) =>
-				current
-					? {
-							...current,
-							items: current.items.map((it) => {
-								if (itemKey(it) !== key) return it;
-								if (!isLaneCapableFeedItem(it)) return it;
-								return {
-									...it,
-									translated: { ...translated },
-								};
-							}),
-						}
-					: current,
-			);
-		},
-		[queryClient, queryKey],
-	);
-
 	const applySmart = useCallback(
 		(item: Pick<FeedItem, "kind" | "id">, smart: SmartItem) => {
 			const key = itemKey(item);
@@ -442,7 +419,6 @@ export function useFeed(
 		loadInitial,
 		loadMore,
 		refresh,
-		applyTranslation,
 		applySmart,
 		applyReactions,
 	};

@@ -25,12 +25,6 @@ function makeCell(
 				: `Activity item ${id}`,
 		repository: index === 2 ? null : "oven-sh/bun",
 		source_time: new Date(hour.getTime() + 15 * 60_000).toISOString(),
-		translation_status:
-			index === 0 || index === 2
-				? "running"
-				: index === 1
-					? "succeeded"
-					: "historical_unknown",
 		polish_status:
 			status === "exception"
 				? "failed"

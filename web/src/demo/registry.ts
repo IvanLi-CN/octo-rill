@@ -300,14 +300,6 @@ export const DEMO_SCENES: DemoScene[] = [
 		personas: ["admin", "member", "guest"],
 	},
 	{
-		id: "admin-translation-audit",
-		title: "Translation Audit",
-		description: "翻译调度审计链：首次失败、自动重试与完成结果。",
-		path: "/admin/jobs/translations",
-		defaultPersona: "admin",
-		personas: ["admin", "member", "guest"],
-	},
-	{
 		id: "bind-github-pending",
 		title: "Bind GitHub",
 		description: "LinuxDO / Passkey 待绑定 GitHub 的受控状态。",
@@ -318,7 +310,7 @@ export const DEMO_SCENES: DemoScene[] = [
 	{
 		id: "announcement-detail",
 		title: "Announcement Detail",
-		description: "公告 discussion 详情、翻译和润色 lane。",
+		description: "公告 discussion 详情与润色 lane。",
 		path: "/octo-demo/release-lab/discussions/42?from=feed",
 		defaultPersona: "member",
 		personas: ["member", "admin"],

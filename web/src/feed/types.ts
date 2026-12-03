@@ -1,18 +1,6 @@
 import type { RepoVisual } from "@/lib/repoVisual";
 import type { ReleaseReading } from "@/releaseReading";
 
-export type TranslatedStatus =
-	| "ready"
-	| "missing"
-	| "disabled"
-	| "error"
-	| "queued"
-	| "running"
-	| "deferred_provider"
-	| "blocked_config"
-	| "not_applicable"
-	| "cancelled"
-	| "superseded";
 export type SmartStatus =
 	| "ready"
 	| "missing"
@@ -28,17 +16,6 @@ export type SmartStatus =
 	| "cancelled"
 	| "superseded";
 
-export type TranslatedItem = {
-	lang: string;
-	status: TranslatedStatus;
-	title: string | null;
-	summary: string | null;
-	error_code?: string | null;
-	error_summary?: string | null;
-	error_detail?: string | null;
-	auto_translate?: boolean;
-};
-
 export type SmartItem = {
 	lang: string;
 	status: SmartStatus;
@@ -51,7 +28,7 @@ export type SmartItem = {
 	reading?: ReleaseReading | null;
 };
 
-export type FeedLane = "original" | "translated" | "smart";
+export type FeedLane = "original" | "smart";
 export type FeedItemKind =
 	| "release"
 	| "repo_star_received"
@@ -119,7 +96,6 @@ type FeedItemBase = {
 export type ReleaseFeedItem = FeedItemBase & {
 	kind: "release";
 	actor?: null | undefined;
-	translated: TranslatedItem | null;
 	smart: SmartItem | null;
 	reactions: ReleaseReactions | null;
 };
@@ -129,7 +105,6 @@ export type AnnouncementFeedItem = FeedItemBase & {
 	discussion_number: number | null;
 	discussion_key: string | null;
 	actor: FeedActor | null;
-	translated: TranslatedItem | null;
 	smart: SmartItem | null;
 	reactions: null;
 };
@@ -141,7 +116,6 @@ export type SocialFeedItem = FeedItemBase & {
 		| "release_update"
 		| "repo_forked";
 	actor: FeedActor;
-	translated: null;
 	smart: null;
 	reactions: null;
 };
@@ -215,46 +189,6 @@ export type DashboardReadableSection = {
 export type DashboardReadableFeedResponse = {
 	sections: DashboardReadableSection[];
 	next_cursor: string | null;
-};
-
-export type TranslateResponse = {
-	lang: string;
-	status: "ready" | "disabled";
-	title: string | null;
-	summary: string | null;
-};
-
-export type TranslateBatchItem = {
-	id: string;
-	lang: string;
-	status:
-		| "ready"
-		| "disabled"
-		| "missing"
-		| "error"
-		| "failed"
-		| "processing"
-		| "queued"
-		| "running"
-		| "deferred_provider"
-		| "blocked_config"
-		| "not_applicable"
-		| "cancelled"
-		| "superseded";
-	title: string | null;
-	summary: string | null;
-	error: string | null;
-	failure_class?: string | null;
-};
-
-export type TranslateBatchResponse = {
-	items: TranslateBatchItem[];
-};
-
-export type TranslateBatchStreamEvent = {
-	event: "item" | "done" | "error";
-	item?: TranslateBatchItem | null;
-	error?: string | null;
 };
 
 export type ToggleReleaseReactionResponse = {

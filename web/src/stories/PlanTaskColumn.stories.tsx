@@ -7,8 +7,8 @@ import { PlanTaskColumn } from "@/admin/PlanTaskColumn";
 const polishBackfill: AdminPlanTaskType = {
 	task_type: "polish.backfill",
 	label: "润色受众变体回填",
-	group_key: "translation",
-	group_label: "翻译",
+	group_key: "operations",
+	group_label: "运营",
 	lane: "scheduled",
 	triggerable: true,
 	trigger_params: [
