@@ -67,6 +67,8 @@ const RECOVERY_BATCH: i64 = 50;
 const RETRY_EXPIRES_HOURS: i64 = 24;
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(15);
+const WORKER_CONFIG_REFRESH: Duration = Duration::from_secs(10);
+const CONTENT_WORKER_MAX_CONCURRENCY: usize = 32;
 /// `model_profile` stamped on projections published for a translation attempt.
 ///
 /// The projection's `model_profile` is display metadata (readers select the
@@ -1132,12 +1134,34 @@ pub(crate) async fn unblock_reconfigured_work(pool: &PgPool, fallback_model: &st
     Ok(u64::try_from(rows.len()).unwrap_or(u64::MAX))
 }
 
-async fn run_loop(
-    pool: PgPool,
-    http: Client,
-    ai_config: AiConfig,
-    mut shutdown: watch::Receiver<bool>,
-) {
+fn clamp_worker_concurrency(general: Option<i64>, llm: Option<i64>) -> usize {
+    let default = crate::translation_runtime::DEFAULT_TRANSLATION_GENERAL_WORKER_CONCURRENCY;
+    let general = general
+        .and_then(|value| usize::try_from(value).ok())
+        .unwrap_or(default);
+    let llm = llm
+        .and_then(|value| usize::try_from(value).ok())
+        .unwrap_or(general);
+    general.min(llm).clamp(1, CONTENT_WORKER_MAX_CONCURRENCY)
+}
+
+async fn load_worker_concurrency(pool: &PgPool) -> usize {
+    match sqlx::query_as::<_, (i64, i64)>(
+        "SELECT translation_general_worker_concurrency::bigint, llm_max_concurrency::bigint FROM public.admin_runtime_settings WHERE id = 1",
+    )
+    .fetch_optional(pool)
+    .await
+    {
+        Ok(Some((general, llm))) => clamp_worker_concurrency(Some(general), Some(llm)),
+        Ok(None) => clamp_worker_concurrency(None, None),
+        Err(error) => {
+            warn!(%error, "content worker concurrency read failed");
+            clamp_worker_concurrency(None, None)
+        }
+    }
+}
+
+async fn run_recovery_loop(pool: PgPool, ai_config: AiConfig, mut shutdown: watch::Receiver<bool>) {
     let mut recovery = tokio::time::interval(RECOVERY_INTERVAL);
     recovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -1157,22 +1181,128 @@ async fn run_loop(
                     warn!(%error, "content worker configuration recovery failed");
                 }
             }
+        }
+    }
+}
+
+async fn run_worker_loop(
+    pool: PgPool,
+    http: Client,
+    ai_config: AiConfig,
+    mut shutdown: watch::Receiver<bool>,
+    mut stop: watch::Receiver<bool>,
+    worker_index: usize,
+) {
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return;
+                }
+            }
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    return;
+                }
+            }
             _ = tokio::time::sleep(POLL_INTERVAL) => {
                 match claim_next(&pool, ai_config.model.as_str()).await {
                     Ok(Some(claim)) => {
-                        if let Err(error) = execute(&pool, &http, &ai_config, &claim).await {
-                            warn!(%error, work_item_id = %claim.work.id, "content worker execution failed");
+                        let execution = crate::metrics::observe_worker(
+                            "content",
+                            "attempt",
+                            execute(&pool, &http, &ai_config, &claim),
+                        )
+                        .await;
+                        if let Err(error) = execution {
+                            warn!(
+                                %error,
+                                work_item_id = %claim.work.id,
+                                worker = worker_index,
+                                "content worker execution failed"
+                            );
                         }
                     }
                     Ok(None) => {}
-                    Err(error) => warn!(%error, "content worker claim failed"),
+                    Err(error) => warn!(%error, worker = worker_index, "content worker claim failed"),
                 }
             }
         }
     }
 }
 
-/// Start the PostgreSQL content worker for this process.
+/// Owns worker scaling. Recovery is a single shared task so adding workers
+/// does not multiply lease or configuration scans.
+async fn run_supervisor(
+    pool: PgPool,
+    http: Client,
+    ai_config: AiConfig,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let recovery = tokio::spawn(run_recovery_loop(
+        pool.clone(),
+        ai_config.clone(),
+        shutdown.clone(),
+    ));
+    let mut workers: Vec<(watch::Sender<bool>, tokio::task::JoinHandle<()>)> = Vec::new();
+    let mut retiring: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut desired = load_worker_concurrency(&pool).await;
+    let mut refresh = tokio::time::interval(WORKER_CONFIG_REFRESH);
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        retiring.retain(|handle| !handle.is_finished());
+        let mut index = 0;
+        while index < workers.len() {
+            if workers[index].1.is_finished() {
+                let (_, handle) = workers.remove(index);
+                let _ = handle.await;
+            } else {
+                index += 1;
+            }
+        }
+        while workers.len() < desired {
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let index = workers.len();
+            let handle = tokio::spawn(run_worker_loop(
+                pool.clone(),
+                http.clone(),
+                ai_config.clone(),
+                shutdown.clone(),
+                stop_rx,
+                index,
+            ));
+            workers.push((stop_tx, handle));
+        }
+        while workers.len() > desired {
+            if let Some((stop, handle)) = workers.pop() {
+                let _ = stop.send(true);
+                retiring.push(handle);
+            }
+        }
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            _ = refresh.tick() => {
+                desired = load_worker_concurrency(&pool).await;
+            }
+        }
+    }
+
+    for (stop, handle) in workers {
+        let _ = stop.send(true);
+        retiring.push(handle);
+    }
+    for handle in retiring {
+        let _ = handle.await;
+    }
+    let _ = recovery.await;
+}
+
+/// Start the PostgreSQL content worker supervisors for this process.
 pub(crate) fn spawn(
     pool: PgPool,
     http: Client,
@@ -1180,7 +1310,7 @@ pub(crate) fn spawn(
     shutdown: watch::Receiver<bool>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let ai = ai?;
-    Some(tokio::spawn(run_loop(pool, http, ai, shutdown)))
+    Some(tokio::spawn(run_supervisor(pool, http, ai, shutdown)))
 }
 
 /// Source blocks shared by every polishing variant of one Release.
@@ -2041,6 +2171,17 @@ mod tests {
             vec!["m2".to_owned(), "m3".to_owned()]
         );
         assert!(remaining_route_models(&route, &route).is_empty());
+    }
+
+    #[test]
+    fn worker_concurrency_uses_general_and_llm_caps() {
+        assert_eq!(clamp_worker_concurrency(Some(5), Some(6)), 5);
+        assert_eq!(clamp_worker_concurrency(Some(20), Some(6)), 6);
+        assert_eq!(clamp_worker_concurrency(Some(0), Some(6)), 1);
+        assert_eq!(
+            clamp_worker_concurrency(None, None),
+            crate::translation_runtime::DEFAULT_TRANSLATION_GENERAL_WORKER_CONCURRENCY
+        );
     }
 
     /// Round-trip the publication path against a real PostgreSQL cluster:

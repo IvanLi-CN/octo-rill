@@ -11,7 +11,7 @@
 ## Implementation Coverage
 
 - Requirement coverage:
-  - `REQ-PGCP-001`: 已实现 `src/postgres_content.rs`：claim/lease、attempt、provider admission、审计与投影发布均已接线；worker 随 `OCTORILL_PG_WORKER_ENABLED` 启动。
+  - `REQ-PGCP-001`: 已实现 `src/postgres_content.rs`：claim/lease、attempt、provider admission、审计与投影发布均已接线；worker 随 `OCTORILL_PG_WORKER_ENABLED` 启动，执行循环数跟随 `translation_general_worker_concurrency` 并以 `llm_max_concurrency` 为上限，单一 recovery loop 负责 lease/配置扫描。
   - `REQ-PGCP-002`: 待实现，复用 `content_identity_upgrade` 身份与 `content_*` 表。
   - `REQ-PGCP-003`: 已实现，复用 `postgres_translate::complete_with_audit` 与 `content_processing::validate_output`。
   - `REQ-PGCP-004`: 待实现，复用 `llm_model_health`、`llm_recovery_flags` 与既有退避常量。
@@ -38,6 +38,7 @@
   7. 退役 legacy `translation.generate` 自动入队并完成切换验证。
 
 - 2026-11-24 第 2 分片：PostgreSQL 原生全局内容 worker。新增 `src/postgres_content.rs`：受限期认领（`FOR UPDATE SKIP LOCKED`）、attempt 事件与路由快照、每次 provider 请求前的 lease 续约与 provider admission、复用 `postgres_translate` 的模型路由/健康与 `llm_calls` 审计、复用 `content_processing::{build_prompt,validate_output}` 输出契约、发布结果投影与当前投影、过期 lease 恢复；Release 刷新在既有 `smart` 合约上限量准入润色工作（不伪造 reading evidence）。
+- 2026-12-03 并发调度：PG content worker 从单一串行 loop 改为 supervisor + N 个 claim/execute loop；N 取 `translation_general_worker_concurrency` 与 `llm_max_concurrency` 的较小值（上限 32），每 10 秒重新读取设置，扩缩容不中断运行中的 attempt；`recover_expired_leases` 与 `unblock_reconfigured_work` 仍只由一个 recovery loop 执行。
 
 ## 修复顺序
 

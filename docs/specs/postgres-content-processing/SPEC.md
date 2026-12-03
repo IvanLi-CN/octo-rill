@@ -24,6 +24,7 @@
 ### REQ-PGCP-001
 
 - The system MUST run the global content-processing producer and worker on the PostgreSQL runtime and MUST NOT require a SQLite writer for new work.
+- The worker MUST run `translation_general_worker_concurrency` concurrent claim/execute loops while a single shared recovery loop owns expired-lease and configuration scans. Concurrency MUST be capped by `llm_max_concurrency` and a safe process bound, and setting changes MUST apply without a restart.
 - Inputs: `DATABASE_URL` 指向 PostgreSQL 的启动配置与已配置 AI provider。
 - Outputs: 启动后存在可认领、可执行、可发布投影的 PostgreSQL 内容处理通道。
 
@@ -109,7 +110,7 @@
 
 - Method: 在隔离 PostgreSQL 18 上启动运行时，创建一个新 Release 并观察工作项、尝试事件、LLM 调用与投影。
 - covers: `REQ-PGCP-001`, `REQ-PGCP-003`, `REQ-GTP-OUTPUT`
-- Pass condition: 无 SQLite 依赖，工作项完成并发布与源哈希一致的投影。
+- Pass condition: 无 SQLite 依赖，工作项完成并发布与源哈希一致的投影；同时设置 `general=5`、`llm=6` 时存在 5 个执行循环且只有一个 recovery loop，设置变更无需重启即可生效。
 
 ### VER-PGCP-002
 
