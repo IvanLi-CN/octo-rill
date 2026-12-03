@@ -6305,7 +6305,9 @@ async fn resolve_announcement_smart_item(
     retry_on_error: bool,
 ) -> Result<Value, crate::error::ApiError> {
     let Some(source) = announcement_sources.get(&item.entity_id) else {
-        return Ok(disabled_item(item));
+        // No feed row means the caller never admitted this discussion. Keep
+        // the original text instead of claiming the runtime has no AI.
+        return Ok(base_translation_item(item));
     };
     let (discussion_key, canonical, expected_hash) = announcement_smart_canonical(source);
     let state_key = (
@@ -6515,7 +6517,7 @@ async fn resolve_translation_results(
         &user_id,
         &request.items,
     )
-    .await;
+    .await?;
     let batch = ResolveBatch {
         user_id: &user_id,
         overlay,

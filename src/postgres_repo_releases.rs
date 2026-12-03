@@ -1686,7 +1686,7 @@ pub(crate) async fn load_announcement_smart_sources(
     state: &PostgresServerState,
     user_id: &str,
     items: &[crate::translations::TranslationRequestItemInput],
-) -> HashMap<String, AnnouncementSmartSource> {
+) -> Result<HashMap<String, AnnouncementSmartSource>, ApiError> {
     let mut sources = HashMap::new();
     let mut seen = HashSet::new();
     for item in items {
@@ -1698,16 +1698,10 @@ pub(crate) async fn load_announcement_smart_sources(
                 sources.insert(item.entity_id.clone(), source);
             }
             Ok(None) => {}
-            Err(error) => {
-                warn!(
-                    %error,
-                    discussion_key = item.entity_id.as_str(),
-                    "announcement polish source lookup failed"
-                );
-            }
+            Err(error) => return Err(error),
         }
     }
-    sources
+    Ok(sources)
 }
 
 fn graphql_string_literal(value: &str) -> String {

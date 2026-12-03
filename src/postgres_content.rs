@@ -1520,10 +1520,10 @@ struct ReleaseRevision<'a> {
 
 /// Which existing work may suppress an admission.
 ///
-/// The sync/backfill sweep keeps the established variant-scoped rule: any
-/// ready/active row for a variant means the missing variants are the only work
-/// it should add. An on-demand resolve instead targets the exact current source
-/// version, so it must replace an older source for the same variant.
+/// The scope decides which active rows suppress a new insert: the backfill
+/// sweep suppresses on any active row for the variant, while sync and on-demand
+/// resolve suppress only an active row for the exact current source version and
+/// supersede older source versions before returning.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActiveScope {
     Variant,
@@ -1569,6 +1569,23 @@ async fn admit_polish_variant_in_tx(
         protocol_version: GLOBAL_PROTOCOL_VERSION.to_owned(),
     };
     let identity_id = crate::content_source_identity::identity_id_for(&identity)?;
+    // ADR 0015: admitting the current source retires the same variant's older
+    // work even when the current identity already has a projection. Otherwise
+    // an edit that is reverted (A→B→A) leaves B runnable and publishable after
+    // A is current again. This runs before both early returns. The backfill
+    // sweep keeps its variant scope and does not supersede.
+    if admission.active_scope == ActiveScope::SourceHash {
+        sqlx::query(
+            "UPDATE public.content_work_items SET status = 'superseded', failure_class = NULL, next_retry_at = NULL, retry_expires_at = NULL, retry_after_at = NULL, finished_at = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = now() WHERE canonical_resource_type = 'release' AND canonical_resource_id = $1 AND pipeline = 'polishing' AND variant = $2 AND target_lang = $3 AND protocol_version = $4 AND source_hash <> $5 AND status NOT IN ('cancelled', 'superseded')",
+        )
+        .bind(release_id.to_string())
+        .bind(variant)
+        .bind(TARGET_LANG)
+        .bind(GLOBAL_PROTOCOL_VERSION)
+        .bind(&source_hash)
+        .execute(&mut **tx)
+        .await?;
+    }
     let has_projection: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM public.content_current_result_projections WHERE identity_id = $1)",
     )
@@ -1601,22 +1618,6 @@ async fn admit_polish_variant_in_tx(
     };
     if already_active {
         return Ok(0);
-    }
-    if admission.active_scope == ActiveScope::SourceHash {
-        // ADR 0015: a new source version supersedes the same variant's older
-        // work. This prevents an old queued/backoff/running attempt from
-        // publishing after the current version, and its status change makes the
-        // old attempt's publish ownership check fail as well.
-        sqlx::query(
-            "UPDATE public.content_work_items SET status = 'superseded', failure_class = NULL, next_retry_at = NULL, retry_expires_at = NULL, retry_after_at = NULL, finished_at = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = now() WHERE canonical_resource_type = 'release' AND canonical_resource_id = $1 AND pipeline = 'polishing' AND variant = $2 AND target_lang = $3 AND protocol_version = $4 AND source_hash <> $5 AND status NOT IN ('cancelled', 'superseded')",
-        )
-        .bind(release_id.to_string())
-        .bind(variant)
-        .bind(TARGET_LANG)
-        .bind(GLOBAL_PROTOCOL_VERSION)
-        .bind(&source_hash)
-        .execute(&mut **tx)
-        .await?;
     }
     let snapshot = serde_json::to_string(&json!({
         "source_blocks": item.source_blocks,
@@ -1711,7 +1712,7 @@ where
     E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
     let Some(row) = sqlx::query(
-        "SELECT repo_id, html_url, tag_name, name, body, updated_at, detected_at FROM public.repo_releases WHERE release_id = $1",
+        "SELECT repo_id, html_url, tag_name, name, body, updated_at, detected_at FROM public.repo_releases WHERE release_id = $1 FOR SHARE",
     )
     .bind(release_id)
     .fetch_optional(executor)
@@ -2074,6 +2075,7 @@ pub(crate) async fn admit_release_polish(
     pool: &PgPool,
     release_ids: &[i64],
     fallback_model: &str,
+    supersede_older_sources: bool,
 ) -> Result<usize> {
     if release_ids.is_empty() {
         return Ok(0);
@@ -2118,7 +2120,11 @@ pub(crate) async fn admit_release_polish(
                     revision,
                     fingerprint: &fingerprint,
                     token_estimate: source.token_estimate,
-                    active_scope: ActiveScope::Variant,
+                    active_scope: if supersede_older_sources {
+                        ActiveScope::SourceHash
+                    } else {
+                        ActiveScope::Variant
+                    },
                 },
             )
             .await?;
@@ -3020,12 +3026,12 @@ mod tests {
             .execute(&pool)
             .await?;
 
-            let admitted = admit_release_polish(&pool, &[42], "m1").await?;
+            let admitted = admit_release_polish(&pool, &[42], "m1", false).await?;
             assert_eq!(
                 admitted, 3,
                 "smart plus the two audience reading variants are admitted"
             );
-            let admitted_again = admit_release_polish(&pool, &[42], "m1").await?;
+            let admitted_again = admit_release_polish(&pool, &[42], "m1", false).await?;
             assert_eq!(admitted_again, 0, "an active work item is not re-admitted");
 
             let ai = AiConfig {
@@ -3146,7 +3152,7 @@ mod tests {
             )
             .execute(&pool)
             .await?;
-            let admitted_text = admit_release_polish(&pool, &[46], "m1").await?;
+            let admitted_text = admit_release_polish(&pool, &[46], "m1", false).await?;
             assert_eq!(
                 admitted_text, 3,
                 "admission tolerates the imported bigint cache_hit column for every variant"
@@ -3492,6 +3498,17 @@ mod tests {
             .await?
             .expect("reopened identity is readable");
             assert_eq!(reverted.status, "queued");
+            let retired: String = sqlx::query_scalar(
+                "SELECT status FROM public.content_work_items WHERE canonical_resource_type = 'release' AND canonical_resource_id = '42' AND pipeline = 'polishing' AND variant = $1 AND source_hash = $2",
+            )
+            .bind(variant)
+            .bind(&second_hash)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                retired, "superseded",
+                "the reverted current source retires the edited version"
+            );
             Ok(())
         }
         .await;
@@ -3652,7 +3669,10 @@ mod tests {
             assert!(body.get("resolved").is_none());
             let items = body["items"].as_array().expect("items array");
             assert_eq!(items.len(), 3, "one request item must produce one result");
-            assert_eq!(items[0]["status"], "disabled");
+            assert_eq!(
+                items[0]["status"], "missing",
+                "an absent announcement source keeps the original text"
+            );
             let release_result = items
                 .iter()
                 .find(|item| item["producer_ref"] == "feed.smart:release:42")
@@ -4243,7 +4263,7 @@ mod tests {
                 insert_changed_release(&pool, *id, &format!("v{index}")).await?;
             }
 
-            let admitted = admit_release_polish(&pool, &ids, "m1").await?;
+            let admitted = admit_release_polish(&pool, &ids, "m1", false).await?;
             assert_eq!(
                 admitted,
                 POLISH_ADMISSION_CAP * 3,
@@ -4339,7 +4359,7 @@ mod tests {
 
             // The next sync must fill in the missing audiences. `smart` itself
             // contributes zero, so the return value counts only the new rows.
-            let admitted = admit_release_polish(&pool, &[9_100], "m1").await?;
+            let admitted = admit_release_polish(&pool, &[9_100], "m1", false).await?;
             assert_eq!(
                 admitted, 2,
                 "an existing smart row must not block the audience variants"
