@@ -72,7 +72,7 @@ const loginCardDescription =
 const heroHighlights = [
 	{
 		title: "发布更新",
-		description: "查看发布译文与要点",
+		description: "查看发布润色与要点",
 		icon: Package2,
 	},
 	{

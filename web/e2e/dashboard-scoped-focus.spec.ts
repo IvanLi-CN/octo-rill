@@ -111,7 +111,6 @@ function buildScopedRelease(
 		subject_type: null,
 		html_url: `https://github.com/${repoFullName}/releases/tag/${encodeURIComponent(title)}`,
 		unread: null,
-		translated: null,
 		smart: null,
 		reactions: null,
 	};
@@ -142,7 +141,6 @@ function buildRepoStar(
 			avatar_url: null,
 			html_url: `https://github.com/${login}`,
 		},
-		translated: null,
 		smart: null,
 		reactions: null,
 	};
@@ -542,12 +540,6 @@ async function installScopedFocusMocks(
 				published_at: "2026-04-30T08:00:00Z",
 				is_prerelease: 0,
 				is_draft: 0,
-				translated: {
-					lang: "zh-CN",
-					status: "missing",
-					title: null,
-					summary: null,
-				},
 				smart: {
 					lang: "zh-CN",
 					status: "insufficient",
@@ -574,12 +566,6 @@ async function installScopedFocusMocks(
 				published_at: "2026-04-30T08:00:00Z",
 				is_prerelease: 0,
 				is_draft: 0,
-				translated: {
-					lang: "zh-CN",
-					status: "missing",
-					title: null,
-					summary: null,
-				},
 				smart: {
 					lang: "zh-CN",
 					status: "insufficient",

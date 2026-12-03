@@ -31,7 +31,7 @@
 - `cargo test --locked --all-features`
 - `bash scripts/check-rust-source-quality.sh`
 - `cd web && bun x tsc -b && bun run lint && bun run test:storybook`
-- `bash scripts/pg_seed_suite.sh`：运行阶段 B 的混合行迁移夹具，覆盖翻译行归零、`*_smart` 行完整与重复执行安全。
+- `DATABASE_URL=<admin-postgres-url> python3 scripts/pg_translation_retirement_test.py`：运行阶段 B 的混合行迁移夹具，覆盖翻译行归零、`*_smart` 行完整与重复执行安全。
 - 残留门禁（活路径命中仅允许迁移、退役墓碑、退役测试与文档）：
 
 ```bash

@@ -40,12 +40,6 @@ function releaseItem(index: number, overrides: Record<string, unknown> = {}) {
 		published_at: `2026-05-${String(20 - index).padStart(2, "0")}T08:00:00Z`,
 		is_prerelease: 0,
 		is_draft: 0,
-		translated: {
-			lang: "zh-CN",
-			status: "ready",
-			title: `${tag} 公开 Release`,
-			summary: "公开 Release 页面回归。",
-		},
 		smart: {
 			lang: "zh-CN",
 			status: "ready",
@@ -1915,11 +1909,6 @@ test("public release typed discrete highlight keeps partial targets and replaces
 	).toContainText("1 / 2");
 	await page.getByTitle("下一条高亮记录").click();
 	await expect(page).toHaveURL(/highlight_active=tag%3Av2.2.0/);
-	await expect(
-		page
-			.getByTestId("public-release-page-lane")
-			.getByRole("button", { name: "翻译" }),
-	).toHaveCount(0);
 	await page
 		.getByTestId("public-release-page-lane")
 		.getByRole("button", { name: "原文" })
@@ -2333,13 +2322,6 @@ test("public release tag keeps the shared timeline chrome stable", async ({
 		const target = releaseItem(0, {
 			name: "公开更新记录入口",
 			body: "这次版本把公开仓库的 Release 列表与详情开放为可直接分享的页面，并提供可重试的 REST API。",
-			translated: {
-				lang: "zh-CN",
-				status: "ready",
-				title: "公开更新记录入口",
-				summary:
-					"这次版本把公开仓库的 Release 列表与详情开放为可直接分享的页面，并提供可重试的 REST API。",
-			},
 			smart: {
 				lang: "zh-CN",
 				status: "ready",
@@ -2388,12 +2370,6 @@ test("authenticated footer version link opens the public-only release page", asy
 				repo_full_name: "IvanLi-CN/octo-rill",
 				tag_name: EMBEDDED_FRONTEND_VERSION,
 				name: "Footer public release target",
-				translated: {
-					lang: "zh-CN",
-					status: "ready",
-					title: "Footer public release target",
-					summary: "Footer version links must stay on the public page.",
-				},
 				smart: {
 					lang: "zh-CN",
 					status: "ready",

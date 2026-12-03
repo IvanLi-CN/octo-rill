@@ -145,7 +145,7 @@ test("landing page shows concise login copy for unauthenticated users", async ({
 	).toBeVisible();
 	await expect(
 		page.getByText(
-			"登录后可在同一页面查看发布更新、获星与关注动态，并使用日报与通知入口；发布内容支持中文翻译与要点整理。",
+			"登录后可在同一页面查看发布更新、获星与关注动态，并使用日报与通知入口；发布内容支持中文润色与要点整理。",
 		),
 	).toBeVisible();
 	await expect(page.getByText("发布更新", { exact: true })).toBeVisible();

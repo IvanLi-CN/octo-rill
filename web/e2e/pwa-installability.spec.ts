@@ -587,7 +587,6 @@ function cachedReleaseFeedItem() {
 		html_url: "https://github.com/IvanLi-CN/octo-rill/releases/tag/v0.8.0",
 		unread: null,
 		actor: null,
-		translated: null,
 		smart: null,
 		reactions: null,
 	};

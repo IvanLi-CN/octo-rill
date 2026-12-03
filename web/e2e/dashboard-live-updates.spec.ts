@@ -27,7 +27,6 @@ function buildReleaseFeedItem(id: string, title: string) {
 		subject_type: null,
 		html_url: `https://github.com/openai/codex/releases/tag/v${id}`,
 		unread: null,
-		translated: null,
 		smart: null,
 		reactions: null,
 	};

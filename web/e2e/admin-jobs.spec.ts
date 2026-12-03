@@ -34,7 +34,6 @@ type AdminJobsMockOptions = {
 	failureRules?: MockFailureRule[];
 	emitStreamEvents?: boolean;
 	emitLlmSchedulerEvents?: boolean;
-	emitTranslationEvents?: boolean;
 	emitSubscriptionProgressEvents?: boolean;
 	currentUserLogin?: string;
 	activityRefreshOnSecondRequest?: boolean;
@@ -59,7 +58,6 @@ function collectionActivityFixture(recordId: string, title: string) {
 		title,
 		repository: "octo-demo/release-lab",
 		source_time: sourceTime,
-		translation_status: "queued",
 		polish_status: "ready",
 		composite_status: "processing",
 	};
@@ -151,12 +149,11 @@ async function installAdminJobsMocks(
 			updated_at: "2026-02-26T02:01:00Z",
 		},
 		{
-			id: "task-running-1",
-			task_type: "translation.generate",
-			task_group: "translation",
+			id: "task-smart-running-1",
+			task_type: "sync.repo_release",
 			legacy: false,
 			status: "running",
-			source: "api.translate",
+			source: "api.summarize_release_smart",
 			requested_by: CURRENT_USER_ID,
 			parent_task_id: null,
 			cancel_requested: false,
@@ -167,12 +164,11 @@ async function installAdminJobsMocks(
 			updated_at: "2026-02-26T01:00:20Z",
 		},
 		{
-			id: "task-translate-batch-1",
-			task_type: "translate.release.batch",
-			task_group: "translation",
+			id: "task-smart-batch-1",
+			task_type: "summarize.release.smart.batch",
 			legacy: false,
 			status: "succeeded",
-			source: "api.translate_releases_batch_stream",
+			source: "api.summarize_releases_smart_batch",
 			requested_by: CURRENT_USER_ID,
 			parent_task_id: null,
 			cancel_requested: false,
@@ -394,11 +390,11 @@ async function installAdminJobsMocks(
 		{
 			id: "llm-call-1",
 			status: "failed",
-			source: "job.api.translate_release",
+			source: "job.api.summarize_release_smart",
 			model: "gpt-4o-mini",
 			requested_by: CURRENT_USER_ID,
-			parent_task_id: "task-running-1",
-			parent_task_type: "translation.generate",
+			parent_task_id: "task-smart-running-1",
+			parent_task_type: "sync.repo_release",
 			max_tokens: 900,
 			attempt_count: 3,
 			scheduler_wait_ms: 1200,
@@ -409,8 +405,8 @@ async function installAdminJobsMocks(
 			cached_input_tokens: 640,
 			total_tokens: 1230,
 			input_messages_json: JSON.stringify([
-				{ role: "system", content: "You are a release translator." },
-				{ role: "user", content: "translate notes to Chinese" },
+				{ role: "system", content: "You are a release summarizer." },
+				{ role: "user", content: "summarize notes in Chinese" },
 				{ role: "assistant", content: "收到，我将输出三条重点。" },
 				{ role: "user", content: "请强调排障价值" },
 			]),
@@ -445,11 +441,11 @@ async function installAdminJobsMocks(
 		{
 			id: "llm-call-2",
 			status: "running",
-			source: "api.translate_releases_batch",
+			source: "api.summarize_releases_smart_batch",
 			model: "gpt-4o-mini",
 			requested_by: CURRENT_USER_ID,
-			parent_task_id: "task-translate-batch-1",
-			parent_task_type: "translate.release.batch",
+			parent_task_id: "task-smart-batch-1",
+			parent_task_type: "summarize.release.smart.batch",
 			max_tokens: 900,
 			attempt_count: 1,
 			scheduler_wait_ms: 80,
@@ -483,7 +479,7 @@ async function installAdminJobsMocks(
 		{
 			id: "llm-call-3",
 			status: "queued",
-			source: "translation.scheduler.deadline",
+			source: "scheduler.polish_backfill",
 			model: "gpt-4o-mini",
 			requested_by: null,
 			parent_task_id: null,
@@ -642,533 +638,11 @@ async function installAdminJobsMocks(
 		next_started_at: null,
 	};
 
-	const recentRunningWorkerUpdatedAt = new Date(
-		Date.now() - 75_000,
-	).toISOString();
-
-	const completedTranslationRequest = {
-		id: "req-translation-1",
-		status: "completed",
-		source: "feed.auto_translate",
-		request_origin: "user",
-		requested_by: CURRENT_USER_ID,
-		scope_user_id: CURRENT_USER_ID,
-		producer_ref: "feed.auto_translate:release:290978079",
-		kind: "release_detail",
-		variant: "feed_body",
-		entity_id: "290978079",
-		batch_id: "batch-translation-1",
-		created_at: "2026-02-26T04:00:00Z",
-		started_at: "2026-02-26T04:00:01Z",
-		finished_at: "2026-02-26T04:00:03Z",
-		updated_at: "2026-02-26T04:00:03Z",
-	};
-
-	const completedTranslationWorkers = [
-		{
-			worker_id: "translation-worker-1",
-			worker_slot: 1,
-			worker_kind: "general",
-			status: "idle",
-			current_batch_id: null,
-			request_count: 0,
-			work_item_count: 0,
-			trigger_reason: null,
-			updated_at: "2026-02-26T04:00:03Z",
-			error_text: null,
-			error_code: null,
-			error_summary: null,
-			error_detail: null,
-		},
-		{
-			worker_id: "translation-worker-2",
-			worker_slot: 2,
-			worker_kind: "general",
-			status: "idle",
-			current_batch_id: null,
-			request_count: 0,
-			work_item_count: 0,
-			trigger_reason: null,
-			updated_at: "2026-02-26T04:00:03Z",
-			error_text: null,
-			error_code: null,
-			error_summary: null,
-			error_detail: null,
-		},
-		{
-			worker_id: "translation-worker-3",
-			worker_slot: 3,
-			worker_kind: "general",
-			status: "idle",
-			current_batch_id: null,
-			request_count: 0,
-			work_item_count: 0,
-			trigger_reason: null,
-			updated_at: "2026-02-26T04:00:03Z",
-			error_text: null,
-			error_code: null,
-			error_summary: null,
-			error_detail: null,
-		},
-		{
-			worker_id: "translation-worker-4",
-			worker_slot: 4,
-			worker_kind: "user_dedicated",
-			status: "idle",
-			current_batch_id: null,
-			request_count: 0,
-			work_item_count: 0,
-			trigger_reason: null,
-			updated_at: "2026-02-26T04:00:03Z",
-			error_text: null,
-			error_code: null,
-			error_summary: null,
-			error_detail: null,
-		},
-	];
-
-	const pendingTranslationWorkers = [
-		{
-			worker_id: "translation-worker-1",
-			worker_slot: 1,
-			worker_kind: "general",
-			status: "idle",
-			current_batch_id: null,
-			request_count: 0,
-			work_item_count: 0,
-			trigger_reason: null,
-			updated_at: "2026-02-26T04:00:00Z",
-			error_text: null,
-			error_code: null,
-			error_summary: null,
-			error_detail: null,
-		},
-		{
-			worker_id: "translation-worker-2",
-			worker_slot: 2,
-			worker_kind: "general",
-			status: "idle",
-			current_batch_id: null,
-			request_count: 0,
-			work_item_count: 0,
-			trigger_reason: null,
-			updated_at: "2026-02-26T04:00:00Z",
-			error_text: null,
-			error_code: null,
-			error_summary: null,
-			error_detail: null,
-		},
-		{
-			worker_id: "translation-worker-3",
-			worker_slot: 3,
-			worker_kind: "general",
-			status: "idle",
-			current_batch_id: null,
-			request_count: 0,
-			work_item_count: 0,
-			trigger_reason: null,
-			updated_at: "2026-02-26T04:00:00Z",
-			error_text: null,
-			error_code: null,
-			error_summary: null,
-			error_detail: null,
-		},
-		{
-			worker_id: "translation-worker-4",
-			worker_slot: 4,
-			worker_kind: "user_dedicated",
-			status: "running",
-			current_batch_id: "batch-translation-1",
-			request_count: 1,
-			work_item_count: 1,
-			trigger_reason: "deadline",
-			updated_at: recentRunningWorkerUpdatedAt,
-			error_text: null,
-			error_code: null,
-			error_summary: null,
-			error_detail: null,
-		},
-	];
-	let translationRuntimeOverride: {
-		general_worker_concurrency: number;
-		dedicated_worker_concurrency: number;
-		workers: typeof completedTranslationWorkers;
-	} | null = null;
-
-	function buildIdleTranslationWorkers(
-		generalWorkerConcurrency: number,
-		dedicatedWorkerConcurrency: number,
-	) {
-		return [
-			...Array.from({ length: generalWorkerConcurrency }, (_, index) => ({
-				worker_id: `translation-worker-general-${index + 1}`,
-				worker_slot: index + 1,
-				worker_kind: "general" as const,
-				status: "idle" as const,
-				current_batch_id: null,
-				request_count: 0,
-				work_item_count: 0,
-				trigger_reason: null,
-				updated_at: "2026-02-26T04:00:03Z",
-				error_text: null,
-				error_code: null,
-				error_summary: null,
-				error_detail: null,
-			})),
-			...Array.from({ length: dedicatedWorkerConcurrency }, (_, index) => ({
-				worker_id: `translation-worker-user-dedicated-${index + 1}`,
-				worker_slot: generalWorkerConcurrency + index + 1,
-				worker_kind: "user_dedicated" as const,
-				status: "idle" as const,
-				current_batch_id: null,
-				request_count: 0,
-				work_item_count: 0,
-				trigger_reason: null,
-				updated_at: "2026-02-26T04:00:03Z",
-				error_text: null,
-				error_code: null,
-				error_summary: null,
-				error_detail: null,
-			})),
-		];
-	}
-
-	const completedTranslationRequestItem = {
-		producer_ref: "feed.auto_translate:release:290978079",
-		entity_id: "290978079",
-		kind: "release_detail",
-		variant: "feed_body",
-		status: "ready",
-		title_zh: "发布说明 290978079",
-		summary_md: null,
-		body_md: "- 修复了调度窗口\n- 保持单请求语义",
-		error: null,
-		error_code: null,
-		error_summary: null,
-		error_detail: null,
-		work_item_id: "work-translation-1",
-		batch_id: "batch-translation-1",
-	};
-
-	const completedTranslationBatch = {
-		id: "batch-translation-1",
-		status: "completed",
-		trigger_reason: "deadline",
-		worker_slot: 4,
-		request_count: 1,
-		item_count: 1,
-		estimated_input_tokens: 512,
-		created_at: "2026-02-26T04:00:01Z",
-		started_at: "2026-02-26T04:00:01Z",
-		finished_at: "2026-02-26T04:00:03Z",
-		updated_at: "2026-02-26T04:00:03Z",
-		result_summary: {
-			ready: 1,
-			error: 0,
-			missing: 0,
-			disabled: 0,
-			queued: 0,
-			running: 0,
-		},
-		business_outcome: {
-			code: "ok",
-			label: "业务成功",
-			message: "批次与条目均已成功完成。",
-		},
-	};
-
-	const completedTranslationBatchDetail = {
-		batch: completedTranslationBatch,
-		items: [completedTranslationRequestItem],
-		llm_calls: [
-			{
-				id: "llm-translation-1",
-				status: "succeeded",
-				source: "translation.scheduler.deadline",
-				model: "gpt-4o-mini",
-				scheduler_wait_ms: 240,
-				duration_ms: 820,
-				created_at: "2026-02-26T04:00:01Z",
-				failure_class: null,
-				final_model: "gpt-4o-mini",
-				fallback_count: 0,
-				retry_scheduled_at: null,
-				recovery_attempt_count: 0,
-				attempt_history: [],
-			},
-		],
-	};
-
-	const emitTranslationEvents = options.emitTranslationEvents ?? false;
-	let translationEventDelivered = !emitTranslationEvents;
 	const emitLlmSchedulerEvents = options.emitLlmSchedulerEvents ?? false;
 	let llmSchedulerEventDelivered = !emitLlmSchedulerEvents;
 	const emitSubscriptionProgressEvents =
 		options.emitSubscriptionProgressEvents ?? false;
 	let subscriptionProgressEventDelivered = !emitSubscriptionProgressEvents;
-	const translationViewResponseCounts = new Map<string, number>();
-
-	function shouldServeCompletedTranslationView(key: string) {
-		const nextCount = (translationViewResponseCounts.get(key) ?? 0) + 1;
-		translationViewResponseCounts.set(key, nextCount);
-		if (!emitTranslationEvents) {
-			return true;
-		}
-		return translationEventDelivered && nextCount > 1;
-	}
-
-	function buildTranslationStatus(completed: boolean) {
-		if (translationRuntimeOverride) {
-			const busyWorkers = translationRuntimeOverride.workers.filter(
-				(worker) => worker.status === "running",
-			).length;
-			const idleWorkers = translationRuntimeOverride.workers.filter(
-				(worker) => worker.status === "idle",
-			).length;
-			return {
-				scheduler_enabled: true,
-				llm_enabled: true,
-				scan_interval_ms: 250,
-				batch_token_threshold: 1800,
-				ai_model_context_limit: llmSchedulerStatus.ai_model_context_limit,
-				effective_model_input_limit:
-					llmSchedulerStatus.effective_model_input_limit,
-				effective_model_input_limit_source:
-					llmSchedulerStatus.effective_model_input_limit_source,
-				general_worker_concurrency:
-					translationRuntimeOverride.general_worker_concurrency,
-				dedicated_worker_concurrency:
-					translationRuntimeOverride.dedicated_worker_concurrency,
-				worker_concurrency:
-					translationRuntimeOverride.general_worker_concurrency +
-					translationRuntimeOverride.dedicated_worker_concurrency,
-				target_general_worker_concurrency:
-					translationRuntimeOverride.general_worker_concurrency,
-				target_dedicated_worker_concurrency:
-					translationRuntimeOverride.dedicated_worker_concurrency,
-				target_worker_concurrency:
-					translationRuntimeOverride.general_worker_concurrency +
-					translationRuntimeOverride.dedicated_worker_concurrency,
-				idle_workers: idleWorkers,
-				busy_workers: busyWorkers,
-				workers: translationRuntimeOverride.workers,
-				queued_requests: 0,
-				queued_work_items: 0,
-				running_batches: 0,
-				requests_24h: 1,
-				completed_batches_24h: 1,
-				clean_completed_batches_24h: 1,
-				completed_with_issues_batches_24h: 0,
-				failed_batches_24h: 0,
-				error_work_items_24h: 0,
-				missing_work_items_24h: 0,
-				avg_wait_ms_24h: 320,
-				last_batch_finished_at: "2026-02-26T04:00:03Z",
-			};
-		}
-		if (completed) {
-			return {
-				scheduler_enabled: true,
-				llm_enabled: true,
-				scan_interval_ms: 250,
-				batch_token_threshold: 1800,
-				ai_model_context_limit: llmSchedulerStatus.ai_model_context_limit,
-				effective_model_input_limit:
-					llmSchedulerStatus.effective_model_input_limit,
-				effective_model_input_limit_source:
-					llmSchedulerStatus.effective_model_input_limit_source,
-				general_worker_concurrency: 3,
-				dedicated_worker_concurrency: 1,
-				worker_concurrency: 4,
-				target_general_worker_concurrency: 3,
-				target_dedicated_worker_concurrency: 1,
-				target_worker_concurrency: 4,
-				idle_workers: 4,
-				busy_workers: 0,
-				workers: completedTranslationWorkers,
-				queued_requests: 0,
-				queued_work_items: 0,
-				running_batches: 0,
-				requests_24h: 1,
-				completed_batches_24h: 1,
-				clean_completed_batches_24h: 1,
-				completed_with_issues_batches_24h: 0,
-				failed_batches_24h: 0,
-				error_work_items_24h: 0,
-				missing_work_items_24h: 0,
-				avg_wait_ms_24h: 320,
-				last_batch_finished_at: "2026-02-26T04:00:03Z",
-			};
-		}
-
-		return {
-			scheduler_enabled: true,
-			llm_enabled: true,
-			scan_interval_ms: 250,
-			batch_token_threshold: 1800,
-			ai_model_context_limit: llmSchedulerStatus.ai_model_context_limit,
-			effective_model_input_limit:
-				llmSchedulerStatus.effective_model_input_limit,
-			effective_model_input_limit_source:
-				llmSchedulerStatus.effective_model_input_limit_source,
-			general_worker_concurrency: 3,
-			dedicated_worker_concurrency: 1,
-			worker_concurrency: 4,
-			target_general_worker_concurrency: 3,
-			target_dedicated_worker_concurrency: 1,
-			target_worker_concurrency: 4,
-			idle_workers: 3,
-			busy_workers: 1,
-			workers: pendingTranslationWorkers,
-			queued_requests: 1,
-			queued_work_items: 1,
-			running_batches: 1,
-			requests_24h: 1,
-			completed_batches_24h: 0,
-			clean_completed_batches_24h: 0,
-			completed_with_issues_batches_24h: 0,
-			failed_batches_24h: 0,
-			error_work_items_24h: 0,
-			missing_work_items_24h: 0,
-			avg_wait_ms_24h: null,
-			last_batch_finished_at: null,
-		};
-	}
-
-	function buildTranslationRequests(completed: boolean) {
-		if (completed) {
-			return [completedTranslationRequest];
-		}
-
-		return [
-			{
-				...completedTranslationRequest,
-				status: "queued",
-				batch_id: null,
-				started_at: null,
-				finished_at: null,
-				updated_at: "2026-02-26T04:00:00Z",
-			},
-		];
-	}
-
-	function buildTranslationRequestDetail(completed: boolean) {
-		const [request] = buildTranslationRequests(completed);
-		return {
-			request,
-			result: completed
-				? completedTranslationRequestItem
-				: {
-						...completedTranslationRequestItem,
-						status: "queued",
-						title_zh: null,
-						summary_md: null,
-						batch_id: null,
-					},
-		};
-	}
-
-	function buildTranslationBatches(completed: boolean) {
-		return completed ? [completedTranslationBatch] : [];
-	}
-
-	function buildTranslationBatchDetail() {
-		return completedTranslationBatchDetail;
-	}
-
-	function buildTranslationAttemptEvents(entityId: string | null) {
-		if (entityId !== "290978079") return [];
-		return [
-			{
-				id: 1,
-				work_item_id: "work-translation-1",
-				request_id: "req-translation-1",
-				batch_id: null,
-				scope_user_id: CURRENT_USER_ID,
-				kind: "release_detail",
-				variant: "feed_body",
-				entity_id: "290978079",
-				target_lang: "zh-CN",
-				attempt_no: 1,
-				trigger: "initial",
-				event_type: "attempt_queued",
-				result_status: null,
-				error_code: null,
-				error_summary: null,
-				failure_class: null,
-				retry_eligible: false,
-				next_retry_at: null,
-				llm_call_ids: [],
-				created_at: "2026-04-15T03:23:00Z",
-			},
-			{
-				id: 2,
-				work_item_id: "work-translation-1",
-				request_id: null,
-				batch_id: "batch-translation-1",
-				scope_user_id: CURRENT_USER_ID,
-				kind: "release_detail",
-				variant: "feed_body",
-				entity_id: "290978079",
-				target_lang: "zh-CN",
-				attempt_no: 1,
-				trigger: "initial",
-				event_type: "attempt_completed",
-				result_status: "error",
-				error_code: "markdown_structure_mismatch",
-				error_summary: "Markdown 结构校验失败",
-				failure_class: "transient",
-				retry_eligible: true,
-				next_retry_at: "2026-04-15T03:25:00Z",
-				llm_call_ids: ["llm-call-1"],
-				created_at: "2026-04-15T03:23:11Z",
-			},
-			{
-				id: 3,
-				work_item_id: "work-translation-1",
-				request_id: null,
-				batch_id: "batch-translation-1",
-				scope_user_id: CURRENT_USER_ID,
-				kind: "release_detail",
-				variant: "feed_body",
-				entity_id: "290978079",
-				target_lang: "zh-CN",
-				attempt_no: 2,
-				trigger: "automatic_recovery",
-				event_type: "retry_scheduled",
-				result_status: "error",
-				error_code: "markdown_structure_mismatch",
-				error_summary: "Markdown 结构校验失败",
-				failure_class: "transient",
-				retry_eligible: true,
-				next_retry_at: "2026-04-15T03:25:00Z",
-				llm_call_ids: ["llm-call-1"],
-				created_at: "2026-04-15T03:23:11Z",
-			},
-			{
-				id: 4,
-				work_item_id: "work-translation-1",
-				request_id: null,
-				batch_id: null,
-				scope_user_id: CURRENT_USER_ID,
-				kind: "release_detail",
-				variant: "feed_body",
-				entity_id: "290978079",
-				target_lang: "zh-CN",
-				attempt_no: 2,
-				trigger: "automatic_recovery",
-				event_type: "attempt_queued",
-				result_status: null,
-				error_code: null,
-				error_summary: null,
-				failure_class: null,
-				retry_eligible: false,
-				next_retry_at: null,
-				llm_call_ids: [],
-				created_at: "2026-04-15T03:25:00Z",
-			},
-		];
-	}
 
 	const slots = Array.from({ length: 24 }, (_, hour) => ({
 		hour_utc: hour,
@@ -1297,16 +771,20 @@ async function installAdminJobsMocks(
 				if (status !== "all" && task.status !== status) return false;
 				if (taskType && task.task_type !== taskType) return false;
 				if (excludeTaskType && task.task_type === excludeTaskType) return false;
+				// The generated catalogue still lags the smart-batch task type; the
+				// backend schedules it on the realtime lane.
+				const lane =
+					task.task_type === "summarize.release.smart.batch"
+						? "realtime"
+						: TASK_LANE_BY_TYPE[task.task_type];
 				if (taskGroup === "scheduled") {
-					return TASK_LANE_BY_TYPE[task.task_type] === "scheduled";
+					return lane === "scheduled";
 				}
 				if (taskGroup === "realtime") {
-					return (
-						!task.legacy && TASK_LANE_BY_TYPE[task.task_type] === "realtime"
-					);
+					return !task.legacy && lane === "realtime";
 				}
 				if (taskGroup === "user_sync") {
-					return TASK_LANE_BY_TYPE[task.task_type] === "user_sync";
+					return lane === "user_sync";
 				}
 				if (taskGroup === "legacy") {
 					return task.legacy;
@@ -1393,8 +871,8 @@ async function installAdminJobsMocks(
 				"event: job.event",
 				`data: ${JSON.stringify({
 					event_id: "evt-stream-9001",
-					task_id: "task-running-1",
-					task_type: "translation.generate",
+					task_id: "task-smart-running-1",
+					task_type: "sync.repo_release",
 					status: "running",
 					event_type: "task.running",
 					created_at: "2026-02-26T01:00:05Z",
@@ -1405,7 +883,7 @@ async function installAdminJobsMocks(
 					event_id: "evt-stream-9101",
 					call_id: "llm-call-2",
 					status: "succeeded",
-					source: "api.translate_releases_batch",
+					source: "api.summarize_releases_smart_batch",
 					requested_by: CURRENT_USER_ID,
 					parent_task_id: null,
 					event_type: "llm.succeeded",
@@ -1432,43 +910,6 @@ async function installAdminJobsMocks(
 						in_flight_calls: llmSchedulerStatus.in_flight_calls,
 						event_type: "llm.scheduler.updated",
 						created_at: "2026-02-26T03:00:02Z",
-					})}`,
-					"",
-				);
-			}
-
-			if (emitTranslationEvents && !translationEventDelivered) {
-				await sleep(200);
-				translationEventDelivered = true;
-				streamBody.push(
-					"event: translation.event",
-					`data: ${JSON.stringify({
-						event_id: "worker:2026-02-26T04:00:03Z:translation-worker-4",
-						resource_type: "worker",
-						resource_id: "translation-worker-4",
-						status: "idle",
-						event_type: "translation.worker.updated",
-						created_at: "2026-02-26T04:00:03Z",
-					})}`,
-					"",
-					"event: translation.event",
-					`data: ${JSON.stringify({
-						event_id: "request:2026-02-26T04:00:03Z:req-translation-1",
-						resource_type: "request",
-						resource_id: "req-translation-1",
-						status: "completed",
-						event_type: "translation.request.updated",
-						created_at: "2026-02-26T04:00:03Z",
-					})}`,
-					"",
-					"event: translation.event",
-					`data: ${JSON.stringify({
-						event_id: "batch:2026-02-26T04:00:03Z:batch-translation-1",
-						resource_type: "batch",
-						resource_id: "batch-translation-1",
-						status: "completed",
-						event_type: "translation.batch.updated",
-						created_at: "2026-02-26T04:00:03Z",
 					})}`,
 					"",
 				);
@@ -1612,7 +1053,6 @@ async function installAdminJobsMocks(
 							failed_count: 0,
 							degraded: false,
 							failure_reasons: {},
-							translations_enqueued: 0,
 						}),
 					},
 					events: [],
@@ -1709,7 +1149,7 @@ async function installAdminJobsMocks(
 					404,
 				);
 			}
-			if (taskId === "task-translate-batch-1") {
+			if (taskId === "task-smart-batch-1") {
 				return json(route, {
 					task: {
 						...task,
@@ -1736,7 +1176,7 @@ async function installAdminJobsMocks(
 						business_outcome: {
 							code: "failed",
 							label: "业务失败",
-							message: "任务运行完成，但全部翻译项失败。",
+							message: "任务运行完成，但全部润色项失败。",
 						},
 						translate_release_batch: {
 							target_user_id: CURRENT_USER_ID,
@@ -1756,13 +1196,13 @@ async function installAdminJobsMocks(
 								{
 									release_id: "290978079",
 									item_status: "error",
-									item_error: "translation failed",
+									item_error: "polish failed",
 									last_event_at: "2026-02-26T01:10:30Z",
 								},
 								{
 									release_id: "290980132",
 									item_status: "error",
-									item_error: "translation failed",
+									item_error: "polish failed",
 									last_event_at: "2026-02-26T01:10:32Z",
 								},
 							],
@@ -1776,7 +1216,7 @@ async function installAdminJobsMocks(
 								stage: "release",
 								release_id: "290978079",
 								item_status: "error",
-								item_error: "translation failed",
+								item_error: "polish failed",
 							}),
 							created_at: "2026-02-26T01:10:30Z",
 						},
@@ -2470,45 +1910,6 @@ async function installAdminJobsMocks(
 			pathname.startsWith("/api/admin/jobs/llm/calls/")
 		) {
 			const callId = pathname.split("/").at(-1) ?? "";
-			if (callId === "llm-translation-1") {
-				return json(route, {
-					id: "llm-translation-1",
-					status: "succeeded",
-					source: "translation.scheduler.deadline",
-					model: "gpt-4o-mini",
-					requested_by: null,
-					parent_task_id: null,
-					parent_task_type: null,
-					max_tokens: 900,
-					attempt_count: 1,
-					scheduler_wait_ms: 240,
-					first_token_wait_ms: 120,
-					duration_ms: 820,
-					input_tokens: 420,
-					output_tokens: 110,
-					cached_input_tokens: 0,
-					total_tokens: 530,
-					input_messages_json: JSON.stringify([
-						{ role: "user", content: "translate grouped items" },
-					]),
-					output_messages_json: JSON.stringify([
-						{ role: "assistant", content: "- grouped result" },
-					]),
-					prompt_text: "translate grouped items",
-					response_text: "- grouped result",
-					error_text: null,
-					failure_class: null,
-					final_model: "gpt-4o-mini",
-					fallback_count: 0,
-					retry_scheduled_at: null,
-					recovery_attempt_count: 0,
-					attempt_history: [],
-					created_at: "2026-02-26T04:00:01Z",
-					started_at: "2026-02-26T04:00:01Z",
-					finished_at: "2026-02-26T04:00:02Z",
-					updated_at: "2026-02-26T04:00:02Z",
-				});
-			}
 			const item = llmCalls.find((call) => call.id === callId);
 			if (!item) {
 				return json(
@@ -2540,111 +1941,6 @@ async function installAdminJobsMocks(
 				task_id: pathname.split("/").at(-2),
 				status: "running",
 			});
-		}
-
-		if (
-			req.method() === "GET" &&
-			pathname === "/api/admin/jobs/translations/status"
-		) {
-			return json(
-				route,
-				buildTranslationStatus(shouldServeCompletedTranslationView("status")),
-			);
-		}
-
-		if (
-			req.method() === "PATCH" &&
-			pathname === "/api/admin/jobs/translations/runtime-config"
-		) {
-			const body = (req.postDataJSON() ?? {}) as {
-				general_worker_concurrency?: number;
-				dedicated_worker_concurrency?: number;
-			};
-			translationRuntimeOverride = {
-				general_worker_concurrency: Number(
-					body.general_worker_concurrency ?? 1,
-				),
-				dedicated_worker_concurrency: Number(
-					body.dedicated_worker_concurrency ?? 1,
-				),
-				workers: buildIdleTranslationWorkers(
-					Number(body.general_worker_concurrency ?? 1),
-					Number(body.dedicated_worker_concurrency ?? 1),
-				),
-			};
-			return json(route, buildTranslationStatus(true));
-		}
-
-		if (
-			req.method() === "GET" &&
-			pathname === "/api/admin/jobs/translations/requests"
-		) {
-			const requests = buildTranslationRequests(
-				shouldServeCompletedTranslationView("requests"),
-			);
-			return json(route, {
-				items: requests,
-				page: 1,
-				page_size: 20,
-				total: requests.length,
-			});
-		}
-
-		if (
-			req.method() === "GET" &&
-			pathname === "/api/admin/jobs/translations/attempt-events"
-		) {
-			const page = Math.max(1, Number(url.searchParams.get("page") ?? "1"));
-			const pageSize = Math.max(
-				1,
-				Number(url.searchParams.get("page_size") ?? "20"),
-			);
-			const items =
-				url.searchParams.get("kind") === "release_detail" &&
-				url.searchParams.get("variant") === "feed_body"
-					? buildTranslationAttemptEvents(url.searchParams.get("entity_id"))
-					: [];
-			const offset = (page - 1) * pageSize;
-			return json(route, {
-				items: items.slice(offset, offset + pageSize),
-				page,
-				page_size: pageSize,
-				total: items.length,
-			});
-		}
-
-		if (
-			req.method() === "GET" &&
-			pathname.startsWith("/api/admin/jobs/translations/requests/")
-		) {
-			return json(
-				route,
-				buildTranslationRequestDetail(
-					shouldServeCompletedTranslationView("request_detail"),
-				),
-			);
-		}
-
-		if (
-			req.method() === "GET" &&
-			pathname === "/api/admin/jobs/translations/batches"
-		) {
-			const batches = buildTranslationBatches(
-				shouldServeCompletedTranslationView("batches"),
-			);
-			return json(route, {
-				items: batches,
-				page: 1,
-				page_size: 20,
-				total: batches.length,
-			});
-		}
-
-		if (
-			req.method() === "GET" &&
-			pathname.startsWith("/api/admin/jobs/translations/batches/")
-		) {
-			return json(route, buildTranslationBatchDetail());
 		}
 
 		if (req.method() === "GET" && pathname === "/api/admin/jobs/scheduled") {
@@ -2709,54 +2005,34 @@ test("admin can manage jobs center", async ({ page }) => {
 		"监控系统内部任务，并支持重试与取消。",
 	);
 
-	await expect(page.getByText("translation.generate")).toBeVisible();
+	await expect(page.getByText("sync.repo_release")).toBeVisible();
 	await expect(page.getByText("brief.daily_slot")).toHaveCount(0);
 	await expect(page.getByText("sync.subscriptions")).toHaveCount(0);
 	await page.getByRole("button", { name: "详情" }).first().click();
 	const taskSheet = page.getByRole("dialog", { name: "任务详情" });
 	await expect(taskSheet).toBeVisible();
 	await expect(page).toHaveURL(
-		/\/admin\/jobs\/tasks\/task-running-1\?from=realtime$/,
+		/\/admin\/jobs\/tasks\/task-smart-running-1\?from=realtime$/,
 	);
 	await page.getByRole("button", { name: "关闭", exact: true }).click();
 	await expect(taskSheet).toHaveCount(0);
 	await expect(page).toHaveURL(/\/admin\/jobs$/);
 
-	const translateTaskCard = page
-		.getByText("ID: task-translate-batch-1")
+	const smartBatchTaskCard = page
+		.getByText("ID: task-smart-batch-1")
 		.locator("xpath=ancestor::div[.//button[normalize-space()='详情']][1]");
-	await translateTaskCard.getByRole("button", { name: "详情" }).click();
+	await smartBatchTaskCard.getByRole("button", { name: "详情" }).click();
 	await expect(taskSheet).toBeVisible();
 	await expect(
-		page.getByText("task-translate-batch-1", { exact: true }),
+		page.getByText("task-smart-batch-1", { exact: true }),
 	).toBeVisible();
 	await expect(page.getByText("业务结果：业务失败")).toBeVisible();
 	await expect(
 		page.getByText("仅展示最近 2 条事件（已加载 2/4）。"),
 	).toBeVisible();
 	await expect(
-		page.getByText("Release #290978079 · error · translation failed"),
+		page.getByText("Release #290978079 · error · polish failed"),
 	).toBeVisible();
-	const taskLlmDetailButton = page.getByRole("button", {
-		name: "查看 LLM 详情",
-	});
-	await taskLlmDetailButton.scrollIntoViewIfNeeded();
-	await taskLlmDetailButton.click();
-	const taskLlmSheet = page.getByRole("dialog", {
-		name: "任务详情 · LLM 调用详情",
-	});
-	await expect(taskLlmSheet).toBeVisible();
-	await expect(page).toHaveURL(
-		/\/admin\/jobs\/tasks\/task-translate-batch-1\/llm\/llm-call-2\?from=realtime$/,
-	);
-	await expect(
-		page.getByText("来源：api.translate_releases_batch"),
-	).toBeVisible();
-	await page.getByRole("button", { name: "返回任务详情" }).click();
-	await expect(taskSheet).toBeVisible();
-	await expect(page).toHaveURL(
-		/\/admin\/jobs\/tasks\/task-translate-batch-1\?from=realtime$/,
-	);
 	await page.getByRole("button", { name: "关闭", exact: true }).click();
 	await expect(taskSheet).toHaveCount(0);
 	await expect(page).toHaveURL(/\/admin\/jobs$/);
@@ -2975,12 +2251,16 @@ test("admin can manage jobs center", async ({ page }) => {
 	await expect(page.getByText("调度器状态")).toHaveCount(0);
 	await expect(page.getByText("等待 / 进行中")).toHaveCount(0);
 	await expect(page.getByText("近24h 调用 / 失败")).toBeVisible();
-	await expect(page.getByText("api.translate_releases_batch")).toBeVisible();
+	await expect(
+		page.getByText("api.summarize_releases_smart_batch"),
+	).toBeVisible();
 	await page
 		.getByRole("textbox", { name: "LLM 调用来源筛选" })
-		.fill("job.api.translate_release");
-	await expect(page.getByText("job.api.translate_release")).toBeVisible();
-	await expect(page.getByText("api.translate_releases_batch")).toHaveCount(0);
+		.fill("job.api.summarize_release_smart");
+	await expect(page.getByText("job.api.summarize_release_smart")).toBeVisible();
+	await expect(
+		page.getByText("api.summarize_releases_smart_batch"),
+	).toHaveCount(0);
 
 	const llmCallCard = page
 		.getByText("ID: llm-call-1")
@@ -2998,7 +2278,7 @@ test("admin can manage jobs center", async ({ page }) => {
 	await expect(page.getByText("Token（输入 / 输出 / 缓存）")).toBeVisible();
 	await page.getByRole("button", { name: "查看父任务" }).click();
 	await expect(page).toHaveURL(
-		/\/admin\/jobs\/tasks\/task-running-1\?from=llm$/,
+		/\/admin\/jobs\/tasks\/task-smart-running-1\?from=llm$/,
 	);
 	await expect(taskSheet).toBeVisible();
 	await page.getByRole("button", { name: "关闭", exact: true }).click();
@@ -3158,10 +2438,10 @@ test("admin jobs tabs are URL-driven and support deep links plus history", async
 	await expect(page).toHaveURL(/\/admin\/jobs\/llm$/);
 	await expect(page.getByRole("heading", { name: "LLM 调度" })).toBeVisible();
 
-	await page.goto("/admin/jobs/tasks/task-running-1", {
+	await page.goto("/admin/jobs/tasks/task-smart-running-1", {
 		waitUntil: "domcontentloaded",
 	});
-	await expect(page).toHaveURL(/\/admin\/jobs\/tasks\/task-running-1$/);
+	await expect(page).toHaveURL(/\/admin\/jobs\/tasks\/task-smart-running-1$/);
 	await expect(page.getByRole("dialog", { name: "任务详情" })).toBeVisible();
 	await page.getByRole("button", { name: "关闭", exact: true }).click();
 	await expect(page).toHaveURL(/\/admin\/jobs$/);
@@ -3231,13 +2511,6 @@ test("content processing audit shows retry state, model, error, and call detail"
 		occurred_at: "2026-04-15T03:20:00Z",
 		detected_at: "2026-04-15T03:21:00Z",
 		generated_at: null,
-		translation: {
-			status: "queued",
-			attempt_count: 2,
-			started_at: "2026-04-15T03:23:00Z",
-			last_attempt_at: "2026-04-15T03:25:00Z",
-			finished_at: null,
-		},
 		polish: {
 			status: "ready",
 			attempt_count: 1,
@@ -3249,7 +2522,7 @@ test("content processing audit shows retry state, model, error, and call detail"
 	const llmCall = {
 		id: "llm-call-1",
 		status: "failed",
-		source: "job.api.translate_release",
+		source: "job.api.summarize_release_smart",
 		model: "gpt-4o-mini",
 	};
 	const detail = {
@@ -3406,13 +2679,6 @@ test("collection activity handoff keeps the selected map and list state", async 
 		occurred_at: "2026-09-24T11:30:00.000Z",
 		detected_at: null,
 		generated_at: null,
-		translation: {
-			status: "queued",
-			attempt_count: 0,
-			started_at: null,
-			last_attempt_at: null,
-			finished_at: null,
-		},
 		polish: {
 			status: "ready",
 			attempt_count: 1,
@@ -3535,7 +2801,6 @@ test("cold collection detail renders one activity read before loading the list",
 		occurred_at: "2026-09-24T11:30:00.000Z",
 		detected_at: null,
 		generated_at: null,
-		translation: null,
 		polish: {
 			status: "ready",
 			attempt_count: 1,
@@ -3601,7 +2866,6 @@ test("cold collection detail reads activity once and retries only after failure"
 		occurred_at: "2026-09-24T11:30:00.000Z",
 		detected_at: null,
 		generated_at: null,
-		translation: null,
 		polish: {
 			status: "ready",
 			attempt_count: 1,
@@ -3672,7 +2936,6 @@ test("content processing attempt filter stays full-width without mobile overflow
 		occurred_at: "2026-04-15T03:20:00Z",
 		detected_at: null,
 		generated_at: null,
-		translation: null,
 		polish: {
 			status: "not_recorded",
 			attempt_count: 0,
@@ -3764,7 +3027,6 @@ test("content processing keeps the last list visible after a refresh timeout", a
 		occurred_at: "2026-04-15T03:20:00Z",
 		detected_at: "2026-04-15T03:21:00Z",
 		generated_at: null,
-		translation: null,
 		polish: {
 			status: "ready",
 			display_status: "succeeded",
@@ -3829,13 +3091,6 @@ test("content processing hides the previous query after a filter read failure", 
 		occurred_at: "2026-04-15T03:20:00Z",
 		detected_at: "2026-04-15T03:21:00Z",
 		generated_at: null,
-		translation: {
-			status: "running",
-			attempt_count: 1,
-			started_at: "2026-04-15T03:23:00Z",
-			last_attempt_at: "2026-04-15T03:25:00Z",
-			finished_at: null,
-		},
 		polish: {
 			status: "ready",
 			attempt_count: 1,
@@ -3924,7 +3179,7 @@ test("admin keeps rapid LLM filter edits in the shareable URL", async ({
 
 	await page
 		.getByRole("textbox", { name: "LLM 调用来源筛选" })
-		.fill("job.api.translate_release");
+		.fill("job.api.summarize_release_smart");
 	await page
 		.getByRole("textbox", { name: "LLM 调用模型筛选" })
 		.pressSequentially("gpt-4o-mini");
@@ -3939,7 +3194,7 @@ test("admin keeps rapid LLM filter edits in the shareable URL", async ({
 		})
 		.toEqual({
 			model: "gpt-4o-mini",
-			source: "job.api.translate_release",
+			source: "job.api.summarize_release_smart",
 		});
 });
 
@@ -4001,7 +3256,7 @@ test("admin llm activity defaults to chart and keeps list filters independent", 
 
 	await page.getByRole("combobox", { name: "LLM 调用状态筛选" }).click();
 	await page.getByRole("option", { name: "状态：失败" }).click();
-	await expect(page.getByText("job.api.translate_release")).toBeVisible();
+	await expect(page.getByText("job.api.summarize_release_smart")).toBeVisible();
 	expect(activityRequests.length).toBeGreaterThan(0);
 	expect(activityRequests.every((request) => request.search === "")).toBe(true);
 
@@ -4066,7 +3321,7 @@ test("admin drills from LLM activity and model cards into shareable call filters
 		});
 	const results = page.getByRole("region", { name: "LLM 调用记录结果" });
 	await expect(results).toBeFocused();
-	await expect(page.getByText("job.api.translate_release")).toBeVisible();
+	await expect(page.getByText("job.api.summarize_release_smart")).toBeVisible();
 	await latestCell.focus();
 	await latestCell.click({ button: "right" });
 	await page.getByRole("menuitem", { name: "查看失败调用" }).click();
@@ -4762,13 +4017,17 @@ test("admin keeps llm calls visible during sse refresh", async ({ page }) => {
 	await page.goto("/admin/jobs");
 
 	await page.getByRole("tab", { name: "LLM调度" }).click();
-	await expect(page.getByText("api.translate_releases_batch")).toBeVisible({
+	await expect(
+		page.getByText("api.summarize_releases_smart_batch"),
+	).toBeVisible({
 		timeout: delayedRefreshTimeoutMs,
 	});
 	await expect(page.getByText("LLM 调度更新中...")).toBeVisible({
 		timeout: delayedRefreshTimeoutMs,
 	});
-	await expect(page.getByText("api.translate_releases_batch")).toBeVisible({
+	await expect(
+		page.getByText("api.summarize_releases_smart_batch"),
+	).toBeVisible({
 		timeout: delayedRefreshTimeoutMs,
 	});
 	await expect(page.getByText("正在加载调用记录...")).toHaveCount(0);
@@ -4801,7 +4060,9 @@ test("admin keeps newest llm filter results after overlapping refreshes", async 
 	await page.goto("/admin/jobs");
 
 	await page.getByRole("tab", { name: "LLM调度" }).click();
-	await expect(page.getByText("api.translate_releases_batch")).toBeVisible();
+	await expect(
+		page.getByText("api.summarize_releases_smart_batch"),
+	).toBeVisible();
 	const refreshButton = page.getByRole("button", { name: "刷新" });
 	await refreshButton.click();
 	await page.getByRole("combobox", { name: "LLM 调用状态筛选" }).click();
@@ -4809,7 +4070,9 @@ test("admin keeps newest llm filter results after overlapping refreshes", async 
 
 	await expect(page.getByText("LLM 调度更新中...")).toBeVisible();
 	await expect(page.getByText("正在加载调用记录...")).toHaveCount(0);
-	await expect(page.getByText("api.translate_releases_batch")).toBeVisible();
+	await expect(
+		page.getByText("api.summarize_releases_smart_batch"),
+	).toBeVisible();
 	const staleLlmCard = page
 		.getByText("ID: llm-call-2")
 		.locator("xpath=ancestor::div[.//button[normalize-space()='详情']][1]");
@@ -4819,8 +4082,10 @@ test("admin keeps newest llm filter results after overlapping refreshes", async 
 	await expect(refreshButton).toBeDisabled();
 
 	await page.waitForTimeout(2400);
-	await expect(page.getByText("job.api.translate_release")).toBeVisible();
-	await expect(page.getByText("api.translate_releases_batch")).toHaveCount(0);
+	await expect(page.getByText("job.api.summarize_release_smart")).toBeVisible();
+	await expect(
+		page.getByText("api.summarize_releases_smart_batch"),
+	).toHaveCount(0);
 	await expect(refreshButton).toBeEnabled();
 });
 
@@ -4847,7 +4112,7 @@ test("admin keeps blocking loader before first realtime load completes", async (
 	await expect(page.getByText(/^SSE (已连接|重连中\.\.\.)$/)).toBeVisible();
 	await expect(page.getByText("任务列表更新中...")).toHaveCount(0);
 	await expect(page.getByText("暂无任务")).toHaveCount(0);
-	await expect(page.getByText("translation.generate")).toBeVisible();
+	await expect(page.getByText("sync.repo_release")).toBeVisible();
 });
 
 test("admin ignores stale llm refresh errors after filter change", async ({
@@ -4887,7 +4152,9 @@ test("admin ignores stale llm refresh errors after filter change", async ({
 	await expect(
 		page.getByRole("combobox", { name: "LLM 调用状态筛选" }),
 	).toBeVisible();
-	await expect(page.getByText("api.translate_releases_batch")).toBeVisible();
+	await expect(
+		page.getByText("api.summarize_releases_smart_batch"),
+	).toBeVisible();
 	const refreshButton = page.getByRole("button", { name: "刷新" });
 	await refreshButton.click();
 	await page.getByRole("combobox", { name: "LLM 调用状态筛选" }).click();
@@ -4904,12 +4171,14 @@ test("admin ignores stale llm refresh errors after filter change", async ({
 	await expect(refreshButton).toBeDisabled();
 
 	await expect(page.getByText("正在加载调用记录...")).toHaveCount(0);
-	await expect(page.getByText("job.api.translate_release")).toBeVisible();
+	await expect(page.getByText("job.api.summarize_release_smart")).toBeVisible();
 	await expect(page.getByText("stale llm refresh failed")).toHaveCount(0);
 
 	await page.waitForTimeout(1300);
-	await expect(page.getByText("job.api.translate_release")).toBeVisible();
-	await expect(page.getByText("api.translate_releases_batch")).toHaveCount(0);
+	await expect(page.getByText("job.api.summarize_release_smart")).toBeVisible();
+	await expect(
+		page.getByText("api.summarize_releases_smart_batch"),
+	).toHaveCount(0);
 	await expect(refreshButton).toBeEnabled();
 	await expect(page.getByText("stale llm refresh failed")).toHaveCount(0);
 });
@@ -4931,24 +4200,24 @@ test("admin keeps realtime tasks visible while status filter refreshes", async (
 	});
 	await page.goto("/admin/jobs");
 
-	await expect(page.getByText("translation.generate")).toBeVisible();
-	await expect(page.getByText("translate.release.batch")).toBeVisible();
+	await expect(page.getByText("sync.repo_release")).toBeVisible();
+	await expect(page.getByText("summarize.release.smart.batch")).toBeVisible();
 	await page.getByRole("combobox", { name: "实时异步任务状态筛选" }).click();
 	await page.getByRole("option", { name: "状态：运行中" }).click();
 
 	await expect(page.getByText("正在加载任务...")).toHaveCount(0);
-	await expect(page.getByText("translation.generate")).toBeVisible();
-	await expect(page.getByText("translate.release.batch")).toBeVisible();
+	await expect(page.getByText("sync.repo_release")).toBeVisible();
+	await expect(page.getByText("summarize.release.smart.batch")).toBeVisible();
 	const staleTaskCard = page
-		.getByText("ID: task-translate-batch-1")
+		.getByText("ID: task-smart-batch-1")
 		.locator("xpath=ancestor::div[.//button[normalize-space()='详情']][1]");
 	await expect(
 		staleTaskCard.getByRole("button", { name: "详情" }),
 	).toBeDisabled();
 
 	await page.waitForTimeout(700);
-	await expect(page.getByText("translation.generate")).toBeVisible();
-	await expect(page.getByText("translate.release.batch")).toHaveCount(0);
+	await expect(page.getByText("sync.repo_release")).toBeVisible();
+	await expect(page.getByText("summarize.release.smart.batch")).toHaveCount(0);
 });
 
 test("admin refresh keeps scheduled runs visible", async ({ page }) => {
@@ -4984,16 +4253,18 @@ test("admin refresh keeps existing jobs and llm calls visible", async ({
 	});
 	await page.goto("/admin/jobs");
 
-	await expect(page.getByText("translation.generate")).toBeVisible();
+	await expect(page.getByText("sync.repo_release")).toBeVisible();
 	const refreshButton = page.getByRole("button", { name: "刷新" });
 	await refreshButton.click();
 
 	await expect(refreshButton).toBeDisabled();
-	await expect(page.getByText("translation.generate")).toBeVisible();
+	await expect(page.getByText("sync.repo_release")).toBeVisible();
 	await expect(page.getByText("正在加载任务...")).toHaveCount(0);
 
 	await page.getByRole("tab", { name: "LLM调度" }).click();
-	await expect(page.getByText("api.translate_releases_batch")).toBeVisible();
+	await expect(
+		page.getByText("api.summarize_releases_smart_batch"),
+	).toBeVisible();
 	await expect(page.getByText("正在加载调用记录...")).toHaveCount(0);
 
 	await expect(refreshButton).toBeEnabled();
