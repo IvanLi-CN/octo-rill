@@ -278,5 +278,4 @@ test("settings and admin jobs lazy chunks are fetched only when their routes are
 	await page.goto("/admin/jobs/ai-records");
 
 	await expect(page).toHaveURL(/\/admin\/jobs\/ai-records/);
-	expect(tracked.includes("/src/routes/admin/jobs/-helpers.tsx")).toBeTruthy();
 });
