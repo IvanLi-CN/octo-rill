@@ -1,5 +1,7 @@
 # Translation Worker Board Follow-up
 
+> 本主题整篇被 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 取代：翻译 worker board 与按用户翻译调度界面随翻译能力退役删除。
+
 ## 背景 / 问题陈述
 
 当前 `/admin/jobs` 的“翻译调度”仍以“请求卡片 + 批次卡片”双列表展示，无法稳定表达“真实工作者槽位、谁在执行、队列与历史如何分层”这三类信息：

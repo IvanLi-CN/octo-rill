@@ -1,11 +1,13 @@
 # PostgreSQL 全局内容处理运行时
 
+> 翻译能力已退役：本主题中的翻译 pipeline、公开翻译恢复、通知翻译、`REQ-PGCP-010` 的翻译行读取与 `REQ-PGCP-011` 的翻译投影/`translated.status` 断言由 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 取代；本文件中仍以翻译为唯一对象的覆盖、admission、活动 lane、状态与验证断言均随翻译退役失效，同时服务润色的单一写入者、无重复投影与共享运行时要求继续有效。
+
 > This file is the durable topic requirements contract. Current implementation facts belong in `IMPLEMENTATION.md`; lifecycle and change references belong in `HISTORY.md`.
 
 ## Context and Scope
 
 - Context: 全局翻译与润色流水线（`content_processing`）目前只有 SQLite 写入实现。PostgreSQL 运行时切换后，读路径已经从 `content_current_result_projections` 取内容，但没有任何生产者继续写入工作项、尝试事件和结果投影，导致切换后的内容面停更。
-- In scope: PostgreSQL 原生的全局内容 admission、claim/lease、provider 调用、输出契约、结果投影发布、失败恢复、调度接线与自动生产入口；覆盖 Release 翻译、Release 润色/阅读、公告与通知的翻译/润色。Release 与公告读侧沿用 `postgres_content_overlay` 的投影；通知当前走翻译请求/读取链路而不是该 overlay，其读取适配属于本主题范围。
+- In scope: PostgreSQL 原生的全局内容 admission、claim/lease、provider 调用、输出契约、结果投影发布、失败恢复、调度接线与自动生产入口；覆盖 Release 润色/阅读、公告与通知的润色。Release 与公告读侧沿用 `postgres_content_overlay` 的投影；翻译 pipeline 与通知翻译读取随退役删除。
 - Out of scope: 修改既有 prompt 与输出字段契约；日报生成；重新设计管理端读模型；SQLite 历史数据回填。
 - 删除退役 SQLite 运行时代码、schema 收敛与共用核心抽取由 [`../sqlite-runtime-retirement/SPEC.md`](../sqlite-runtime-retirement/SPEC.md) 拥有；本主题只拥有功能等价与读侧真实状态。
 
@@ -49,16 +51,18 @@
 
 ### REQ-PGCP-005
 
-- The runtime MUST cover Release detail translation, Release polishing/reading, announcement translation/polishing, and notification translation/polishing.
+> 翻译退役后，本条中的 Release/公告/通知翻译覆盖由 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 的 `REQ-TR-002` 取代；润色覆盖继续有效。
+
+- The runtime MUST cover Release polishing/reading, announcement polishing, and notification polishing; 翻译覆盖按 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 的 `REQ-TR-002` 退役。
 - Inputs: 现有源快照与 `pipeline`/`variant` 取值。
-- Outputs: Release 与公告使用 `postgres_content_overlay` 已存在的 pipeline/variant 名称，读侧无需新分支；通知 MUST 通过其翻译请求/读取链路返回新结果，必要的读侧适配记录在实现内。
+- Outputs: Release 与公告使用 `postgres_content_overlay` 已存在的 pipeline/variant 名称，读侧无需新分支；通知润色读取适配记录在实现内，翻译读取链路随翻译退役删除。
 
 ### REQ-PGCP-006
 
-- Exactly one writer MUST own global content projections after cutover; the runtime MUST NOT double-write SQLite and PostgreSQL, and legacy `translation.generate` auto-enqueue MUST be retired only after the covered pipelines publish equivalents.
+- Exactly one writer MUST own global content projections after cutover; the runtime MUST NOT double-write SQLite and PostgreSQL. Legacy translation auto-enqueue MUST be retired; `translation.generate` remains only for stage-A smart/polish delivery and MUST NOT create translation work.
 - Inputs: `content_processing_control` 模式与部署迁移。
 - Outputs: 单一写入者、无重复投影、可审计的回滚边界。
-- This requirement amends [`REQ-PGR-009`](../postgresql-runtime/SPEC.md) for the covered pipelines: after equivalence is proven, `translation.generate` auto-enqueue is retired instead of continuing beside the global runtime. Until then both paths remain, and no pipeline may double-publish a projection.
+- This requirement amends [`REQ-PGR-009`](../postgresql-runtime/SPEC.md) for the covered pipelines: legacy translation auto-enqueue is retired instead of continuing beside the global runtime. `translation.generate` is retained only as the stage-A smart/polish delivery task; no pipeline may double-publish a projection.
 
 ### REQ-PGCP-007
 
@@ -80,15 +84,19 @@
 
 ### REQ-PGCP-010
 
-- 当翻译尚未产生全局工作或结果投影、而按用户隔离的 `translation_work_items` 已有终态行时，管理读 MUST 显示该行的真实状态与可显示输出，MUST NOT 合成为 `legacy_conflict`，MUST NOT 报告未知的尝试历史。
+> 翻译退役后，按用户 `translation_work_items` 翻译行的只读保留由 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 的 `REQ-TR-004` 废止；翻译活动 lane、翻译状态输出与相关管理端读取由 `REQ-TR-005` 移除；润色与共享内容状态继续有效。
+
+- 当润色尚未产生全局工作或结果投影、而按用户隔离的 legacy 工作行已有润色终态行时，管理读 MUST 显示该行的真实状态与可显示输出，MUST NOT 合成为 `legacy_conflict`，MUST NOT 报告未知的尝试历史。
 - 只有存在可追溯 observation 且证据确实无法调和时，MUST 继续使用 `legacy_cached` / `legacy_conflict`。
-- 活动图的翻译 lane MUST 因此反映当前状态：已完成计入完成，仍在跑计入处理中，缺失才计入中性。
+- 活动图的润色 lane MUST 因此反映当前状态：已完成计入完成，仍在跑计入处理中，缺失才计入中性。
 - 读取 MUST 保持纯只读，不补覆盖、不创建工作项、不写缓存。
-- Amends `REQ-GTP-ADMIN-READS` for post-cutover rows: 切换后由旧入队路径新产生的按用户工作行不属于 retained legacy evidence，不得据其合成 `legacy_conflict`。`REQ-GTP-ADMIN-ACTIVITY` 不变。
-- Inputs: 源记录、`translation_work_items` 终态行、可选 observation。
-- Outputs: 与事实一致的翻译状态、尝试次数与综合状态。
+- Amends `REQ-GTP-ADMIN-READS` for post-cutover rows: 切换后由旧入队路径新产生的按用户润色工作行不属于 retained legacy evidence，不得据其合成 `legacy_conflict`。`REQ-GTP-ADMIN-ACTIVITY` 不变。
+- Inputs: 源记录、按用户润色终态行、可选 observation。
+- Outputs: 与事实一致的润色状态、尝试次数与综合状态。
 
 ### REQ-PGCP-011
+
+> 翻译退役后，本条的翻译投影由 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 的 `REQ-TR-004` 取代，`translated.status` 断言由 `REQ-TR-003` 取代，旧翻译 admission 规则由 `REQ-TR-002` 取代；润色投影与单一发布者要求继续有效。
 
 - 翻译完成后 MUST 发布结果投影；公开详情与已授权读取 MUST 按既有 audience/variant 规则命中翻译结果，MUST NOT 返回 `translated.status=missing`。
 - 润色 MUST 发布对应受众变体（`smart_public` / `smart_authorized`）；公开读取 MUST NOT 依赖 legacy `smart` 变体。
@@ -118,9 +126,11 @@
 
 ### VER-PGCP-004
 
-- Method: 对 Release 翻译、Release 润色/阅读、公告与通知各执行一条真实链路并读取既有读接口。
+> 翻译链路部分由 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 的 `VER-TR-002`/`VER-TR-003` 取代；本验证只覆盖润色与共享内容。
+
+- Method: 对 Release 润色/阅读、公告润色与通知润色各执行一条真实链路并读取既有读接口；翻译链路由翻译退役合同停止验证。
 - covers: `REQ-PGCP-005`
-- Pass condition: Release 与公告读路径返回新投影且无需新增分支；通知通过其翻译请求/读取链路返回新结果（允许本主题新增读侧适配）。
+- Pass condition: Release 与公告润色读路径返回新投影且无需新增分支；通知润色读取适配返回新结果；通知翻译读取路径已退役，不再产生新结果。
 
 ### VER-PGCP-005
 
@@ -138,19 +148,23 @@
 
 - Method: 在切换窗口内同时观察 SQLite 写入者状态、PostgreSQL 投影发布与自动入队来源。
 - covers: `REQ-PGCP-006`, `REQ-PGR-009`
-- Pass condition: 同一身份只有 PostgreSQL 写入者发布投影，legacy `translation.generate` 自动入队在覆盖后停止且没有双写。
+- Pass condition: 同一身份只有 PostgreSQL 写入者发布投影，legacy translation 自动入队停止，`translation.generate` 仅服务 smart/polish 且没有双写。
 
 ### VER-PGCP-008
 
-- Method: 在只有按用户翻译工作行、没有全局工作与 observation 的 Release 上读取管理与活动接口。
+> 翻译管理读/展示部分由 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 的 `REQ-TR-005`/`VER-TR-005` 取代；翻译行保留与删除见 `REQ-TR-004`/`VER-TR-004`；本验证只覆盖润色与共享内容状态。
+
+- Method: 在只有按用户润色工作行、没有全局工作与 observation 的 Release 上读取管理与活动接口。
 - covers: `REQ-PGCP-010`, `REQ-GTP-ADMIN-READS`, `REQ-GTP-ADMIN-ACTIVITY`
-- Pass condition: 管理端显示真实终态与尝试次数，不是 `legacy_conflict`；活动 cell 为完成；有可追溯冲突 observation 的旧行仍显示 `legacy_conflict`。
+- Pass condition: 管理端显示润色真实终态与尝试次数，不是 `legacy_conflict`；活动 cell 为完成；有可追溯冲突 observation 的旧行仍显示 `legacy_conflict`。
 
 ### VER-PGCP-009
 
-- Method: 对刚完成翻译的 Release 读取公开详情与已授权详情。
+> 翻译投影部分由 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 的 `VER-TR-003` 取代；本验证只覆盖润色投影。
+
+- Method: 对刚完成润色的 Release 读取公开详情与已授权详情。
 - covers: `REQ-PGCP-011`, `REQ-GTP-RESULTS`
-- Pass condition: `translated.status=ready` 且标题/摘要与投影一致；无全局投影时不再返回 `missing`；投影源哈希与身份一致。
+- Pass condition: `smart.status=ready` 且标题/摘要与投影一致；无全局投影时不再返回 `missing`；投影源哈希与身份一致。
 
 ## Related ADRs
 

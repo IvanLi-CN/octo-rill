@@ -2516,7 +2516,7 @@ async fn release_detail(
                     "published_at": row.get::<Option<String>, _>("published_at"),
                     "is_prerelease": row.get::<i64, _>("is_prerelease") != 0,
                     "is_draft": row.get::<i64, _>("is_draft") != 0,
-                    "translated": translated,
+                    "translated": crate::translation_retirement::hide_translated(translated),
                     "smart": smart
                 })),
             )
@@ -5475,7 +5475,19 @@ async fn submit_translation_request(
             axum::Json(json!({"code": "unauthorized"})),
         );
     };
-    let Some(item) = request
+    if request
+        .item
+        .as_ref()
+        .is_some_and(|item| crate::translation_retirement::is_retired_kind(item.kind.as_str()))
+        || request.items.as_ref().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| crate::translation_retirement::is_retired_kind(item.kind.as_str()))
+        })
+    {
+        return crate::translation_retirement::retired_json();
+    }
+    let Some(mut item) = request
         .item
         .or_else(|| request.items.and_then(|mut items| items.pop()))
     else {
@@ -5484,6 +5496,16 @@ async fn submit_translation_request(
             axum::Json(json!({"code": "translation_item_required"})),
         );
     };
+    item.kind = item.kind.trim().to_owned();
+    if !matches!(
+        item.kind.as_str(),
+        "release_smart" | "announcement_smart" | "notification_smart"
+    ) {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"code": "unsupported_content_kind"})),
+        );
+    }
     if let Some(response) =
         admit_release_detail_request(&state, &user_id, request.mode.trim(), &item).await
     {
@@ -5690,6 +5712,25 @@ async fn retry_translation_request(
             axum::Json(json!({"code": "unauthorized"})),
         );
     };
+    match sqlx::query_scalar::<_, String>(
+        "SELECT kind FROM public.translation_requests WHERE id = $1 AND scope_user_id = $2",
+    )
+    .bind(&request_id)
+    .bind(&user_id)
+    .fetch_optional(&state.runtime.pool)
+    .await
+    {
+        Ok(Some(kind)) if crate::translation_retirement::is_retired_kind(kind.as_str()) => {
+            return crate::translation_retirement::retired_json();
+        }
+        Ok(_) => {}
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({"code": "translation_retry_failed"})),
+            );
+        }
+    }
     // A request linked to global work is retried through the global work item,
     // never by reopening a `translation.generate` row: that would make this
     // handler a second terminal writer for the same identity. Report the current
@@ -5832,6 +5873,25 @@ async fn resolve_translation_results(
         }
     };
     for (request_id, _) in request.request_ids {
+        match sqlx::query_scalar::<_, String>(
+            "SELECT kind FROM public.translation_requests WHERE id = $1 AND scope_user_id = $2",
+        )
+        .bind(&request_id)
+        .bind(&user_id)
+        .fetch_optional(&state.runtime.pool)
+        .await
+        {
+            Ok(Some(kind)) if crate::translation_retirement::is_retired_kind(kind.as_str()) => {
+                return crate::translation_retirement::retired_json();
+            }
+            Ok(_) => {}
+            Err(_) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(json!({"code": "translation_resolve_failed"})),
+                );
+            }
+        }
         // A linked request's terminal state belongs to the global worker. This
         // admin-style resolve step must not declare it ready.
         if crate::postgres_content::linked_work(&state.runtime.pool, &request_id, &user_id)

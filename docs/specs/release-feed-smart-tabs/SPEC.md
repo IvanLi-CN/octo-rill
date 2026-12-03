@@ -1,5 +1,7 @@
 # Release Feed 三 Tabs 与润色版本变化卡片
 
+> 翻译能力已退役：三 tabs 阅读模型由 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 取代为 `原文 / 润色` 二态；本文件中所有翻译 tab、翻译触发、翻译加载/错误/重试状态与三态 selector 描述均由该主题取代，`REQ-SMART-READING`/`VER-SMART-READING` 已收敛为二态；润色卡片交互与二态内容状态机要求继续有效。
+
 Release 正文价值、变更依据、来源链接与机器材料边界由 [Release 阅读内容与变更依据](../release-reading-content/SPEC.md) 统一维护。本主题继续维护阅读模式与卡片交互；无正文的紧凑条目不等于把已有变化藏入折叠区，历史交付不代表 global 内容链路已经满足领域规则。
 
 ## 背景 / 问题陈述
@@ -55,14 +57,14 @@ Release 正文价值、变更依据、来源链接与机器材料边界由 [Rele
 
 ### `/api/feed` release item 扩展
 
-- 现有 `translated` lane 保持兼容。
+- 现有 `translated` lane 按 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 分阶段退役：阶段 A 恒为 `null`，阶段 B 删除；本文件不再把 translated 作为兼容目标。
 - 新增 `smart` lane：
   - `status` 允许 `ready | missing | disabled | error | insufficient`
   - `title` 为可选中文标题；为空时前端回退原始 title
   - `summary` 为可读的 Markdown 正文或要点，不作为日报反向解析事实的唯一结构
-  - `auto_translate` 语义与现有 translated lane 对齐，用于前端决定是否自动排队/保留旧结果
+- `auto_translate` 用于前端决定是否自动排队/保留旧结果。
 
-### 翻译/生成请求语义
+### 润色/生成请求语义
 
 - 新 kind：`release_smart`
 - 遗留请求 variant 为 `feed_card`，entity_type 为 `release_smart`；global Release 阅读使用 `smart_public`（公开原文）或 `smart_authorized`（授权差异）变体，不能把两者与遗留缓存、响应映射混作同一合同。
@@ -70,7 +72,7 @@ Release 正文价值、变更依据、来源链接与机器材料边界由 [Rele
 
 ### `/api/releases/{id}/detail` release detail 扩展
 
-- 现有 `translated` 字段保持兼容。
+- 现有 `translated` 字段按 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 分阶段退役：阶段 A 恒为 `null`，阶段 B 删除。
 - 新增 additive 字段 `smart`，结构与 `/api/feed` 的 smart lane 语义一致：
   - `status` 允许 `ready | missing | disabled | error | insufficient`
   - `title` 为可选中文标题；为空时前端回退原始 release 标题
@@ -239,13 +241,13 @@ Release 正文价值、变更依据、来源链接与机器材料边界由 [Rele
   When 请求仍在进行中
   Then 按钮会立即显示 spinning/loading 并保持 disabled，直到本次 smart 请求结束，期间不会出现第二次有效触发。
 
-- Given 同一 release 同时存在 translated 与 smart 结果
+- Given 同一 release 同时存在历史 translated 缓存与当前 smart 结果
   When feed 刷新
-  Then 两者互不覆盖，分别保持独立缓存与状态。
+  Then 翻译缓存按 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 阶段 A 返回 `null`，不得覆盖或阻塞 smart 结果。
 
-- Given Release detail 同时存在 translated 与 smart 结果
+- Given Release detail 同时存在历史 translated 缓存与 smart 结果
   When 用户打开 Release 详情弹窗
-  Then 弹窗默认选中 `润色` 并展示 smart 内容；切换 `原文` / `翻译` / `润色` 不会遮挡 GitHub 与关闭动作。
+  Then 弹窗默认选中 `润色` 并展示 smart 内容；切换 `原文` / `润色` 不会遮挡 GitHub 与关闭动作，历史 translated 缓存按阶段 A 返回 `null`。
 
 - Given Release detail 的 smart 结果缺失
   When 弹窗默认进入 `润色`
@@ -261,12 +263,12 @@ Release 正文价值、变更依据、来源链接与机器材料边界由 [Rele
 
 ## Requirements
 
-- REQ-SMART-READING: 三种阅读模式必须保持各自含义；润色内容与消费必须满足 [统一阅读内容合同](../release-reading-content/SPEC.md)，仅对有价值机器材料提供内容折叠，不按测试 / CI 标签隐藏可读变化。
+- REQ-SMART-READING: `原文 / 润色` 二态必须保持各自含义；润色内容与消费必须满足 [统一阅读内容合同](../release-reading-content/SPEC.md)，仅对有价值机器材料提供内容折叠，不按测试 / CI 标签隐藏可读变化。
 - REQ-SMART-INSUFFICIENT: body 与可用 diff 仍不足以说明变化时保留最简发布记录，不补伪摘要；处理尚未完成或失败不得映射为无有效变更信息。
 
 ## Verification
 
-- VER-SMART-READING: covers: REQ-SMART-READING。以三态阅读场景验证原文与翻译仍可核对完整信息，润色直接呈现有效变化和必要条件，没有额外来源区，高价值内容不在折叠区。
+- VER-SMART-READING: covers: REQ-SMART-READING。以二态阅读场景验证原文仍可核对完整信息，润色直接呈现有效变化和必要条件，没有额外来源区，高价值内容不在折叠区。
 - VER-SMART-INSUFFICIENT: covers: REQ-SMART-INSUFFICIENT。分别检查已核查但无信息、排队、compare 失败与有效段落，只有无信息结论进入最简发布记录，且不出现伪摘要或内容折叠。
 
 ## Related ADRs

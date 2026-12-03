@@ -27,7 +27,7 @@ OctoRill is a personal workspace for GitHub activity. It brings release updates,
 
 ## What it does
 
-- Read releases in `original`, `translated`, or `polished` mode.
+- Read releases in `original` or `polished` mode; translation is retired.
 - Show direct social signals: stars on personal repositories and new followers.
 - Build daily briefs using the user's local day boundary.
 - Pause accounts inactive for 30 days while preserving a self-service status and recovery flow.
@@ -35,7 +35,7 @@ OctoRill is a personal workspace for GitHub activity. It brings release updates,
 
 ## Repository layout
 
-- `src/`: Rust backend for auth, sync, translation, briefs, admin APIs, and static asset serving.
+- `src/`: Rust backend for auth, sync, content processing, briefs, admin APIs, and static asset serving.
 - `web/`: React + Vite frontend, Storybook, Playwright tests, and the `/demo/` surface.
 - `docs-site/`: Public docs site built with Rspress.
 - `docs/`: Internal project docs, architecture notes, and specs.
@@ -76,7 +76,7 @@ If you are not testing LinuxDO, leave these three variables empty together:
 - `LINUXDO_CLIENT_SECRET`
 - `LINUXDO_OAUTH_REDIRECT_URL`
 
-If you want to test translation and daily briefs, also set:
+If you want to test content processing and daily briefs, also set:
 
 - `AI_API_KEY`
 - `AI_BASE_URL`

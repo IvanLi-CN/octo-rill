@@ -1,4 +1,4 @@
-import { FileText, type LucideIcon, Languages, Sparkles } from "lucide-react";
+import { FileText, type LucideIcon, Sparkles } from "lucide-react";
 
 import {
 	isLaneCapableFeedItem,
@@ -17,12 +17,11 @@ export const FEED_LANE_OPTIONS: Array<{
 	icon: LucideIcon;
 }> = [
 	{ lane: "original", label: "原文", icon: FileText },
-	{ lane: "translated", label: "翻译", icon: Languages },
 	{ lane: "smart", label: "润色", icon: Sparkles },
 ];
 
 export function isFeedLane(value: unknown): value is FeedLane {
-	return value === "original" || value === "translated" || value === "smart";
+	return value === "original" || value === "smart";
 }
 
 export function resolvePreferredLaneForItem(
@@ -32,32 +31,25 @@ export function resolvePreferredLaneForItem(
 	if (!isLaneCapableFeedItem(item)) {
 		return "original";
 	}
+	const lane = preferredLane === "translated" ? "smart" : preferredLane;
 	if (item.smart?.status === "insufficient") {
 		return "smart";
 	}
-	if (
-		preferredLane === "translated" &&
-		item.translated?.status === "disabled"
-	) {
+	if (lane === "smart" && item.smart?.status === "disabled") {
 		return "original";
 	}
-	if (preferredLane === "smart" && item.smart?.status === "disabled") {
-		return "original";
-	}
-	return preferredLane;
+	return lane;
 }
 
 export function resolveDisplayLaneForFeed(
 	items: FeedItem[],
 	preferredLane: FeedLane,
 ): FeedLane {
-	if (preferredLane === "original" || items.length === 0) {
-		return preferredLane;
+	const lane = preferredLane === "translated" ? "smart" : preferredLane;
+	if (lane === "original" || items.length === 0) {
+		return lane;
 	}
-	return items.some(
-		(item) =>
-			resolvePreferredLaneForItem(item, preferredLane) === preferredLane,
-	)
-		? preferredLane
+	return items.some((item) => resolvePreferredLaneForItem(item, lane) === lane)
+		? lane
 		: "original";
 }

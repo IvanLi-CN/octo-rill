@@ -53,7 +53,6 @@ const ANNOUNCEMENT_DETAIL_LANES: Array<{
 	icon: typeof FileText;
 }> = [
 	{ lane: "original", label: "原文", icon: FileText },
-	{ lane: "translated", label: "翻译", icon: Languages },
 	{ lane: "smart", label: "润色", icon: Sparkles },
 ];
 
@@ -227,8 +226,9 @@ export function AnnouncementDetailPage(props: {
 		useState<AnnouncementDetailUiError | null>(null);
 	const [smartError, setSmartError] =
 		useState<AnnouncementDetailUiError | null>(null);
-	const [selectedLane, setSelectedLane] =
-		useState<AnnouncementDetailLane>("smart");
+	const [selectedLane, setSelectedLane] = useState<AnnouncementDetailLane>(
+		initialLane === "original" ? "original" : "smart",
+	);
 	const [detail, setDetail] = useState<AnnouncementDetailResponse | null>(null);
 	const translateRequestSeqRef = useRef(0);
 	const smartRequestSeqRef = useRef(0);
@@ -247,7 +247,7 @@ export function AnnouncementDetailPage(props: {
 		setLoadError(null);
 		setTranslateError(null);
 		setSmartError(null);
-		setSelectedLane(initialLane ?? "smart");
+		setSelectedLane(initialLane === "original" ? "original" : "smart");
 		setDetail(null);
 		void apiGetAnnouncementDetail({ owner, repo, number })
 			.then((response) => {
@@ -419,7 +419,7 @@ export function AnnouncementDetailPage(props: {
 						: null,
 				);
 				if (translated.status === "ready") {
-					setSelectedLane("translated");
+					setSelectedLane("smart");
 				}
 			})()
 				.catch((error) => {

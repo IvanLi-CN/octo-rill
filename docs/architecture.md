@@ -6,7 +6,7 @@
 
 OctoRill 当前由 4 个长期维护面组成：
 
-- **Rust 后端（`src/`）**：Axum 服务，负责认证、API、同步、翻译、日报、管理员运行面与静态资源托管
+- **Rust 后端（`src/`）**：Axum 服务，负责认证、API、同步、内容处理、日报、管理员运行面与静态资源托管
 - **Web 前端（`web/`）**：React + Vite 单页应用，也是登录后 Dashboard / Admin 的真实交付面
 - **Storybook（`web/` 内）**：前端稳定验证面，用来固定页面状态、视觉边界与交互回归
 - **公开文档站（`docs-site/`）**：Rspress 站点，承载面向外部的启动、配置与产品说明
@@ -25,7 +25,7 @@ OctoRill 当前由 4 个长期维护面组成：
 - GitHub / LinuxDO OAuth 回调
 - Passkey challenge 与验证
 - GitHub 数据同步与派生视图
-- 翻译请求、批次执行与日报生成
+- 内容处理请求、批次执行与日报生成；翻译阶段 A 已停止生成
 - 管理员运行时配置与后台任务观测
 - 容器 stdout 结构化日志、request-id 贯通与运行期排障入口
 - 独立、默认关闭的 Prometheus/OpenMetrics exporter；Grafana、固定查询 CLI 与监控 Compose 位于 `ops/observability/`
@@ -34,7 +34,7 @@ OctoRill 当前由 4 个长期维护面组成：
 
 - **GitHub**：用户连接、release、notification、social activity 的事实来源
 - **LinuxDO**：补充身份绑定来源，不替代 GitHub 作为主账号约束
-- **AI provider**：只负责翻译 / 润色等 LLM 能力
+- **AI provider**：只负责润色 / 日报等 LLM 能力
 - **SQLite**：本地缓存、派生数据与会话存储；不是最终事实源
 
 ## 启动与应用装配
@@ -56,7 +56,7 @@ OctoRill 当前由 4 个长期维护面组成：
 - GitHub / LinuxDO OAuth client
 - WebAuthn 配置
 - 加密密钥
-- LLM scheduler / translation scheduler controller
+- LLM / content-processing scheduler controller
 - 当前运行实例的本地 owner id
 
 如果一个能力既需要配置、数据库又需要跨 handler 共享，通常会进入 `AppState` 或由它派生。
@@ -100,10 +100,10 @@ Rust 源码质量独立于服务业务测试，由 `scripts/check-rust-source-qu
 - `src/github.rs`：GitHub API 访问与上游数据转换
 - `src/sync.rs`：同步流程、可见范围与相关派生
 - `src/briefs.rs`：日报窗口、brief 内容组织与落库
-- `src/translations.rs`：翻译请求、批次、worker runtime 与状态推进
+- `src/translations.rs`：历史内容处理兼容层（翻译阶段 A 已停止生成）
 - `src/ai.rs`：LLM 调度与相关运行控制
 
-这些模块共同支撑 Dashboard 的 release、social、brief 和翻译阅读能力。
+这些模块共同支撑 Dashboard 的 release、social、brief 和润色阅读能力。
 
 ### API 与管理员运行面
 
@@ -185,11 +185,11 @@ Storybook 在这个仓库里不是展示橱窗，而是**稳定验证面**。改
 - `src/sync.rs`
 - `src/api.rs`
 
-### 日报 / 翻译 / LLM 调度问题
+### 日报 / 内容处理 / LLM 调度问题
 
 先看：
 
-- [`product.md`](./product.md) 中的日报与翻译约束
+- [`product.md`](./product.md) 中的日报与润色约束
 - `src/briefs.rs`
 - `src/translations.rs`
 - `src/ai.rs`

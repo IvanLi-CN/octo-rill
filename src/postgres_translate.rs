@@ -67,6 +67,7 @@ const RELEASE_TITLE_SYSTEM: &str =
     "你是一个翻译助手，只把 GitHub Release 标题翻译成自然中文。输出纯文本，不要解释。";
 const RELEASE_BODY_SYSTEM: &str =
     "你是一个严谨的技术文档翻译助手，负责把 GitHub Release notes 翻译成中文并保持 Markdown 结构。";
+const SMART_POLISH_SYSTEM: &str = "你是严谨的技术内容润色助手。只输出一个 JSON 对象，不要解释。JSON 顶层必须直接包含 target_slots 列出的字段；不要使用 output、result 或 data 包装，也不要输出 Markdown 代码围栏。基于 source_blocks 组织可直接阅读的中文版本，保留事实、链接、代码和 Markdown 结构；不要逐字翻译。";
 const NOTIFICATION_SYSTEM: &str = "你是一个助理，负责把 GitHub Notifications 条目转写为中文标题与简短建议（Markdown）。不要包含任何 URL。";
 
 // ---------------------------------------------------------------------------
@@ -120,6 +121,9 @@ enum TargetKind {
     ReleaseSummary,
     ReleaseDetail,
     Notification,
+    ReleaseSmart,
+    AnnouncementSmart,
+    NotificationSmart,
 }
 
 impl TargetKind {
@@ -130,6 +134,9 @@ impl TargetKind {
         match self {
             Self::Notification => "notification",
             Self::ReleaseSummary | Self::ReleaseDetail => "release_detail",
+            Self::ReleaseSmart => "release_smart",
+            Self::AnnouncementSmart => "announcement_smart",
+            Self::NotificationSmart => "notification_smart",
         }
     }
 
@@ -137,6 +144,7 @@ impl TargetKind {
         match self {
             Self::Notification => "shared",
             Self::ReleaseSummary | Self::ReleaseDetail => "detail",
+            Self::ReleaseSmart | Self::AnnouncementSmart | Self::NotificationSmart => "smart",
         }
     }
 
@@ -145,6 +153,9 @@ impl TargetKind {
             Self::ReleaseSummary => "release_summary",
             Self::ReleaseDetail => "release_detail",
             Self::Notification => "notification",
+            Self::ReleaseSmart => "release_smart",
+            Self::AnnouncementSmart => "announcement_smart",
+            Self::NotificationSmart => "notification_smart",
         }
     }
 
@@ -153,6 +164,7 @@ impl TargetKind {
             Self::ReleaseSummary => "summary",
             Self::ReleaseDetail => "detail",
             Self::Notification => "shared",
+            Self::ReleaseSmart | Self::AnnouncementSmart | Self::NotificationSmart => "smart",
         }
     }
 
@@ -160,6 +172,9 @@ impl TargetKind {
         match self {
             Self::Notification => "notification not found",
             Self::ReleaseSummary | Self::ReleaseDetail => "release not found",
+            Self::ReleaseSmart | Self::AnnouncementSmart | Self::NotificationSmart => {
+                "content not found"
+            }
         }
     }
 
@@ -171,6 +186,9 @@ impl TargetKind {
         match self {
             Self::Notification => "notification",
             Self::ReleaseSummary | Self::ReleaseDetail => "release",
+            Self::ReleaseSmart => "release",
+            Self::AnnouncementSmart => "announcement",
+            Self::NotificationSmart => "notification",
         }
     }
 }
@@ -307,6 +325,9 @@ pub(super) async fn translate_releases_batch(
     session: Session,
     Json(request): Json<TranslateReleasesBatchRequest>,
 ) -> Response {
+    if crate::translation_retirement::endpoint_retired() {
+        return crate::translation_retirement::retired_response();
+    }
     let user_id = match session_user(&session).await {
         Ok(user_id) => user_id,
         Err(response) => return response,
@@ -335,6 +356,9 @@ pub(super) async fn translate_releases_batch_stream(
     session: Session,
     Json(request): Json<TranslateReleasesBatchRequest>,
 ) -> Response {
+    if crate::translation_retirement::endpoint_retired() {
+        return crate::translation_retirement::retired_response();
+    }
     let user_id = match session_user(&session).await {
         Ok(user_id) => user_id,
         Err(response) => return response,
@@ -386,6 +410,9 @@ pub(super) async fn translate_release(
     Query(query): Query<ReturnModeQuery>,
     Json(request): Json<TranslateReleaseRequest>,
 ) -> Response {
+    if crate::translation_retirement::endpoint_retired() {
+        return crate::translation_retirement::retired_response();
+    }
     let user_id = match session_user(&session).await {
         Ok(user_id) => user_id,
         Err(response) => return response,
@@ -416,6 +443,9 @@ pub(super) async fn translate_release_stream(
     Query(query): Query<ReturnModeQuery>,
     Json(request): Json<TranslateReleaseRequest>,
 ) -> Response {
+    if crate::translation_retirement::endpoint_retired() {
+        return crate::translation_retirement::retired_response();
+    }
     let user_id = match session_user(&session).await {
         Ok(user_id) => user_id,
         Err(response) => return response,
@@ -445,6 +475,9 @@ pub(super) async fn translate_release_detail(
     Query(query): Query<ReturnModeQuery>,
     Json(request): Json<TranslateReleaseDetailRequest>,
 ) -> Response {
+    if crate::translation_retirement::endpoint_retired() {
+        return crate::translation_retirement::retired_response();
+    }
     let user_id = match session_user(&session).await {
         Ok(user_id) => user_id,
         Err(response) => return response,
@@ -473,6 +506,9 @@ pub(super) async fn translate_release_detail_batch(
     session: Session,
     Json(request): Json<TranslateReleaseDetailBatchRequest>,
 ) -> Response {
+    if crate::translation_retirement::endpoint_retired() {
+        return crate::translation_retirement::retired_response();
+    }
     let user_id = match session_user(&session).await {
         Ok(user_id) => user_id,
         Err(response) => return response,
@@ -502,6 +538,9 @@ pub(super) async fn translate_notifications_batch(
     session: Session,
     Json(request): Json<TranslateNotificationsBatchRequest>,
 ) -> Response {
+    if crate::translation_retirement::endpoint_retired() {
+        return crate::translation_retirement::retired_response();
+    }
     let user_id = match session_user(&session).await {
         Ok(user_id) => user_id,
         Err(response) => return response,
@@ -530,6 +569,9 @@ pub(super) async fn translate_notification(
     Query(query): Query<ReturnModeQuery>,
     Json(request): Json<TranslateNotificationRequest>,
 ) -> Response {
+    if crate::translation_retirement::endpoint_retired() {
+        return crate::translation_retirement::retired_response();
+    }
     let user_id = match session_user(&session).await {
         Ok(user_id) => user_id,
         Err(response) => return response,
@@ -648,6 +690,9 @@ fn tracking_task_type(kind: TargetKind) -> &'static str {
         TargetKind::ReleaseSummary => "translate.release",
         TargetKind::ReleaseDetail => "translate.release_detail",
         TargetKind::Notification => "translate.notification",
+        TargetKind::ReleaseSmart => "translate.release_smart",
+        TargetKind::AnnouncementSmart => "translate.announcement_smart",
+        TargetKind::NotificationSmart => "translate.notification_smart",
     }
 }
 
@@ -1283,6 +1328,9 @@ async fn load_targets(
             }
             load_notification_targets(pool, user_id, source, entities).await
         }
+        TargetKind::ReleaseSmart
+        | TargetKind::AnnouncementSmart
+        | TargetKind::NotificationSmart => Ok(HashMap::new()),
     }
 }
 
@@ -1810,6 +1858,9 @@ pub(crate) async fn admit_release_detail_translations(
     fallback_model: &str,
     producer_ref: &str,
 ) -> usize {
+    if crate::translation_retirement::generation_retired() {
+        return 0;
+    }
     let release_ids = deduped_release_ids(release_ids);
     if release_ids.is_empty() {
         return 0;
@@ -2341,7 +2392,11 @@ fn persisted_target_slots(raw: &str) -> Option<Vec<String>> {
 fn default_target_slots(kind: TargetKind) -> Vec<String> {
     let body_slot = match kind {
         TargetKind::ReleaseDetail => "body_md",
-        TargetKind::ReleaseSummary | TargetKind::Notification => "summary_md",
+        TargetKind::ReleaseSummary
+        | TargetKind::Notification
+        | TargetKind::ReleaseSmart
+        | TargetKind::AnnouncementSmart
+        | TargetKind::NotificationSmart => "summary_md",
     };
     vec!["title_zh".to_owned(), body_slot.to_owned()]
 }
@@ -2398,7 +2453,11 @@ fn persisted_prompt_target(
                     }
                 }
             }
-            TargetKind::ReleaseSummary | TargetKind::ReleaseDetail => {
+            TargetKind::ReleaseSummary
+            | TargetKind::ReleaseDetail
+            | TargetKind::ReleaseSmart
+            | TargetKind::AnnouncementSmart
+            | TargetKind::NotificationSmart => {
                 if let Some(repo) = metadata
                     .lines()
                     .next()
@@ -2464,6 +2523,10 @@ pub(crate) async fn translate_work_item_for_task(
     }
     let user_id: String = row.try_get("scope_user_id")?;
     let work_kind: String = row.try_get("kind")?;
+    let work_kind = work_kind.trim().to_owned();
+    if crate::translation_retirement::is_retired_kind(work_kind.as_str()) {
+        return Err(anyhow!("translation capability is retired"));
+    }
     let variant: String = row.try_get("variant")?;
     let entity_id: String = row.try_get("entity_id")?;
     let source_blocks_json: String = row.try_get("source_blocks_json")?;
@@ -2482,10 +2545,115 @@ pub(crate) async fn translate_work_item_for_task(
     let (request_id, request_kind) = match request_row {
         Some(row) => (
             Some(row.try_get::<String, _>("id")?),
-            Some(row.try_get::<String, _>("kind")?),
+            Some(row.try_get::<String, _>("kind")?.trim().to_owned()),
         ),
         None => (None, None),
     };
+    if work_kind.ends_with("_smart")
+        || request_kind
+            .as_deref()
+            .is_some_and(|kind| kind.ends_with("_smart"))
+    {
+        let smart_kind = task_target_kind(&work_kind, request_kind.as_deref());
+        let target = smart_target_from_persisted(
+            &entity_id,
+            &source_blocks_json,
+            &target_slots_json,
+            &variant,
+            smart_kind,
+        );
+        let now = Utc::now();
+        let scope = {
+            let mut tx = pool.begin().await.context("begin PostgreSQL polishing")?;
+            let attempt_no = start_attempt(
+                &mut tx,
+                work_item_id,
+                request_id.as_deref(),
+                &user_id,
+                smart_kind,
+                &target.variant,
+                &entity_id,
+                now,
+            )
+            .await
+            .context("start PostgreSQL polishing attempt")?;
+            tx.commit().await.context("commit PostgreSQL polishing")?;
+            RequestScope {
+                request_id: request_id.clone(),
+                work_item_id: work_item_id.to_owned(),
+                variant: target.variant.clone(),
+                attempt_no,
+            }
+        };
+        let mut audit = audit_recorder(
+            pool,
+            http,
+            ai,
+            source,
+            &user_id,
+            work_item_id,
+            scope.attempt_no,
+            Some((parent_task_id, parent_task_type)),
+        );
+        let result = run_polish(&mut audit, &target).await;
+        let call_ids_json =
+            serde_json::to_string(&audit.call_ids).unwrap_or_else(|_| "[]".to_owned());
+        let now = Utc::now();
+        match result {
+            Ok((title, summary)) => {
+                finish_request(
+                    pool,
+                    &user_id,
+                    smart_kind,
+                    &entity_id,
+                    Some(&target),
+                    &scope,
+                    AttemptOutcome {
+                        result_status: "ready",
+                        title: title.as_deref(),
+                        summary: summary.as_deref(),
+                        error_code: None,
+                        error_summary: None,
+                        retry_eligible: false,
+                    },
+                    &call_ids_json,
+                    now,
+                )
+                .await
+                .context("persist PostgreSQL polishing result")?;
+                return Ok(TaskTranslationOutcome {
+                    status: "ready",
+                    error: None,
+                });
+            }
+            Err(failure) => {
+                finish_request(
+                    pool,
+                    &user_id,
+                    smart_kind,
+                    &entity_id,
+                    Some(&target),
+                    &scope,
+                    AttemptOutcome {
+                        result_status: "error",
+                        title: None,
+                        summary: None,
+                        error_code: Some(failure.class.as_str()),
+                        error_summary: Some(failure.message.as_str()),
+                        retry_eligible: failure.class.is_recoverable(),
+                    },
+                    &call_ids_json,
+                    now,
+                )
+                .await
+                .context("persist PostgreSQL polishing failure")?;
+                return Ok(TaskTranslationOutcome {
+                    status: "error",
+                    error: Some(failure.message),
+                });
+            }
+        }
+    }
     let kind = task_target_kind(&work_kind, request_kind.as_deref());
     let targets = load_targets(
         pool,
@@ -2637,6 +2805,11 @@ pub(crate) struct TaskTranslationOutcome {
 /// Release summaries and details share one work item, so the request row is
 /// the only place the summary/detail distinction survives.
 fn task_target_kind(work_kind: &str, request_kind: Option<&str>) -> TargetKind {
+    if let Some(kind) =
+        smart_target_kind(work_kind).or_else(|| request_kind.and_then(smart_target_kind))
+    {
+        return kind;
+    }
     if work_kind == TargetKind::Notification.work_kind() {
         return TargetKind::Notification;
     }
@@ -2648,15 +2821,117 @@ fn task_target_kind(work_kind: &str, request_kind: Option<&str>) -> TargetKind {
     }
 }
 
+fn smart_target_kind(kind: &str) -> Option<TargetKind> {
+    match kind {
+        "release_smart" => Some(TargetKind::ReleaseSmart),
+        "announcement_smart" => Some(TargetKind::AnnouncementSmart),
+        "notification_smart" => Some(TargetKind::NotificationSmart),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Translation prompts
 // ---------------------------------------------------------------------------
+
+fn smart_target_from_persisted(
+    entity_id: &str,
+    source_blocks_json: &str,
+    target_slots_json: &str,
+    variant: &str,
+    kind: TargetKind,
+) -> Target {
+    let blocks = persisted_source_blocks(source_blocks_json).unwrap_or_default();
+    let metadata = source_block_text(&blocks, "metadata").unwrap_or_default();
+    let title = source_block_text(&blocks, "title")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(entity_id)
+        .to_owned();
+    let body = source_block_text(&blocks, "body_markdown")
+        .unwrap_or_default()
+        .to_owned();
+    let repo_full_name = metadata
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_default()
+        .to_owned();
+    let target_slots =
+        persisted_target_slots(target_slots_json).unwrap_or_else(|| default_target_slots(kind));
+    Target {
+        entity_id: entity_id.to_owned(),
+        kind,
+        variant: variant.to_owned(),
+        source: "api.translate.requests".to_owned(),
+        title,
+        body,
+        repo_full_name,
+        reason: String::new(),
+        subject_type: String::new(),
+        source_blocks: blocks,
+        target_slots,
+        source_hash: crate::content_source_identity::sha256_hex(source_blocks_json),
+    }
+}
+
+async fn run_polish(
+    audit: &mut AuditRecorder<'_>,
+    target: &Target,
+) -> Result<(Option<String>, Option<String>), LlmFailure> {
+    let wants_title = target.target_slots.iter().any(|slot| slot == "title_zh");
+    let wants_body = target
+        .target_slots
+        .iter()
+        .any(|slot| slot == "body_md" || slot == "summary_md");
+    if !wants_title && !wants_body {
+        return Err(LlmFailure::empty_content());
+    }
+    let prompt = serde_json::json!({
+        "source_blocks": target.source_blocks,
+        "target_slots": target.target_slots,
+        "instruction": "polish the source into a readable Chinese version; preserve facts, links, code, and Markdown structure; do not translate literally",
+    })
+    .to_string();
+    let raw = audit
+        .complete(
+            "primary",
+            SMART_POLISH_SYSTEM,
+            &prompt,
+            RELEASE_BODY_MAX_TOKENS,
+        )
+        .await?;
+    let (title, summary) = parse_json_translation(&raw);
+    let title = title
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let summary = summary
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let source_has_body = target
+        .source_blocks
+        .iter()
+        .any(|block| block.slot == "body_markdown" && !block.text.trim().is_empty());
+    let title_missing = wants_title && title.is_none();
+    let body_missing = wants_body && source_has_body && summary.is_none();
+    if title_missing || body_missing || (title.is_none() && summary.is_none()) {
+        return Err(LlmFailure::empty_content());
+    }
+    Ok((
+        wants_title.then_some(title).flatten(),
+        wants_body.then_some(summary).flatten(),
+    ))
+}
 
 async fn run_translation(
     audit: &mut AuditRecorder<'_>,
     target: &Target,
 ) -> Result<(Option<String>, Option<String>), LlmFailure> {
     match target.kind {
+        TargetKind::ReleaseSmart
+        | TargetKind::AnnouncementSmart
+        | TargetKind::NotificationSmart => Err(LlmFailure::empty_content()),
         TargetKind::Notification => {
             let prompt = format!(
                 "Repo: {repo}\nOriginal title: {title}\nReason: {reason}\nType: {subject_type}\n\n请把这条 Inbox 通知翻译/解释为中文，输出严格 JSON（不要 markdown code block）：\n{{\"title_zh\": \"...\", \"summary_md\": \"- ...\"}}\n\n要求：summary_md 1-3 条；给出建议动作；不包含任何 URL。",
@@ -4195,7 +4470,8 @@ mod tests {
         chunk_chars_for_input_limit, classify_upstream_failure, deduped_release_ids,
         is_credential_rejection, load_route_health, model_backoff_seconds,
         publish_finished_translation, record_model_failure, record_model_success,
-        release_has_translatable_content, route_candidates, route_models, start_attempt,
+        release_has_translatable_content, route_candidates, route_models,
+        smart_target_from_persisted, start_attempt, task_target_kind,
     };
     use crate::translations::TranslationSourceBlock;
 
@@ -4217,14 +4493,54 @@ mod tests {
         assert!(release_has_translatable_content(None, Some("## Notes")));
     }
 
-    /// REQ-RTR-008 functional gate: a Release sync that inserts a new Release
-    /// admits exactly one global translation work item and writes no legacy
-    /// `translation_work_items`/`translation_requests`/`translation.generate`
-    /// row for it. A second pass for the same source revision creates nothing,
-    /// which is what makes the counter meaningful.
+    #[test]
+    fn smart_kinds_route_to_the_polish_target() {
+        assert_eq!(
+            task_target_kind("release_smart", Some("release_smart")),
+            TargetKind::ReleaseSmart
+        );
+        assert_eq!(
+            task_target_kind("announcement_smart", Some("announcement_smart")),
+            TargetKind::AnnouncementSmart
+        );
+        assert_eq!(
+            task_target_kind("notification_smart", None),
+            TargetKind::NotificationSmart
+        );
+        assert_eq!(
+            task_target_kind("release_detail", Some("release_detail")),
+            TargetKind::ReleaseDetail
+        );
+    }
+
+    #[test]
+    fn smart_target_uses_persisted_source_blocks() {
+        let blocks = serde_json::json!([
+            {"slot": "metadata", "text": "acme/rocket\nv1.0.0"},
+            {"slot": "title", "text": "v1.0.0"},
+            {"slot": "body_markdown", "text": "## Changes\n- faster"}
+        ])
+        .to_string();
+        let target = smart_target_from_persisted(
+            "release-1",
+            &blocks,
+            &serde_json::json!(["title_zh", "summary_md"]).to_string(),
+            "feed_card",
+            TargetKind::ReleaseSmart,
+        );
+        assert_eq!(target.kind, TargetKind::ReleaseSmart);
+        assert_eq!(target.repo_full_name, "acme/rocket");
+        assert_eq!(target.title, "v1.0.0");
+        assert_eq!(target.body, "## Changes\n- faster");
+        assert_eq!(target.target_slots, vec!["title_zh", "summary_md"]);
+    }
+
+    /// Stage-A retirement gate: a Release sync that inserts a new Release must
+    /// not admit translation work after the capability is retired. The legacy
+    /// per-user tables and `translation.generate` tasks also stay empty.
     #[tokio::test]
     #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
-    async fn postgres_release_sync_admits_global_translation_without_legacy_rows()
+    async fn postgres_release_sync_does_not_admit_translation_after_retirement()
     -> anyhow::Result<()> {
         use sqlx::PgPool;
         let admin_url = std::env::var("TEST_PG_TRANSLATE_URL")?;
@@ -4268,19 +4584,13 @@ mod tests {
             let admitted =
                 admit_release_detail_translations(&pool, &[9001], "m1", "sync.releases.auto_translate")
                     .await;
-            assert_eq!(admitted, 1, "one new Release becomes one global work item");
+            assert_eq!(admitted, 0, "stage A retires translation admission");
             let work_items: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM public.content_work_items WHERE canonical_resource_type = 'release' AND canonical_resource_id = '9001' AND pipeline = 'translation' AND variant = 'detail'",
             )
             .fetch_one(&pool)
             .await?;
-            assert_eq!(work_items, 1, "exactly one global translation work item");
-            let status: String = sqlx::query_scalar(
-                "SELECT status FROM public.content_work_items WHERE canonical_resource_id = '9001'",
-            )
-            .fetch_one(&pool)
-            .await?;
-            assert_eq!(status, "queued", "new work is queued for the global worker");
+            assert_eq!(work_items, 0, "no global translation work item is created");
 
             let legacy_work: i64 =
                 sqlx::query_scalar("SELECT COUNT(*) FROM public.translation_work_items")
@@ -4302,13 +4612,13 @@ mod tests {
             let again =
                 admit_release_detail_translations(&pool, &[9001], "m1", "sync.releases.auto_translate")
                     .await;
-            assert_eq!(again, 0, "the same source revision admits nothing twice");
+            assert_eq!(again, 0, "retired admission stays idempotent");
             let work_items: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM public.content_work_items WHERE canonical_resource_id = '9001'",
             )
             .fetch_one(&pool)
             .await?;
-            assert_eq!(work_items, 1);
+            assert_eq!(work_items, 0);
             Ok::<_, anyhow::Error>(())
         }
         .await;

@@ -1,5 +1,7 @@
 # SQLite 退役运行时删除与运行时路径收敛
 
+> 翻译能力已退役：`REQ-RTR-008` 中按用户翻译表只读兼容的义务，以及本文件 Non-goal 与 `VER-RTR-FUNCTIONAL-GATE` 中的翻译行保留断言，由 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 取代；SQLite 运行时删除、共用核心收敛与润色/共享事实保留要求继续有效。
+
 > 本文件是该主题的持久需求契约。当前实现事实在 `IMPLEMENTATION.md`；生命周期与变更引用在 `HISTORY.md`。
 > 功能侧（翻译进入全局流水线、管理端显示真实状态）由 [`../postgres-content-processing/SPEC.md`](../postgres-content-processing/SPEC.md) 拥有；本主题只拥有结构收敛与删除。
 
@@ -70,8 +72,8 @@
 
 ### REQ-RTR-008 功能门禁
 
-- 删除 `translation.generate` 旧自动入队之前，PGCP 的翻译全局通路 MUST 已发布等价结果，并满足 [`REQ-PGCP-006`](../postgres-content-processing/SPEC.md)（见 [postgres-content-processing](../postgres-content-processing/SPEC.md)）。
-- 按用户翻译表 `translation_work_items` / `translation_requests` 与 `ai_translations` 的只读兼容 MUST 保留；删除的是写入方与运行时代码，不是历史行。
+- 翻译退役前，`translation.generate` 旧自动入队与 PGCP 翻译全局通路的等价结果门禁保留为历史记录；阶段 A 起翻译生成由 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 的 `REQ-TR-002` 取代，润色门禁继续有效。
+- 翻译行与翻译遗留表的保留/删除由 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 的 `REQ-TR-004` 管理；本主题只保留润色与共享事实门禁。
 
 ### REQ-RTR-009 在线迁移 operator 与接口退役
 
@@ -98,7 +100,7 @@
 - 不做大爆炸重写；不重写本主题外的业务逻辑。
 - 不拆 `api.rs`（47k）/`sync.rs`（28k）的其余部分。
 - 不重做部署、镜像、Traefik 与监控。
-- 不删除 `ai_translations` 与按用户翻译表的历史行。
+- 不删除润色行、非翻译审计与共享内容事实；翻译行与仅存的翻译遗留表按 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 的 `REQ-TR-004` 删除，混合遗留表中的润色行必须保留。
 - 不把在线迁移 operator 移植到 PostgreSQL；本主题直接退役。
 
 ## Verification
@@ -109,7 +111,7 @@
 - VER-RTR-SCHEMA: covers: `REQ-RTR-004`, `REQ-RTR-006`. 仅解析出 `public`；控制行唯一；会话与迁移同 schema；升级后服务可启动。
 - VER-RTR-TESTS: covers: `REQ-RTR-005`. CI PostgreSQL job 绿；删除前后测试数不降；无新增常驻 `#[ignore]`。
 - VER-RTR-GATES: covers: `REQ-RTR-003`, `REQ-RTR-004`. `grep -RE 'julianday|json_extract|sqlite_master|INSERT OR IGNORE' src/postgres_*.rs` 与 `grep -R 'allow(dead_code)' src/` 归零；`bash scripts/check-spec-lifecycle.sh` 绿。
-- VER-RTR-FUNCTIONAL-GATE: covers: `REQ-RTR-008`, `REQ-PGCP-006`. 翻译全局通路等价结果已发布；按用户端点 wire shape 快照不变；旧事实行未被改写。
+- VER-RTR-FUNCTIONAL-GATE: covers: `REQ-RTR-008`, `REQ-PGCP-006`. 翻译退役前，翻译全局通路等价结果已发布；翻译退役后，按用户翻译端点 wire shape 由 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 的 `VER-TR-003`/`VER-TR-005` 取代，旧事实行删除由 `VER-TR-004` 取代；润色与共享事实不计入删除范围。
 - VER-RTR-OPERATOR: covers: `REQ-RTR-009`. 退役后迁移管理接口与其控件不存在；不得只读展示陈旧运行。
 - VER-RTR-LIFECYCLE: covers: `REQ-RTR-010`. `scripts/check-spec-lifecycle.sh` 绿；superseded 行均有后继；词表无 `legacy` 裸用。
 - VER-RTR-GOVERNANCE-LEDGER: covers: `REQ-RTR-011`. 活路径模块（`postgres_server`、`postgres_tasks`、`postgres_repo_governance`、`postgres_repo_sync_ledger`、`postgres_repo_release_worker`、`postgres_public_metrics`、`postgres_release_freshness`）、`web/src/`、`web/e2e/` 与 `scripts/` 的 `grep -rn "repo_refresh_governance\|repo_refresh_system_budget"` 零命中（含 e2e mock 与 seed fixture）；退役守卫只允许出现在 `src/bin/octo-rill-migrate.rs` 的导入跳过清单与 `src/postgres_database_migrations.rs` 的迁移断言。删表迁移后 `octo-rill-migrate import` 对四张退役表记录 `skipped` 与原因，且 `/admin/repos` 两个读接口仍返回池与新鲜度。

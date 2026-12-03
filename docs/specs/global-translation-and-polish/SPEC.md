@@ -1,5 +1,7 @@
 # 全局翻译与润色工作模型
 
+> 翻译能力已退役：本主题中翻译相关的 `REQ-GTP-LEGACY` 保留义务、`REQ-GTP-NAMING` 命名义务与翻译生成/读取边界由 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 取代；润色与共享内容运行时要求继续有效。
+
 ## Context and Scope
 
 管理端曾仅以 `translation_work_items` 推断当前状态，而 Release 明细翻译可以直接写入 `ai_translations`。这使存在结果缓存但没有工作项的记录显示为“未开始”。同时，现有翻译与润色工作项以 `scope_user_id` 隔离，重复执行相同规范资源，并把全局内容处理错误建模成用户局部状态。
@@ -12,7 +14,7 @@ Release 的正文价值、差异依据与阅读规则由 [Release 阅读内容�
 
 - REQ-GTP-IDENTITY: Release、公告和通知的翻译与润色必须按 `(canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version)` 形成唯一全局工作身份。模型路由、模型档案和配置指纹不属于工作或结果身份；`scope_user_id`、请求者、请求模式、来源和重试触发者也不得参与去重。首个目标语言为 `zh-CN`；每用户模型、提示词、语言或密钥配置不属于本主题。
 - REQ-GTP-NOTIFICATION-SOURCE: 同一通知线程的规范来源必须选择更新时间最新的来源行，并以稳定来源标识打破相同更新时间的平局。该选择同时决定来源时间、显示内容和后续源快照，且不得依赖请求者或任一用户副本。
-- REQ-GTP-OWNERSHIP: 调度器拥有全局持久化边界：授权后的请求只能通过调度器 admission/retry command 在同一 SQLite writer 事务中创建或重新排队工作项；调度 worker 是尝试事件、模型调用和结果投影的唯一写入者。所有既有翻译或润色入口必须成为调度请求适配器，保留 `async`、`wait`、`stream` 交付语义；遗留 `sync` 入口映射为有界 `wait`，到期返回可轮询的 pending 快照。全局 worker 只能消费冻结源快照，不得使用任一请求者的 OAuth 身份或可变用户上下文；任何直接模型调用或直接终态缓存写入都不得绕过调度器。
+- REQ-GTP-OWNERSHIP: 调度器拥有全局持久化边界：授权后的请求只能通过调度器 admission/retry command 在同一 SQLite writer 事务中创建或重新排队工作项；调度 worker 是尝试事件、模型调用和结果投影的唯一写入者。所有仍存活的润色入口与共享内容请求入口必须成为调度请求适配器，保留 `async`、`wait`、`stream` 交付语义；遗留 `sync` 入口映射为有界 `wait`，到期返回可轮询的 pending 快照。全局 worker 只能消费冻结源快照，不得使用任一请求者的 OAuth 身份或可变用户上下文；任何直接模型调用或直接终态缓存写入都不得绕过调度器。
 - REQ-GTP-AUTHORIZATION: 请求者关联必须记录调用者或系统生产者、授权时刻、请求来源和关联的全局工作项。资源访问控制始终在请求、轮询、读取结果和重试时检查；全局共享不得向未获授权者暴露私有资源、输出、请求关联或诊断信息。
 - REQ-GTP-RESULTS: 只有通过输出契约和业务校验的内容可以发布为结果投影。工作与结果投影都按 `(canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version)` 保持唯一身份，且不区分模型；结果投影的发布源哈希必须与身份中的 `source_hash` 一致。来源更新创建新工作项并在六十秒去抖后提交；旧的已发布结果在刷新期间保持可读，直到新投影原子替换。删除的来源必须取消或抑制未完成工作，且不得发布结果。
 - REQ-GTP-OUTPUT: 全局内容处理的规范模型响应是一个 JSON 对象，声明的 `target_slots` 必须直接位于顶层，并通过对应 pipeline / variant 的合法取值、内容与结构校验后才能发布。翻译应保留原文的信息与结构；Release 润色必须允许经过业务判断的仅标题或无有效变更信息结果，不得为了满足非空字段强迫生成伪摘要，其具体编码与消费者必须同步定义。未声明的标量元数据会被忽略且不持久化；未知对象/数组包装、重复 JSON key、多层、歧义、缺字段和非法 JSON 必须记录为 `output_contract_invalid`。运行时最多归一化一层 Markdown JSON 代码围栏或一层 `output` 对象包装。首次 `finish_reason=length` 只在同一尝试内使用同一路由与配置快照追加一次 `max_tokens=6000` 的 `length_recovery` 调用；再次截断记录 `output_truncated`，不在本次尝试内追加调用。provider 成功不等于业务输出成功，本主题保持既有 API wire shape；领域结果编码的后续变化须显式同步对应合同。
@@ -25,12 +27,12 @@ Release 的正文价值、差异依据与阅读规则由 [Release 阅读内容�
 - REQ-GTP-ADMIN-READS: 管理页和详情读取必须是纯读取，不得补覆盖范围、创建工作项、重试或写入缓存。它必须分别展示当前全局工作状态、当前结果投影和旧事实来源；只有旧缓存且没有全局工作或结果时显示 `legacy_cached`，旧工作与缓存无法一致解释时显示 `legacy_conflict`。不得以缓存回退伪造“已完成”“未开始”或尝试次数。切换后由旧入队路径新产生的按用户工作行不属于 retained legacy evidence，其当前状态按 [postgres-content-processing](../postgres-content-processing/SPEC.md) 的 `REQ-PGCP-010` 读取。
 - REQ-GTP-ADMIN-READ-BUDGET: 管理采集记录列表的查询窗最长三十一天，必须先按规范来源时间和窗口边界限界来源候选，再仅为这些来源 ID 查询处理状态；来源窗口和 canonical selection 必须命中现有来源时间/canonical 索引。数据库必须以完全相同的筛选语义取得精确总数和当前页标识，并且只装载当前页的处理摘要。列表不得使用完成结果缓存或内存全量分页；同一规范化请求窗口键的在途读取必须合并，不同查询键不得因应用内读取闸门互相拒绝。共享读取即使 panic 也必须向等待者发布完整错误并释放查询键，使后续请求能够重试。源站读取预算为五秒；超时返回带 `Retry-After` 的 `503`，不得返回部分数据。
 - REQ-GTP-ADMIN-ACTIVITY: 内容处理管理页的 Release、公告、通知、日报各 tab 必须提供独立的只读活动概览。活动窗固定为 UTC 当前整点及其之前连续十一个小时组成的半开区间，含当前未完整小时；以规范采集记录来源时间归桶，与列表筛选、分页无关。每条窗内规范记录必须表示为一个 cell，并提供标题、仓库（日报为空）、来源时间、适用 pipeline 的既有 `display_status` 和综合状态；摘要精确统计窗内内容总数、完成、处理中、异常，并提供中性数量。异常优先于处理中；无异常且至少一个适用 lane 排队或运行时为处理中；所有适用 lane 均为成功或不适用时为完成；其余为中性。活动读取不得补覆盖范围或派生处理事实，必须使用有界来源候选、独立的活动读取合并和五秒预算；超限时完整失败，不得静默截断。
-- REQ-GTP-LEGACY: 现有 `translation_work_items`、`translation_requests`、尝试事件和 `ai_translations` 行必须保留为只读历史事实；其中 `release_smart`、`announcement_smart` 等润色记录与翻译记录适用同一保留规则。迁移只能从其读取并记录可追溯的旧事实观察，绝不把旧缓存、旧状态或旧尝试合成为全局工作、全局结果或新的尝试历史。
+- REQ-GTP-LEGACY: 现有翻译行在阶段 A 保留为只读历史事实，阶段 B 按 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 的 `REQ-TR-004` 删除；`release_smart`、`announcement_smart` 等润色记录继续保留。迁移只能从其读取并记录可追溯的旧事实观察，绝不把旧缓存、旧状态或旧尝试合成为全局工作、全局结果或新的尝试历史。
 - REQ-GTP-CUTOVER: 全局模型必须经由单一写入者切换，不得长期双写。切换前必须停止旧写入路径并完成运行中旧批次的受控收口；切换后由全局调度器接收新的覆盖请求。转换期间内容处理请求返回带轮询信息的 `503`，而不是部分落入新旧两个模型。
 - REQ-GTP-COMPATIBILITY: 数据库演进必须使用扩展表、索引和控制记录。必须先发布含有该迁移且仍能安全运行旧行为的兼容版本，再发布不含新迁移的全局切换版本。兼容版本在检测到全局模式时禁用旧内容处理写入，允许降级后二进制继续打开数据库；不含该迁移版本的更旧应用不得作为回滚目标。
 - REQ-GTP-IDENTITY-MIGRATION: 升级到模型无关身份时，必须保留既有尝试、模型调用和请求者关联的可追溯性。对同一新投影身份存在多个模型专属有效投影的情况，选择最近发布的有效投影作为唯一当前投影，其他投影不得继续参与当前结果读取。对既有 `blocked_config` 工作，只为没有源哈希完全匹配的有效当前投影的身份自动排入一次恢复；已有匹配投影时保留结果且不重跑。恢复使用常规调度器、并发、优先级和 provider 防护，不得合成尝试历史。
 - REQ-GTP-IDENTITY-UPGRADE-COMPATIBILITY: 模型无关身份升级先发布只扩展 schema 的兼容版本；它保留现有模型专属身份行为，不回填或改写既有工作、投影和尝试数据。后续身份切换版本使用该 schema，执行可暂停、幂等且可观察的身份与投影回填，不增加新的数据库迁移。升级期间的新 admission 必须在创建工作项的同一事务内注册规范身份和成员映射；全局 worker 在回填完成前不得 claim 工作。回填重新扫描未映射工作，不能仅因已越过 ID 游标就漏掉晚到记录。兼容版本必须能打开切换后的 schema 并作为回退目标；缺少该扩展迁移的更旧版本不受支持。结构变更与历史回填是分开的操作，各自具有完成信号和暂停点。
-- REQ-GTP-NAMING: 所有面向用户和管理员的功能名称保持“翻译”和“润色”。本主题不得以“完整翻译”“智能变更摘要”或任何替代名称重命名现有能力。
+- REQ-GTP-NAMING: 所有面向用户和管理员的功能名称保持“润色”；“翻译”仅作为退役说明，不再作为现行能力名称。本主题不得以“智能变更摘要”或任何替代名称重命名润色能力。
 - REQ-GTP-READING: Release polishing 在发布结果前必须满足 [Release 阅读内容与变更依据](../release-reading-content/SPEC.md) 的领域内容规则。字段非空与 provider 成功不能代替变更价值判断；正文不足时的受控差异分析及无有效变更信息结论必须在全局调度边界内承接，不得回落到 legacy writer。具体响应编码变更必须与本主题的输出合同和消费者同步演进，不能仅靠模型额外返回未声明字段。
 - REQ-GTP-OBSERVABILITY: 每次尝试审计必须记录尝试级配置指纹与路由快照、提供方调用标识、时长、令牌、成本、稳定错误码与脱敏摘要，并保持尝试到实际模型调用的精确归因。原始密钥、提示词、完整响应和未脱敏上游错误不进入常规管理读取或长期尝试审计。
 
@@ -40,7 +42,7 @@ Release 的正文价值、差异依据与阅读规则由 [Release 阅读内容�
 
 - 不引入消息队列、第二调度器、分布式协调器或分布式缓存。
 - 不把日报生成或日报内容处理改为全局工作。
-- 不以迁移修复、重写或删除历史用户隔离记录。
+- 不以迁移修复、重写或删除润色与共享内容的历史记录；翻译行与翻译遗留表按 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 的 `REQ-TR-004` 删除。
 - 不提供对同一源版本有效结果的强制重生成命令或界面。
 
 ## Verification
@@ -49,7 +51,7 @@ Release 的正文价值、差异依据与阅读规则由 [Release 阅读内容�
 - VER-GTP-NOTIFICATION-SOURCE: covers: REQ-GTP-NOTIFICATION-SOURCE。以跨用户同一线程的不同标题、仓库和更新时间组合验证：最新行决定规范来源与源快照；相同更新时间始终由稳定平局规则选出同一来源；访问控制不因来源选择而改变。
 - VER-GTP-LIFECYCLE: covers: REQ-GTP-RESULTS, REQ-GTP-CACHE-HIT, REQ-GTP-LIFECYCLE, REQ-GTP-CONFIGURATION, REQ-GTP-RETRY-COORDINATION, REQ-GTP-PROVIDER-GUARD。验证来源变更、删除、有效与无效输出、跨模型当前结果命中生成零次尝试的 `ready` 工作项、持久路由更新先于 claim 时 `attempt_started` 记录新路由且与 claim 同事务排序、路由更新先于 admission 时新工作使用当前配置、运行中尝试固定其配置快照、后续尝试使用新配置、无效配置或全部模型退避导致的无准入 `blocked_config` 在配置更新或模型退避到期后由恢复扫描重新排队、已有有效结果不因配置变化重跑、完整批次中存在其他活动工作的 blocked identity 不导致恢复扫描空转、五分钟冷却、并发手动重试 `409`、熔断下的 `deferred_provider`、优先级与至少一个后台名额。
 - VER-GTP-OUTPUT: covers: REQ-GTP-OUTPUT, REQ-GTP-RESULTS, REQ-GTP-OBSERVABILITY。以 prompt 审计和真实内容处理执行路径验证顶层声明字段、裸 JSON、单层代码围栏、单层 `output` 包装、未知或多层包装拒绝、缺字段与歧义拒绝、各 pipeline / variant 的内容与结构校验，并区分非法缺字段、合法仅标题与无有效变更信息结果；以顺序 mock provider 验证首次截断只追加一次 6000-token recovery、两次调用均进入精确审计关联、再次截断记录 `output_truncated` 且不发生第三次调用。
-- VER-GTP-ADMIN: covers: REQ-GTP-ADMIN-READS, REQ-GTP-LEGACY, REQ-GTP-NAMING, REQ-GTP-OBSERVABILITY。验证管理 GET 无写入，旧缓存不会被伪造成工作项，`legacy_cached` 与 `legacy_conflict` 有可追溯来源，诊断安全字段正确，界面始终显示“翻译”和“润色”。
+- VER-GTP-ADMIN: covers: REQ-GTP-ADMIN-READS, REQ-GTP-LEGACY, REQ-GTP-NAMING, REQ-GTP-OBSERVABILITY。验证管理 GET 无写入，旧缓存不会被伪造成工作项，`legacy_cached` 与 `legacy_conflict` 有可追溯来源，诊断安全字段正确，界面显示“润色”，翻译仅作为退役说明且不显示为可用能力。
 - VER-GTP-READING: covers: REQ-GTP-READING。从实际 global Release 请求入口输入占位发布正文，验证受控差异分析与内容结论能被 Feed 和日报一致消费，无直接 legacy writer、伪摘要、作者 / PR 流水账或未声明字段丢失导致的结论错配。
 - VER-GTP-ADMIN-READ-BUDGET: covers: REQ-GTP-ADMIN-READ-BUDGET, REQ-GTP-NOTIFICATION-SOURCE。以生产形状的通知、遗留工作项和全局工作项夹具验证四类列表：总数与页码精确、状态筛选在分页前完成、跨用户同一通知线程使用规范来源、超过三十一天被拒绝、超时与并发饱和返回可重试 `503`，且释放读取容量。
 - VER-GTP-ADMIN-ACTIVITY: covers: REQ-GTP-ADMIN-ACTIVITY, REQ-GTP-ADMIN-READS, REQ-GTP-NOTIFICATION-SOURCE。验证四种来源时间和规范化、UTC 十二小时边界、单格与 summary 数量一致、既有 lane 显示状态及综合状态优先级、无读写副作用，以及生产形状查询计划和读取延迟预算。
@@ -70,7 +72,7 @@ Release 的正文价值、差异依据与阅读规则由 [Release 阅读内容�
 | AI records activity API | HTTP API | external | Add | [http-apis.md](./contracts/http-apis.md) | backend | admin web |
 | Global work, result, requester and legacy-evidence tables | DB schema | internal | Modify | [db.md](./contracts/db.md) | backend | scheduler, API, admin read model |
 | Admin collection activity indexes | SQLite migration | internal | Add | [db.md](./contracts/db.md) | backend | admin activity read |
-| Existing user-scoped scheduler and cache tables | DB schema | internal | Retain read-only | [db.md](./contracts/db.md) | backend | legacy evidence reader |
+| Existing user-scoped scheduler and cache tables | DB schema | internal | Modify | [db.md](./contracts/db.md) + [REQ-TR-004](../translation-retirement/SPEC.md) | backend | legacy evidence reader |
 
 ## Related ADRs
 
@@ -88,7 +90,7 @@ Release 的正文价值、差异依据与阅读规则由 [Release 阅读内容�
 
 - source_type: storybook_canvas
   story_id_or_title: Admin/AiOperationsRecordsSection/GlobalEvidenceOverview
-  state: desktop diagnostic detail
+  state: desktop diagnostic detail (pre-retirement)
   requested_viewport: 1440x1000
   viewport_strategy: storybook-viewport
   capture_scope: element
@@ -98,12 +100,12 @@ Release 的正文价值、差异依据与阅读规则由 [Release 阅读内容�
   target_selector: "[data-visual-evidence-target]"
   sensitive_exclusion: N/A (mock-only Storybook fixture)
   submission_gate: pending-owner-approval
-  evidence_note: 管理记录保留“翻译”和“润色”名称，并展示可追溯的尝试与模型调用诊断。
+  evidence_note: 退役前截图；阶段 A 必须重新截取为仅显示“润色”，翻译仅作为退役说明且不显示为可用能力，并保留可追溯的尝试与模型调用诊断。
   image: ![AI operations records desktop](./assets/ai-operations-records-desktop.png)
 
 - source_type: storybook_canvas
   story_id_or_title: Admin/AiOperationsRecordsSection/GlobalEvidenceOverview
-  state: mobile diagnostic detail
+  state: mobile diagnostic detail (pre-retirement)
   requested_viewport: 393x852
   viewport_strategy: storybook-viewport
   capture_scope: element
@@ -113,7 +115,7 @@ Release 的正文价值、差异依据与阅读规则由 [Release 阅读内容�
   target_selector: "[data-visual-evidence-target]"
   sensitive_exclusion: N/A (mock-only Storybook fixture)
   submission_gate: pending-owner-approval
-  evidence_note: 移动宽度下详情内容不横向溢出，长模型标识可断行。
+  evidence_note: 退役前截图；阶段 A 必须重新截取为仅显示“润色”，翻译仅作为退役说明且不显示为可用能力；移动宽度下详情内容不横向溢出，长模型标识可断行。
   image: ![AI operations records mobile](./assets/ai-operations-records-mobile.png)
 
 - source_type: storybook_canvas
@@ -172,7 +174,7 @@ Release 的正文价值、差异依据与阅读规则由 [Release 阅读内容�
 
 - source_type: storybook_canvas
   story_id_or_title: Admin/AiOperationsRecordsSection/FilterChangeReadFailure
-  state: desktop filter-change read failure
+  state: desktop filter-change read failure (pre-retirement)
   target_program: mock-only
   capture_scope: element
   requested_viewport: 1280x1200
@@ -182,13 +184,13 @@ Release 的正文价值、差异依据与阅读规则由 [Release 阅读内容�
   surface_selector: "[data-visual-evidence-surface]"
   target_selector: "[data-visual-evidence-target]"
   sensitive_exclusion: N/A (mock-only Storybook fixture)
-  submission_gate: approved
-  evidence_note: 切换翻译失败筛选后，旧查询记录不再显示，读取错误和人工刷新操作完整可见。
+  submission_gate: pending-owner-approval
+  evidence_note: 退役前截图；阶段 A 必须重新截取为润色失败筛选，翻译筛选不得出现。切换润色失败筛选后，旧查询记录不再显示，读取错误和人工刷新操作完整可见。
   image: ![管理采集记录桌面端筛选失败状态](./assets/filter-change-read-failure-desktop.png)
 
 - source_type: storybook_canvas
   story_id_or_title: Admin/AiOperationsRecordsSection/FilterChangeReadFailure
-  state: mobile filter-change read failure
+  state: mobile filter-change read failure (pre-retirement)
   target_program: mock-only
   capture_scope: browser-viewport
   requested_viewport: 393x852
@@ -198,8 +200,8 @@ Release 的正文价值、差异依据与阅读规则由 [Release 阅读内容�
   surface_selector: "[data-visual-evidence-surface]"
   target_selector: "[data-visual-evidence-target]"
   sensitive_exclusion: N/A (mock-only Storybook fixture)
-  submission_gate: approved
-  evidence_note: 移动宽度下已选筛选、错误提示和刷新操作保持可读，无横向溢出或遮挡。
+  submission_gate: pending-owner-approval
+  evidence_note: 退役前截图；阶段 A 必须重新截取为润色失败筛选，翻译筛选不得出现。移动宽度下已选筛选、错误提示和刷新操作保持可读，无横向溢出或遮挡。
   image: ![管理采集记录移动端筛选失败状态](./assets/filter-change-read-failure-mobile-393x852.png)
 
 - source_type: storybook_canvas

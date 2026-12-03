@@ -803,21 +803,21 @@ export const EvidenceMobileShell: Story = {
 			canvas.getByRole("menu", { name: "选择阅读模式" }),
 		).toBeVisible();
 		const laneMenu = canvas.getByRole("menu", { name: "选择阅读模式" });
-		const translatedOption = within(laneMenu).getByRole("menuitemradio", {
-			name: "翻译",
+		const smartOption = within(laneMenu).getByRole("menuitemradio", {
+			name: "润色",
 		}) as HTMLButtonElement;
-		dispatchSyntheticTouchEvent(translatedOption, "touchstart");
-		dispatchSyntheticTouchEvent(translatedOption, "touchmove", 10, 0);
+		dispatchSyntheticTouchEvent(smartOption, "touchstart");
+		dispatchSyntheticTouchEvent(smartOption, "touchmove", 10, 0);
 		await expect(appShellHeader).toHaveAttribute(
 			"data-app-shell-header-interacting",
 			"false",
 		);
-		dispatchSyntheticTouchEvent(translatedOption, "touchmove", 0, -10);
+		dispatchSyntheticTouchEvent(smartOption, "touchmove", 0, -10);
 		await expect(appShellHeader).toHaveAttribute(
 			"data-app-shell-header-interacting",
 			"false",
 		);
-		await userEvent.click(translatedOption);
+		await userEvent.click(smartOption);
 		await expect(
 			canvas.queryByRole("menu", { name: "选择阅读模式" }),
 		).not.toBeInTheDocument();

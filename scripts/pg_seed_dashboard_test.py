@@ -473,7 +473,7 @@ def main():
             assert first['reactions']['status'] == 'ready', first
             assert first['reactions']['counts']['plus1'] == 32, first
             assert first['reactions']['viewer']['plus1'] is False, first
-            assert first['translated']['status'] == 'disabled', first
+            assert first['translated'] is None, first
             assert first['smart']['status'] == 'disabled', first
             assert 'discussion_key' not in first, first
             second = page['items'][1]

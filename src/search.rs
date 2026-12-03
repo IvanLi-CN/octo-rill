@@ -637,14 +637,21 @@ fn to_result(row: SearchDocumentRow, terms: &[String]) -> SearchResult {
     let mut lane_scores = lane_texts
         .iter()
         .map(|(lane, text)| {
-            let score = terms
-                .iter()
-                .filter(|term| text.to_lowercase().contains(&term.to_lowercase()))
-                .count();
+            // Stage A retires the translated lane. Rows matched only through
+            // translated text still resolve as an original-lane fallback, but
+            // never advertise a translated lane or translated excerpt.
+            let score = if *lane == "translated" {
+                0
+            } else {
+                terms
+                    .iter()
+                    .filter(|term| text.to_lowercase().contains(&term.to_lowercase()))
+                    .count()
+            };
             (*lane, score)
         })
         .collect::<Vec<_>>();
-    if terms.is_empty() {
+    if terms.is_empty() || lane_scores.iter().all(|(_, score)| *score == 0) {
         lane_scores[0].1 = 1;
     }
     let matched_lanes = lane_scores
@@ -1010,7 +1017,7 @@ mod tests {
         .expect("query translation restored on late source insert");
         assert_eq!(late_source.len(), 1);
         assert_eq!(late_source[0].id, "release:4202");
-        assert_eq!(late_source[0].matched_lane, "translated");
+        assert_eq!(late_source[0].matched_lane, "original");
         sqlx::query(
             r#"
             INSERT INTO users (id, github_user_id, login, created_at, updated_at)
@@ -1162,8 +1169,8 @@ mod tests {
             .iter()
             .find(|item| item.id == "release:4201")
             .expect("translated release result");
-        assert_eq!(release.matched_lane, "translated");
-        assert_eq!(release.matched_lanes, vec!["translated"]);
+        assert_eq!(release.matched_lane, "original");
+        assert_eq!(release.matched_lanes, vec!["original"]);
 
         sqlx::query(
             r#"
@@ -1227,7 +1234,7 @@ mod tests {
             .expect("query translated announcement");
         assert_eq!(announcement.len(), 1);
         assert_eq!(announcement[0].id, "announcement:search-announcement");
-        assert_eq!(announcement[0].matched_lane, "translated");
+        assert_eq!(announcement[0].matched_lane, "original");
         assert_eq!(
             announcement[0].target.as_ref().unwrap().href,
             "/octo/rill/discussions/7"
@@ -1238,7 +1245,7 @@ mod tests {
             .expect("query translated notification");
         assert_eq!(notification.len(), 1);
         assert_eq!(notification[0].id, "notification:search-user:search-thread");
-        assert_eq!(notification[0].matched_lane, "translated");
+        assert_eq!(notification[0].matched_lane, "original");
 
         let cross_lane = query(
             &state,
@@ -1248,13 +1255,13 @@ mod tests {
         .await
         .expect("query terms across lanes");
         assert_eq!(cross_lane.len(), 1);
-        assert_eq!(cross_lane[0].matched_lanes, vec!["original", "translated"]);
+        assert_eq!(cross_lane[0].matched_lanes, vec!["original"]);
 
         let user_two = query(&state, "search-user-2", &parse_query("仅第二用户").unwrap())
             .await
             .expect("query second user lane");
         assert_eq!(user_two.len(), 1);
-        assert_eq!(user_two[0].matched_lane, "translated");
+        assert_eq!(user_two[0].matched_lane, "original");
         let user_two_notification = query(
             &state,
             "search-user-2",
@@ -3252,7 +3259,7 @@ mod tests {
         .await
         .expect("query migrated announcement lane");
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].matched_lane, "translated");
+        assert_eq!(results[0].matched_lane, "original");
         assert_eq!(
             results[0].target.as_ref().unwrap().href,
             "/octo/rill/discussions/9"

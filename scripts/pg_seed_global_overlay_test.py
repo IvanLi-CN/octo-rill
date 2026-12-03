@@ -944,138 +944,106 @@ def main():
                 assert code == 200, body
                 return {str(item['release_id']): item for item in body['items']}
 
+            def assert_translated_null(item, label):
+                assert item['translated'] is None, (label, item['translated'])
+
             def assert_global_payloads():
                 items = feed_items()
-                item = items['4001']
-                assert item['translated']['status'] == 'ready', item['translated']
-                assert item['translated']['title'] == '详情 4001', item['translated']
-                assert item['translated']['summary'] == '- 详情一\n- 详情二', item['translated']
-                assert item['smart']['status'] == 'ready', item['smart']
-                assert item['smart']['title'] == '精读 4001', item['smart']
-                assert item['smart']['summary'] == '精读摘要 4001', item['smart']
+                assert_translated_null(items['4001'], 'feed 4001')
+                assert items['4001']['smart']['status'] == 'ready', items['4001']['smart']
+                assert items['4001']['smart']['title'] == '精读 4001', items['4001']['smart']
+                assert items['4001']['smart']['summary'] == '精读摘要 4001', items['4001']['smart']
 
-                assert items['4002']['translated']['title'] == '摘要 4002', items['4002']
+                assert_translated_null(items['4002'], 'feed 4002')
                 assert items['4002']['smart']['status'] == 'missing', items['4002']
-                assert items['4003']['translated']['title'] == '旧详情 4003', items['4003']
-                assert items['4004']['translated']['status'] == 'missing', items['4004']
-
-                # Slash tag: the projection is keyed by the writer identity
-                # (`unknown/<repo_id>`), not by the visible repository name.
-                assert items['4005']['translated']['status'] == 'ready', items['4005']
-                assert items['4005']['translated']['title'] == '斜杠摘要 4005', items['4005']
+                assert_translated_null(items['4003'], 'feed 4003')
+                assert_translated_null(items['4004'], 'feed 4004')
+                assert_translated_null(items['4005'], 'feed 4005')
 
                 code, detail = release_detail_by_id(4005)
                 assert code == 200, detail
-                assert detail['translated']['status'] == 'ready', detail['translated']
-                assert detail['translated']['title'] == '斜杠摘要 4005', detail['translated']
-                assert detail['translated']['summary'] == '- 修复了一个问题'
+                assert_translated_null(detail, 'detail 4005')
 
                 code, detail = release_detail(
                     urllib.parse.quote(RELEASES[4005]['tag'], safe='')
                 )
                 assert code == 200, detail
-                assert detail['translated']['title'] == '斜杠摘要 4005', detail['translated']
+                assert_translated_null(detail, 'detail tag 4005')
 
                 announcement = items[ANNOUNCEMENT['id']]
-                assert announcement['translated']['title'] == '公告详情 77', announcement
+                assert_translated_null(announcement, 'feed announcement')
                 assert announcement['smart']['title'] == '公告卡片 77', announcement
 
                 sections = section_items()
-                assert sections['4001']['translated']['title'] == '详情 4001', sections['4001']
+                assert_translated_null(sections['4001'], 'section 4001')
                 assert sections['4001']['smart']['title'] == '精读 4001', sections['4001']
-                assert sections['4005']['translated']['title'] == '斜杠摘要 4005', sections['4005']
-                assert (
-                    sections[ANNOUNCEMENT['id']]['translated']['title'] == '公告详情 77'
-                ), sections[ANNOUNCEMENT['id']]
+                assert_translated_null(sections['4005'], 'section 4005')
+                assert_translated_null(sections[ANNOUNCEMENT['id']], 'section announcement')
 
                 code, detail = release_detail()
                 assert code == 200, detail
-                assert detail['translated']['status'] == 'ready', detail['translated']
-                assert detail['translated']['title'] == '详情 4001', detail['translated']
-                assert detail['translated']['summary'] == '- 详情一\n- 详情二'
-                # The projection is owned by the seeded translation request.
-                assert (
-                    detail['translated']['request_id'] == 'req-4001-detail'
-                ), detail['translated']
-                assert 'auto_translate' not in detail['translated'], detail['translated']
+                assert_translated_null(detail, 'detail 4001')
                 assert detail['smart']['status'] == 'ready', detail['smart']
                 assert detail['smart']['title'] == '精读 4001', detail['smart']
                 assert 'request_id' not in detail['smart'], detail['smart']
 
                 code, detail = release_detail('v4.0.3')
                 assert code == 200, detail
-                assert detail['translated']['title'] == '旧详情 4003', detail['translated']
-                # No translation request was recorded for this release.
-                assert 'request_id' not in detail['translated'], detail['translated']
+                assert_translated_null(detail, 'detail 4003')
 
                 code, detail = release_detail('v4.0.6')
                 assert code == 200, detail
-                assert detail['translated']['status'] == 'missing', detail['translated']
-                assert detail['translated']['auto_translate'] is True, detail['translated']
-                assert 'request_id' not in detail['translated'], detail['translated']
+                assert_translated_null(detail, 'detail 4006')
 
                 code, detail = release_detail('v4.0.4')
                 assert code == 200, detail
-                assert detail['translated']['status'] == 'missing', detail['translated']
+                assert_translated_null(detail, 'detail 4004')
                 assert detail['smart']['status'] == 'missing', detail['smart']
 
                 code, detail = announcement_detail()
                 assert code == 200, detail
-                assert detail['translated']['title'] == '公告详情 77', detail['translated']
+                assert_translated_null(detail, 'announcement detail')
                 assert detail['smart']['title'] == '公告精读 77', detail['smart']
 
-                # Public content reads are exact: the retained payload of 4003
-                # describes a different source hash and must not surface there.
                 translated = content('translated', [4001, 4003])
-                assert translated['4001']['translated']['title'] == '详情 4001', translated
-                assert (
-                    translated['4001']['translated']['request_id'] == 'req-4001-detail'
-                ), translated['4001']
-                assert translated['4003']['translated']['status'] == 'missing', translated
-                assert 'request_id' not in translated['4003']['translated'], translated['4003']
-                # Public content reads the exact detail variant only. 4005 owns a
-                # summary projection, which the legacy public list never read.
+                assert_translated_null(translated['4001'], 'public translated 4001')
+                assert_translated_null(translated['4003'], 'public translated 4003')
                 translated = content('translated', [4005])
-                assert translated['4005']['translated']['status'] == 'missing', translated
+                assert_translated_null(translated['4005'], 'public translated 4005')
                 polished = content('polished', [4001, 4003])
                 assert polished['4001']['smart']['title'] == '精读 4001', polished
                 assert polished['4003']['smart']['status'] == 'missing', polished
 
-                # Public tag detail carries the same request metadata.
                 code, detail = get(f'/api/public/repos/{REPO}/releases/tag/v4.0.1')
                 assert code == 200, detail
-                assert (
-                    detail['translated']['request_id'] == 'req-4001-detail'
-                ), detail['translated']
+                assert_translated_null(detail, 'public tag detail 4001')
                 code, detail = get(f'/api/public/repos/{REPO}/releases/tag/v4.0.6')
                 assert code == 200, detail
-                assert detail['translated']['status'] == 'missing', detail['translated']
-                assert 'request_id' not in detail['translated'], detail['translated']
+                assert_translated_null(detail, 'public tag detail 4006')
 
             def assert_legacy_payloads():
                 items = feed_items()
-                assert items['4001']['translated']['title'] == '旧详情 4001', items['4001']
-                assert items['4001']['translated']['summary'] == '- 旧详情一\n- 旧详情二'
+                assert_translated_null(items['4001'], 'legacy feed 4001')
                 assert items['4001']['smart']['status'] == 'missing', items['4001']
-                assert items['4002']['translated']['status'] == 'missing', items['4002']
-                assert items['4005']['translated']['status'] == 'missing', items['4005']
+                assert_translated_null(items['4002'], 'legacy feed 4002')
+                assert_translated_null(items['4005'], 'legacy feed 4005')
                 announcement = items[ANNOUNCEMENT['id']]
-                assert announcement['translated']['title'] == '旧公告详情 77', announcement
+                assert_translated_null(announcement, 'legacy feed announcement')
                 assert announcement['smart']['status'] == 'missing', announcement
 
                 sections = section_items()
-                assert sections['4001']['translated']['title'] == '旧详情 4001', sections['4001']
+                assert_translated_null(sections['4001'], 'legacy section 4001')
 
                 code, detail = release_detail()
                 assert code == 200, detail
-                assert detail['translated']['title'] == '旧详情 4001', detail['translated']
+                assert_translated_null(detail, 'legacy detail 4001')
 
                 code, detail = announcement_detail()
                 assert code == 200, detail
-                assert detail['translated']['title'] == '旧公告详情 77', detail['translated']
+                assert_translated_null(detail, 'legacy announcement detail')
 
                 translated = content('translated', [4001])
-                assert translated['4001']['translated']['title'] == '旧详情 4001', translated
+                assert_translated_null(translated['4001'], 'legacy public translated 4001')
 
             # Phase 1: global mode serves the projections.
             assert_global_payloads()
@@ -1104,9 +1072,9 @@ def main():
                 url,
             )
             items = feed_items()
-            assert items['4001']['translated']['title'] == '表详情 4001', items['4001']
+            assert_translated_null(items['4001'], 'pre-upgrade feed 4001')
             assert items['4001']['smart']['status'] == 'missing', items['4001']
-            assert items['4002']['translated']['status'] == 'missing', items['4002']
+            assert_translated_null(items['4002'], 'pre-upgrade feed 4002')
             sql(
                 "UPDATE public.content_identity_upgrade_control SET status='completed',"
                 f" phase='complete', updated_at='{NOW}' WHERE id=1;",
