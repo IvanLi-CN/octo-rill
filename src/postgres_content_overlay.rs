@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{PgPool, Row};
 use tracing::warn;
 
 use crate::{
@@ -599,6 +599,359 @@ pub(crate) async fn read_exact_projection(
         status: "ready".to_owned(),
         payload: parse_payload(&raw),
     }))
+}
+
+/// Why one polishing identity failed, as recorded by the worker.
+#[derive(Debug, Clone)]
+pub(crate) struct PolishingFailureDetail {
+    pub work_item_id: String,
+    pub failure_class: Option<String>,
+    pub error_code: Option<String>,
+    pub error_summary: Option<String>,
+}
+
+/// Current state of one exact polishing identity.
+///
+/// Unlike [`read_latest_polishing_projection`], this never falls back to another
+/// source hash: an edited Release body must not be served its pre-edit reading.
+#[derive(Debug, Clone)]
+pub(crate) struct PolishingState {
+    pub status: String,
+    pub payload: Value,
+    pub failure: Option<PolishingFailureDetail>,
+}
+
+impl PolishingState {
+    pub(crate) fn as_projection(&self) -> ContentProjection {
+        ContentProjection {
+            status: self.status.clone(),
+            payload: self.payload.clone(),
+        }
+    }
+}
+
+/// Read the projection or work state for one exact polishing identity.
+///
+/// A ready projection wins. Otherwise the work item for the same source hash
+/// decides the status, and a terminal failure carries the attempt's structured
+/// error so callers can surface it without inventing a payload.
+pub(crate) async fn read_polishing_state(
+    pool: &PgPool,
+    state: OverlayState,
+    resource_type: &str,
+    resource_id: &str,
+    variant: &str,
+    expected_source_hash: &str,
+) -> Result<Option<PolishingState>, sqlx::Error> {
+    let projection = if state.identity_upgrade_complete {
+        let key = ContentWorkIdentity {
+            canonical_resource_type: resource_type.to_owned(),
+            canonical_resource_id: resource_id.to_owned(),
+            pipeline: "polishing".to_owned(),
+            variant: variant.to_owned(),
+            target_lang: TARGET_LANG.to_owned(),
+            source_hash: expected_source_hash.to_owned(),
+            protocol_version: GLOBAL_PROTOCOL_VERSION.to_owned(),
+        };
+        let identity_id = crate::content_source_identity::identity_id_for(&key)
+            .expect("content work identity keys are serializable");
+        sqlx::query_scalar::<_, String>(
+            "SELECT payload_json FROM public.content_current_result_projections WHERE identity_id = $1",
+        )
+        .bind(&identity_id)
+        .fetch_optional(pool)
+        .await?
+    } else {
+        sqlx::query_scalar::<_, String>(
+            r#"
+            SELECT payload_json
+            FROM public.content_result_projections
+            WHERE canonical_resource_type = $1
+              AND canonical_resource_id = $2
+              AND pipeline = 'polishing'
+              AND variant = $3
+              AND target_lang = $4
+              AND protocol_version = $5
+              AND source_hash = $6
+            ORDER BY updated_at DESC, id DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(resource_type)
+        .bind(resource_id)
+        .bind(variant)
+        .bind(TARGET_LANG)
+        .bind(GLOBAL_PROTOCOL_VERSION)
+        .bind(expected_source_hash)
+        .fetch_optional(pool)
+        .await?
+    };
+    if let Some(raw) = projection {
+        return Ok(Some(PolishingState {
+            status: "ready".to_owned(),
+            payload: parse_payload(&raw),
+            failure: None,
+        }));
+    }
+    let row = sqlx::query(
+        "SELECT id, status, failure_class FROM public.content_work_items WHERE canonical_resource_type = $1 AND canonical_resource_id = $2 AND pipeline = 'polishing' AND variant = $3 AND target_lang = $4 AND protocol_version = $5 AND source_hash = $6 ORDER BY CASE status WHEN 'ready' THEN 0 WHEN 'queued' THEN 1 WHEN 'running' THEN 2 WHEN 'deferred_provider' THEN 3 WHEN 'blocked_config' THEN 4 WHEN 'failed' THEN 5 ELSE 6 END, updated_at DESC, id DESC LIMIT 1",
+    )
+    .bind(resource_type)
+    .bind(resource_id)
+    .bind(variant)
+    .bind(TARGET_LANG)
+    .bind(GLOBAL_PROTOCOL_VERSION)
+    .bind(expected_source_hash)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let status: String = row.try_get("status")?;
+    if status == "superseded" {
+        // A superseded row is an older source version, never current state; the
+        // caller must re-enter admission for the exact identity.
+        return Ok(None);
+    }
+    let work_item_id: String = row.try_get("id")?;
+    let failure = if matches!(status.as_str(), "failed" | "blocked_config") {
+        let event = sqlx::query(
+            "SELECT error_code, error_summary FROM public.content_attempt_events WHERE work_item_id = $1 AND event_type = 'attempt_completed' ORDER BY attempt_no DESC, created_at DESC LIMIT 1",
+        )
+        .bind(&work_item_id)
+        .fetch_optional(pool)
+        .await?;
+        let (error_code, error_summary) = match event {
+            Some(event) => (
+                event
+                    .try_get::<Option<String>, _>("error_code")
+                    .ok()
+                    .flatten(),
+                event
+                    .try_get::<Option<String>, _>("error_summary")
+                    .ok()
+                    .flatten(),
+            ),
+            None => (None, None),
+        };
+        Some(PolishingFailureDetail {
+            work_item_id,
+            failure_class: row.try_get("failure_class").ok().flatten(),
+            error_code,
+            error_summary,
+        })
+    } else {
+        None
+    };
+    Ok(Some(PolishingState {
+        status,
+        payload: json!({}),
+        failure,
+    }))
+}
+
+/// Key of one exact polishing identity in a batch read.
+pub(crate) type PolishingStateKey = (String, String, String);
+
+fn polishing_status_rank(status: &str) -> u8 {
+    match status {
+        "ready" => 0,
+        "queued" => 1,
+        "running" => 2,
+        "deferred_provider" => 3,
+        "blocked_config" => 4,
+        "failed" => 5,
+        _ => 6,
+    }
+}
+
+/// Read many exact polishing identities with a bounded number of queries.
+///
+/// The feed polls every pending card together, so per-item projection/work
+/// lookups would dominate the endpoint's query budget. This preserves the same
+/// exact-source semantics as [`read_polishing_state`].
+pub(crate) async fn read_polishing_states(
+    pool: &PgPool,
+    state: OverlayState,
+    resource_type: &str,
+    specs: &[PolishingStateKey],
+) -> Result<HashMap<PolishingStateKey, PolishingState>, sqlx::Error> {
+    if specs.is_empty() {
+        return Ok(HashMap::new());
+    }
+    // Multi-argument `unnest` zips by position. Keep all three arrays in
+    // `specs` order; per-column deduplication would pair unrelated triples.
+    let resource_ids: Vec<String> = specs
+        .iter()
+        .map(|(resource_id, _, _)| resource_id.clone())
+        .collect();
+    let variants: Vec<String> = specs
+        .iter()
+        .map(|(_, variant, _)| variant.clone())
+        .collect();
+    let source_hashes: Vec<String> = specs.iter().map(|(_, _, hash)| hash.clone()).collect();
+
+    let mut projections: HashMap<PolishingStateKey, Value> = HashMap::new();
+    if state.identity_upgrade_complete {
+        let mut identity_to_key = HashMap::new();
+        for (resource_id, variant, source_hash) in specs {
+            let key = ContentWorkIdentity {
+                canonical_resource_type: resource_type.to_owned(),
+                canonical_resource_id: resource_id.clone(),
+                pipeline: "polishing".to_owned(),
+                variant: variant.clone(),
+                target_lang: TARGET_LANG.to_owned(),
+                source_hash: source_hash.clone(),
+                protocol_version: GLOBAL_PROTOCOL_VERSION.to_owned(),
+            };
+            let identity_id = crate::content_source_identity::identity_id_for(&key)
+                .expect("content work identity keys are serializable");
+            identity_to_key.insert(
+                identity_id,
+                (resource_id.clone(), variant.clone(), source_hash.clone()),
+            );
+        }
+        let identity_ids: Vec<String> = identity_to_key.keys().cloned().collect();
+        let rows = sqlx::query(
+            "SELECT identity_id, payload_json FROM public.content_current_result_projections WHERE identity_id = ANY($1)",
+        )
+        .bind(&identity_ids)
+        .fetch_all(pool)
+        .await?;
+        for row in rows {
+            let identity_id: String = row.try_get("identity_id")?;
+            if let Some(key) = identity_to_key.get(&identity_id) {
+                let payload: String = row.try_get("payload_json")?;
+                projections.insert(key.clone(), parse_payload(&payload));
+            }
+        }
+    } else {
+        let rows = sqlx::query(
+            "SELECT canonical_resource_id, variant, source_hash, payload_json FROM public.content_result_projections WHERE canonical_resource_type = $1 AND pipeline = 'polishing' AND target_lang = $2 AND protocol_version = $3 AND (canonical_resource_id, variant, source_hash) IN (SELECT * FROM unnest($4::text[], $5::text[], $6::text[])) ORDER BY updated_at DESC",
+        )
+        .bind(resource_type)
+        .bind(TARGET_LANG)
+        .bind(GLOBAL_PROTOCOL_VERSION)
+        .bind(&resource_ids)
+        .bind(&variants)
+        .bind(&source_hashes)
+        .fetch_all(pool)
+        .await?;
+        for row in rows {
+            let key = (
+                row.try_get::<String, _>("canonical_resource_id")?,
+                row.try_get::<String, _>("variant")?,
+                row.try_get::<String, _>("source_hash")?,
+            );
+            let payload: String = row.try_get("payload_json")?;
+            projections
+                .entry(key)
+                .or_insert_with(|| parse_payload(&payload));
+        }
+    }
+
+    let work_rows = sqlx::query(
+        "SELECT w.canonical_resource_id, w.variant, w.source_hash, w.id, w.status, w.failure_class FROM public.content_work_items w JOIN unnest($4::text[], $5::text[], $6::text[]) AS k(resource_id, variant, source_hash) ON w.canonical_resource_id = k.resource_id AND w.variant = k.variant AND w.source_hash = k.source_hash WHERE w.canonical_resource_type = $1 AND w.pipeline = 'polishing' AND w.target_lang = $2 AND w.protocol_version = $3",
+    )
+    .bind(resource_type)
+    .bind(TARGET_LANG)
+    .bind(GLOBAL_PROTOCOL_VERSION)
+    .bind(&resource_ids)
+    .bind(&variants)
+    .bind(&source_hashes)
+    .fetch_all(pool)
+    .await?;
+    let mut work: HashMap<PolishingStateKey, (String, String, Option<String>)> = HashMap::new();
+    for row in work_rows {
+        let key = (
+            row.try_get::<String, _>("canonical_resource_id")?,
+            row.try_get::<String, _>("variant")?,
+            row.try_get::<String, _>("source_hash")?,
+        );
+        let candidate = (
+            row.try_get::<String, _>("id")?,
+            row.try_get::<String, _>("status")?,
+            row.try_get::<Option<String>, _>("failure_class")
+                .ok()
+                .flatten(),
+        );
+        if candidate.1 == "superseded" {
+            continue;
+        }
+        match work.get(&key) {
+            Some(existing)
+                if polishing_status_rank(&existing.1) <= polishing_status_rank(&candidate.1) => {}
+            _ => {
+                work.insert(key, candidate);
+            }
+        }
+    }
+    let failed_ids: Vec<String> = work
+        .values()
+        .filter(|(_, status, _)| matches!(status.as_str(), "failed" | "blocked_config"))
+        .map(|(id, _, _)| id.clone())
+        .collect();
+    let mut attempts: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    if !failed_ids.is_empty() {
+        let rows = sqlx::query(
+            "SELECT work_item_id, error_code, error_summary FROM public.content_attempt_events WHERE work_item_id = ANY($1) AND event_type = 'attempt_completed' ORDER BY work_item_id, attempt_no DESC, created_at DESC",
+        )
+        .bind(&failed_ids)
+        .fetch_all(pool)
+        .await?;
+        for row in rows {
+            let work_item_id: String = row.try_get("work_item_id")?;
+            attempts.entry(work_item_id).or_insert_with(|| {
+                (
+                    row.try_get::<Option<String>, _>("error_code")
+                        .ok()
+                        .flatten(),
+                    row.try_get::<Option<String>, _>("error_summary")
+                        .ok()
+                        .flatten(),
+                )
+            });
+        }
+    }
+
+    let mut out = HashMap::new();
+    for key in specs {
+        if let Some(payload) = projections.get(key) {
+            out.insert(
+                key.clone(),
+                PolishingState {
+                    status: "ready".to_owned(),
+                    payload: payload.clone(),
+                    failure: None,
+                },
+            );
+            continue;
+        }
+        let Some((work_item_id, status, failure_class)) = work.get(key) else {
+            continue;
+        };
+        let failure = if matches!(status.as_str(), "failed" | "blocked_config") {
+            let (error_code, error_summary) =
+                attempts.get(work_item_id).cloned().unwrap_or((None, None));
+            Some(PolishingFailureDetail {
+                work_item_id: work_item_id.clone(),
+                failure_class: failure_class.clone(),
+                error_code,
+                error_summary,
+            })
+        } else {
+            None
+        };
+        out.insert(
+            key.clone(),
+            PolishingState {
+                status: status.clone(),
+                payload: json!({}),
+                failure,
+            },
+        );
+    }
+    Ok(out)
 }
 
 struct IdentityWorkRow {

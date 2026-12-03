@@ -462,9 +462,13 @@ impl TaskExecutor for PolishBackfillExecutor {
             })
             .to_string());
         }
-        let admitted =
-            crate::postgres_content::admit_release_polish(&self.pool, &candidates, &ai.model)
-                .await?;
+        let admitted = crate::postgres_content::admit_release_polish(
+            &self.pool,
+            &candidates,
+            &ai.model,
+            false,
+        )
+        .await?;
         let last = candidates.last().copied().unwrap_or(after);
         // A short page means this run reached the tail of the candidate set, so
         // the next run should start over rather than ask for ids above the tail.
@@ -1671,6 +1675,7 @@ impl ReleasesExecutor {
                 &self.pool,
                 new_release_ids,
                 ai.model.as_str(),
+                true,
             )
             .await
         {

@@ -11,6 +11,8 @@
 use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet},
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -21,8 +23,9 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{FromRow, PgPool, Postgres, QueryBuilder};
+use sqlx::{FromRow, PgPool, Postgres, QueryBuilder, Row};
 use tower_sessions::Session;
+use tracing::warn;
 
 use crate::{
     error::ApiError,
@@ -1513,6 +1516,192 @@ async fn fetch_announcement_detail_source_from_db(
             }),
         }
     }))
+}
+
+/// Announcement source one on-demand polish request is built from.
+///
+/// `title` is kept raw: the display readers hash it verbatim, so substituting a
+/// placeholder here would make the admission identity unreachable.
+#[derive(Debug, Clone)]
+pub(crate) struct AnnouncementSmartSource {
+    pub repo_full_name: String,
+    pub discussion_number: i64,
+    pub title: String,
+    pub body: Option<String>,
+}
+
+/// Short-lived cache for the live-first announcement source.
+///
+/// The smart clients poll every 250–600 ms; without this, every poll would issue
+/// a GitHub GraphQL request per pending announcement.
+const ANNOUNCEMENT_SMART_CACHE_TTL: Duration = Duration::from_secs(30);
+
+struct AnnouncementSmartCacheEntry {
+    expires_at: Instant,
+    source: Option<AnnouncementSmartSource>,
+}
+
+static ANNOUNCEMENT_SMART_CACHE: LazyLock<
+    Mutex<HashMap<(String, String), AnnouncementSmartCacheEntry>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn cached_announcement_smart_source(
+    user_id: &str,
+    discussion_key: &str,
+) -> Option<Option<AnnouncementSmartSource>> {
+    let cache = ANNOUNCEMENT_SMART_CACHE.lock().ok()?;
+    let entry = cache.get(&(user_id.to_owned(), discussion_key.to_owned()))?;
+    (entry.expires_at > Instant::now()).then(|| entry.source.clone())
+}
+
+fn store_announcement_smart_source(
+    user_id: &str,
+    discussion_key: &str,
+    source: Option<AnnouncementSmartSource>,
+) {
+    let Ok(mut cache) = ANNOUNCEMENT_SMART_CACHE.lock() else {
+        return;
+    };
+    let now = Instant::now();
+    cache.retain(|_, entry| entry.expires_at > now);
+    cache.insert(
+        (user_id.to_owned(), discussion_key.to_owned()),
+        AnnouncementSmartCacheEntry {
+            expires_at: now + ANNOUNCEMENT_SMART_CACHE_TTL,
+            source,
+        },
+    );
+}
+
+async fn fetch_announcement_smart_source_from_db(
+    pool: &PgPool,
+    user_id: &str,
+    owner: &str,
+    repo: &str,
+    discussion_number: i64,
+) -> Result<Option<AnnouncementSmartSource>, ApiError> {
+    let requested_repo = format!("{owner}/{repo}");
+    let row = sqlx::query(
+        r#"
+        SELECT e.repo_full_name, e.discussion_number, e.title, e.body
+        FROM public.social_activity_events e
+        WHERE e.user_id = $1
+          AND e.kind = 'announcement'
+          AND lower(e.repo_full_name) = lower($2)
+          AND e.discussion_number = $3
+        ORDER BY e.occurred_at DESC, COALESCE(e.title, '') DESC, COALESCE(e.body, '') DESC, e.id DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(user_id)
+    .bind(requested_repo.as_str())
+    .bind(discussion_number)
+    .fetch_optional(pool)
+    .await
+    .map_err(ApiError::internal)?;
+    Ok(row.map(|row| {
+        let repo_full_name: Option<String> = row.try_get("repo_full_name").ok().flatten();
+        let resolved_number: Option<i64> = row.try_get("discussion_number").ok().flatten();
+        let effective_number = resolved_number.unwrap_or(discussion_number);
+        AnnouncementSmartSource {
+            repo_full_name: repo_full_name.unwrap_or_else(|| requested_repo.clone()),
+            discussion_number: effective_number,
+            title: row
+                .try_get::<Option<String>, _>("title")
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| format!("Discussion #{effective_number}")),
+            body: row.try_get::<Option<String>, _>("body").ok().flatten(),
+        }
+    }))
+}
+
+/// Resolve one announcement source exactly like the detail read path: live
+/// GitHub first, cached `social_activity_events` row as fallback.
+pub(crate) async fn load_announcement_smart_source(
+    state: &PostgresServerState,
+    user_id: &str,
+    discussion_key: &str,
+) -> Result<Option<AnnouncementSmartSource>, ApiError> {
+    let Some((repo_full_name, discussion_number)) =
+        crate::content_source_identity::parse_announcement_discussion_key(discussion_key)
+    else {
+        return Ok(None);
+    };
+    let Some((owner, repo)) = repo_full_name.split_once('/') else {
+        return Ok(None);
+    };
+    let cache_key = crate::content_source_identity::announcement_discussion_key(
+        &repo_full_name,
+        discussion_number,
+    );
+    if let Some(source) = cached_announcement_smart_source(user_id, &cache_key) {
+        return Ok(source);
+    }
+    let cached = fetch_announcement_smart_source_from_db(
+        &state.runtime.pool,
+        user_id,
+        owner,
+        repo,
+        discussion_number,
+    )
+    .await?;
+    // The feed row is the caller's authorization to polish this discussion.
+    // A live GitHub read alone must not create global work for a discussion the
+    // user's feed never admitted.
+    let Some(cached) = cached else {
+        return Ok(None);
+    };
+    let resolved = match fetch_live_announcement_detail_for_user(
+        state,
+        user_id,
+        owner,
+        repo,
+        discussion_number,
+    )
+    .await
+    {
+        Ok(Some(source)) => Some(AnnouncementSmartSource {
+            repo_full_name: source.repo_full_name,
+            discussion_number: source.discussion_number,
+            title: source.title,
+            body: source.body,
+        }),
+        Ok(None) => Some(cached),
+        Err(error) => {
+            warn!(
+                %error,
+                discussion_key,
+                "announcement polish live source failed; using the cached row"
+            );
+            Some(cached)
+        }
+    };
+    store_announcement_smart_source(user_id, &cache_key, resolved.clone());
+    Ok(resolved)
+}
+
+/// Preload the sources for one resolve batch, deduplicated by discussion.
+pub(crate) async fn load_announcement_smart_sources(
+    state: &PostgresServerState,
+    user_id: &str,
+    items: &[crate::translations::TranslationRequestItemInput],
+) -> Result<HashMap<String, AnnouncementSmartSource>, ApiError> {
+    let mut sources = HashMap::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        if item.kind != "announcement_smart" || !seen.insert(item.entity_id.clone()) {
+            continue;
+        }
+        match load_announcement_smart_source(state, user_id, item.entity_id.as_str()).await {
+            Ok(Some(source)) => {
+                sources.insert(item.entity_id.clone(), source);
+            }
+            Ok(None) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(sources)
 }
 
 fn graphql_string_literal(value: &str) -> String {

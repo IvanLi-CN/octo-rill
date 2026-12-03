@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderValue, Method, StatusCode},
     middleware,
     response::{
-        IntoResponse,
+        IntoResponse, Response,
         sse::{Event, Sse},
     },
     routing::get,
@@ -17,7 +17,7 @@ use futures_util::stream;
 use oauth2::{AuthorizationCode, CsrfToken, Scope, TokenResponse};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::FromRow;
+use sqlx::{FromRow, Row};
 use std::convert::Infallible;
 use tokio::sync::watch;
 use tokio::time::{MissedTickBehavior, interval};
@@ -38,7 +38,9 @@ use crate::{
     },
     postgres_worker::TaskExecutorRegistry,
     state::GitHubOAuthClient,
-    translations::{TranslationResolveRequest, TranslationSubmitRequest},
+    translations::{
+        TranslationRequestItemInput, TranslationResolveRequest, TranslationSubmitRequest,
+    },
 };
 
 #[derive(Clone)]
@@ -5851,76 +5853,746 @@ async fn retry_translation_request(
     )
 }
 
+/// Base wire item shared by every resolve branch.
+///
+/// The web client reads a `TranslationResultItem`: the request identity plus a
+/// status and optional text/error fields. Keeping one base object prevents a
+/// branch from silently dropping a field the client expects.
+fn base_translation_item(item: &TranslationRequestItemInput) -> Value {
+    json!({
+        "producer_ref": item.producer_ref.as_str(),
+        "entity_id": item.entity_id.as_str(),
+        "kind": item.kind.as_str(),
+        "variant": item.variant.as_str(),
+        "status": "missing",
+        "title_zh": Value::Null,
+        "summary_md": Value::Null,
+        "body_md": Value::Null,
+        "error": Value::Null,
+        "error_code": Value::Null,
+        "error_summary": Value::Null,
+        "error_detail": Value::Null,
+        "work_item_id": Value::Null,
+        "batch_id": Value::Null,
+    })
+}
+
+fn apply_error_fields(out: &mut Value, raw: &str) {
+    if raw == crate::translation_error::SMART_NO_VALUABLE_VERSION_INFO {
+        out["error"] = json!(raw);
+        return;
+    }
+    match crate::translation_error::classify_translation_error(Some(raw)) {
+        Some(classified) => {
+            out["error"] = json!(classified.summary);
+            out["error_code"] = json!(classified.code);
+            out["error_summary"] = json!(classified.summary);
+            out["error_detail"] = json!(classified.detail);
+        }
+        None => {
+            out["error"] = json!(raw);
+        }
+    }
+}
+
+/// Terminal answer for text that cannot ground a polished reading.
+fn smart_insufficient_item(item: &TranslationRequestItemInput) -> Value {
+    let mut out = base_translation_item(item);
+    out["status"] = json!("missing");
+    out["error"] = json!(crate::translation_error::SMART_NO_VALUABLE_VERSION_INFO);
+    out
+}
+
+/// Per-item terminal for an identity this runtime cannot resolve on demand.
+///
+/// A malformed id must not fail the whole batch: the client sends one chunk for
+/// many cards and treats a request-level error as all of them failing.
+fn disabled_item(item: &TranslationRequestItemInput) -> Value {
+    let mut out = base_translation_item(item);
+    out["status"] = json!("disabled");
+    out
+}
+
+fn sanitized_reading(payload: &Value) -> Option<Value> {
+    let raw = payload.get("reading")?;
+    if raw.is_null() {
+        return None;
+    }
+    let mut reading: crate::translation_types::ReleaseReadingResult =
+        serde_json::from_value(raw.clone()).ok()?;
+    reading.normalize_references().ok()?;
+    reading.evidence.clear();
+    serde_json::to_value(reading).ok()
+}
+
+/// Map one polishing projection onto the resolve wire item.
+fn smart_resolution_item(
+    item: &TranslationRequestItemInput,
+    projection: Option<&crate::postgres_content_overlay::ContentProjection>,
+    failure: Option<&crate::postgres_content_overlay::PolishingFailureDetail>,
+) -> Value {
+    let mut out = base_translation_item(item);
+    let Some(projection) = projection else {
+        return out;
+    };
+    let status = projection.smart_status(true);
+    if status == "ready" {
+        out["status"] = json!("ready");
+        out["title_zh"] = json!(projection.title());
+        out["body_md"] = json!(projection.smart_summary());
+        if let Some(reading) = sanitized_reading(&projection.payload) {
+            out["reading"] = reading;
+        }
+        return out;
+    }
+    if status == "insufficient" {
+        return smart_insufficient_item(item);
+    }
+    out["status"] = json!(status);
+    if status == "failed"
+        && let Some(failure) = failure
+    {
+        let code = failure
+            .error_code
+            .clone()
+            .or_else(|| failure.failure_class.clone());
+        let summary = failure.error_summary.clone().or_else(|| code.clone());
+        if code.is_some() || summary.is_some() {
+            out["work_item_id"] = json!(failure.work_item_id);
+            out["error_code"] = json!(code);
+            out["error_summary"] = json!(summary);
+            out["error_detail"] = json!(summary);
+            out["error"] = json!(summary);
+            return out;
+        }
+    }
+    if let Some(raw) = projection.error_text() {
+        apply_error_fields(&mut out, raw.as_str());
+    }
+    out
+}
+
+fn resolve_translation_results_body(items: Vec<Value>) -> Value {
+    json!({ "items": items })
+}
+
+#[derive(Clone)]
+struct ReleaseResolveRow {
+    repo_id: i64,
+    full_name: Option<String>,
+    brief_visible: bool,
+    audience_public: bool,
+}
+
+struct ReleaseResolveBatch {
+    rows: std::collections::HashMap<i64, ReleaseResolveRow>,
+    audiences: std::collections::HashMap<i64, crate::postgres_content_overlay::ReleaseAudience>,
+    requests: std::collections::HashMap<(i64, String), String>,
+    states: std::collections::HashMap<
+        crate::postgres_content_overlay::PolishingStateKey,
+        crate::postgres_content_overlay::PolishingState,
+    >,
+}
+
+async fn load_release_resolve_rows(
+    pool: &sqlx::PgPool,
+    user_id: &str,
+    release_ids: &[i64],
+) -> Result<std::collections::HashMap<i64, ReleaseResolveRow>, crate::error::ApiError> {
+    if release_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows = sqlx::query(
+        "SELECT r.release_id, r.repo_id, sr.full_name, EXISTS(SELECT 1 FROM public.brief_release_memberships m JOIN public.briefs b ON b.id = m.brief_id WHERE b.user_id = $1 AND m.release_id = r.release_id) AS brief_visible, (EXISTS(SELECT 1 FROM public.user_release_visible_repos v WHERE v.user_id = $1 AND v.repo_id = r.repo_id AND COALESCE(v.is_private::text, '0') IN ('0', 'false')) OR EXISTS(SELECT 1 FROM public.public_repo_release_usage u WHERE u.repo_id = r.repo_id AND u.access_kind IN ('github_public', 'private_owner_published') AND u.last_sync_status <> 'inaccessible')) AS audience_public FROM public.repo_releases r LEFT JOIN public.user_release_visible_repos sr ON sr.user_id = $1 AND sr.repo_id = r.repo_id WHERE r.release_id = ANY($2)",
+    )
+    .bind(user_id)
+    .bind(release_ids)
+    .fetch_all(pool)
+    .await
+    .map_err(crate::error::ApiError::internal)?;
+    let mut out = std::collections::HashMap::new();
+    for row in rows {
+        let release_id: i64 = row
+            .try_get("release_id")
+            .map_err(crate::error::ApiError::internal)?;
+        out.insert(
+            release_id,
+            ReleaseResolveRow {
+                repo_id: row
+                    .try_get("repo_id")
+                    .map_err(crate::error::ApiError::internal)?,
+                full_name: row.try_get("full_name").ok().flatten(),
+                brief_visible: row.try_get("brief_visible").unwrap_or(false),
+                audience_public: row.try_get("audience_public").unwrap_or(false),
+            },
+        );
+    }
+    Ok(out)
+}
+
+async fn prepare_release_resolve_batch(
+    pool: &sqlx::PgPool,
+    user_id: &str,
+    overlay: crate::postgres_content_overlay::OverlayState,
+    items: &[TranslationRequestItemInput],
+) -> Result<ReleaseResolveBatch, crate::error::ApiError> {
+    let release_ids: Vec<i64> = items
+        .iter()
+        .filter(|item| item.kind == "release_smart")
+        .filter_map(|item| item.entity_id.trim().parse::<i64>().ok())
+        .collect();
+    let rows = load_release_resolve_rows(pool, user_id, &release_ids).await?;
+    let mut audiences = std::collections::HashMap::new();
+    for row in rows.values() {
+        if row.full_name.is_none() && !row.brief_visible {
+            continue;
+        }
+        let audience = if row.audience_public {
+            crate::postgres_content_overlay::ReleaseAudience::Public
+        } else {
+            crate::postgres_content_overlay::ReleaseAudience::Authorized
+        };
+        audiences.insert(row.repo_id, audience);
+    }
+    let specs: Vec<(i64, String)> = items
+        .iter()
+        .filter(|item| item.kind == "release_smart")
+        .filter_map(|item| {
+            let release_id = item.entity_id.trim().parse::<i64>().ok()?;
+            let row = rows.get(&release_id)?;
+            if row.full_name.is_none() && !row.brief_visible {
+                return None;
+            }
+            let audience = audiences.get(&row.repo_id)?;
+            let variant = match audience {
+                crate::postgres_content_overlay::ReleaseAudience::Public => {
+                    crate::translations::RELEASE_READING_PUBLIC_VARIANT
+                }
+                crate::postgres_content_overlay::ReleaseAudience::Authorized => {
+                    crate::translations::RELEASE_READING_AUTHORIZED_VARIANT
+                }
+            };
+            Some((release_id, variant.to_owned()))
+        })
+        .collect();
+    let requests = crate::postgres_content::load_release_smart_requests(pool, &specs)
+        .await
+        .map_err(crate::error::ApiError::internal)?;
+    let state_specs: Vec<crate::postgres_content_overlay::PolishingStateKey> = specs
+        .iter()
+        .filter_map(|(release_id, variant)| {
+            let source_hash = requests.get(&(*release_id, variant.clone()))?;
+            Some((release_id.to_string(), variant.clone(), source_hash.clone()))
+        })
+        .collect();
+    let states = crate::postgres_content_overlay::read_polishing_states(
+        pool,
+        overlay,
+        "release",
+        &state_specs,
+    )
+    .await
+    .map_err(crate::error::ApiError::internal)?;
+    Ok(ReleaseResolveBatch {
+        rows,
+        audiences,
+        requests,
+        states,
+    })
+}
+
+async fn resolve_prepared_release_item(
+    pool: &sqlx::PgPool,
+    user_id: &str,
+    overlay: crate::postgres_content_overlay::OverlayState,
+    item: &TranslationRequestItemInput,
+    batch: &ReleaseResolveBatch,
+    fallback_model: &str,
+    retry_on_error: bool,
+) -> Result<Value, crate::error::ApiError> {
+    let Ok(release_id) = item.entity_id.trim().parse::<i64>() else {
+        return Ok(disabled_item(item));
+    };
+    let Some(row) = batch.rows.get(&release_id) else {
+        // The batch snapshot did not contain the row (for example it appeared
+        // after the preload); fall back to the live single-item path.
+        return resolve_release_smart_item(
+            pool,
+            user_id,
+            overlay,
+            item,
+            fallback_model,
+            retry_on_error,
+        )
+        .await;
+    };
+    if row.full_name.is_none() && !row.brief_visible {
+        return Ok(base_translation_item(item));
+    }
+    let Some(audience) = batch.audiences.get(&row.repo_id) else {
+        return Ok(base_translation_item(item));
+    };
+    let variant = match audience {
+        crate::postgres_content_overlay::ReleaseAudience::Public => {
+            crate::translations::RELEASE_READING_PUBLIC_VARIANT
+        }
+        crate::postgres_content_overlay::ReleaseAudience::Authorized => {
+            crate::translations::RELEASE_READING_AUTHORIZED_VARIANT
+        }
+    };
+    let Some(source_hash) = batch.requests.get(&(release_id, variant.to_owned())) else {
+        return Ok(smart_insufficient_item(item));
+    };
+    let key = (
+        release_id.to_string(),
+        variant.to_owned(),
+        source_hash.clone(),
+    );
+    let mut polishing_state = batch.states.get(&key).cloned();
+    if retry_on_error
+        && polishing_state
+            .as_ref()
+            .is_some_and(|state| state.status == "failed")
+    {
+        crate::postgres_content::retry_polishing_work(pool, "release", &key.0, variant, &key.2)
+            .await
+            .map_err(crate::error::ApiError::internal)?;
+        polishing_state = crate::postgres_content_overlay::read_polishing_state(
+            pool, overlay, "release", &key.0, variant, &key.2,
+        )
+        .await
+        .map_err(crate::error::ApiError::internal)?;
+    }
+    if polishing_state.is_none()
+        && let Some(admitted_hash) = crate::postgres_content::admit_release_smart_request(
+            pool,
+            release_id,
+            variant,
+            fallback_model,
+        )
+        .await
+        .map_err(crate::error::ApiError::internal)?
+    {
+        polishing_state = crate::postgres_content_overlay::read_polishing_state(
+            pool,
+            overlay,
+            "release",
+            &key.0,
+            variant,
+            &admitted_hash,
+        )
+        .await
+        .map_err(crate::error::ApiError::internal)?;
+    }
+    let projection = polishing_state
+        .as_ref()
+        .map(crate::postgres_content_overlay::PolishingState::as_projection);
+    let failure = polishing_state
+        .as_ref()
+        .and_then(|state| state.failure.as_ref());
+    Ok(smart_resolution_item(item, projection.as_ref(), failure))
+}
+
+async fn resolve_release_smart_item(
+    pool: &sqlx::PgPool,
+    user_id: &str,
+    overlay: crate::postgres_content_overlay::OverlayState,
+    item: &TranslationRequestItemInput,
+    fallback_model: &str,
+    retry_on_error: bool,
+) -> Result<Value, crate::error::ApiError> {
+    let Ok(release_id) = item.entity_id.trim().parse::<i64>() else {
+        return Ok(disabled_item(item));
+    };
+    let row = sqlx::query(
+        "SELECT r.repo_id, sr.full_name, EXISTS(SELECT 1 FROM public.brief_release_memberships m JOIN public.briefs b ON b.id = m.brief_id WHERE b.user_id = $1 AND m.release_id = r.release_id) AS brief_visible FROM public.repo_releases r LEFT JOIN public.user_release_visible_repos sr ON sr.user_id = $1 AND sr.repo_id = r.repo_id WHERE r.release_id = $2",
+    )
+    .bind(user_id)
+    .bind(release_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(crate::error::ApiError::internal)?;
+    let Some(row) = row else {
+        return Ok(base_translation_item(item));
+    };
+    let repo_id: i64 = row
+        .try_get("repo_id")
+        .map_err(crate::error::ApiError::internal)?;
+    let full_name: Option<String> = row.try_get("full_name").ok().flatten();
+    let brief_visible: bool = row.try_get("brief_visible").unwrap_or(false);
+    if full_name.is_none() && !brief_visible {
+        return Ok(base_translation_item(item));
+    }
+    let audience = crate::postgres_content_overlay::release_audience(pool, user_id, repo_id)
+        .await
+        .map_err(crate::error::ApiError::internal)?;
+    let variant = match audience {
+        crate::postgres_content_overlay::ReleaseAudience::Public => {
+            crate::translations::RELEASE_READING_PUBLIC_VARIANT
+        }
+        crate::postgres_content_overlay::ReleaseAudience::Authorized => {
+            crate::translations::RELEASE_READING_AUTHORIZED_VARIANT
+        }
+    };
+    let Some(expected_hash) =
+        crate::postgres_content::release_smart_source_hash(pool, release_id, variant)
+            .await
+            .map_err(crate::error::ApiError::internal)?
+    else {
+        return Ok(smart_insufficient_item(item));
+    };
+    let entity_id = release_id.to_string();
+    let mut polishing_state = crate::postgres_content_overlay::read_polishing_state(
+        pool,
+        overlay,
+        "release",
+        &entity_id,
+        variant,
+        &expected_hash,
+    )
+    .await
+    .map_err(crate::error::ApiError::internal)?;
+    if retry_on_error
+        && polishing_state
+            .as_ref()
+            .is_some_and(|state| state.status == "failed")
+    {
+        crate::postgres_content::retry_polishing_work(
+            pool,
+            "release",
+            &entity_id,
+            variant,
+            &expected_hash,
+        )
+        .await
+        .map_err(crate::error::ApiError::internal)?;
+        polishing_state = crate::postgres_content_overlay::read_polishing_state(
+            pool,
+            overlay,
+            "release",
+            &entity_id,
+            variant,
+            &expected_hash,
+        )
+        .await
+        .map_err(crate::error::ApiError::internal)?;
+    }
+    if polishing_state.is_none()
+        && let Some(admitted_hash) = crate::postgres_content::admit_release_smart_request(
+            pool,
+            release_id,
+            variant,
+            fallback_model,
+        )
+        .await
+        .map_err(crate::error::ApiError::internal)?
+    {
+        polishing_state = crate::postgres_content_overlay::read_polishing_state(
+            pool,
+            overlay,
+            "release",
+            &entity_id,
+            variant,
+            &admitted_hash,
+        )
+        .await
+        .map_err(crate::error::ApiError::internal)?;
+    }
+    let projection = polishing_state
+        .as_ref()
+        .map(crate::postgres_content_overlay::PolishingState::as_projection);
+    let failure = polishing_state
+        .as_ref()
+        .and_then(|state| state.failure.as_ref());
+    Ok(smart_resolution_item(item, projection.as_ref(), failure))
+}
+
+fn announcement_smart_canonical(
+    source: &crate::postgres_repo_releases::AnnouncementSmartSource,
+) -> (String, TranslationRequestItemInput, String) {
+    let discussion_key = crate::content_source_identity::announcement_discussion_key(
+        &source.repo_full_name,
+        source.discussion_number,
+    );
+    let metadata = crate::content_source_identity::announcement_translation_metadata_text(
+        &source.repo_full_name,
+        Some(source.discussion_number),
+    );
+    let canonical = crate::postgres_content_overlay::identity_item(
+        "announcement_smart",
+        "smart",
+        &discussion_key,
+        metadata,
+        source.title.clone(),
+        source.body.clone(),
+    );
+    let source_hash = crate::content_source_identity::source_hash_for_item(&canonical);
+    (discussion_key, canonical, source_hash)
+}
+
+async fn resolve_announcement_smart_item(
+    pool: &sqlx::PgPool,
+    overlay: crate::postgres_content_overlay::OverlayState,
+    item: &TranslationRequestItemInput,
+    announcement_sources: &std::collections::HashMap<
+        String,
+        crate::postgres_repo_releases::AnnouncementSmartSource,
+    >,
+    states: &std::collections::HashMap<
+        crate::postgres_content_overlay::PolishingStateKey,
+        crate::postgres_content_overlay::PolishingState,
+    >,
+    fallback_model: &str,
+    retry_on_error: bool,
+) -> Result<Value, crate::error::ApiError> {
+    let Some(source) = announcement_sources.get(&item.entity_id) else {
+        // No feed row means the caller never admitted this discussion. Keep
+        // the original text instead of claiming the runtime has no AI.
+        return Ok(base_translation_item(item));
+    };
+    let (discussion_key, canonical, expected_hash) = announcement_smart_canonical(source);
+    let state_key = (
+        discussion_key.clone(),
+        "smart".to_owned(),
+        expected_hash.clone(),
+    );
+    let mut polishing_state = states.get(&state_key).cloned();
+    if retry_on_error
+        && polishing_state
+            .as_ref()
+            .is_some_and(|state| state.status == "failed")
+    {
+        crate::postgres_content::retry_polishing_work(
+            pool,
+            "announcement",
+            &discussion_key,
+            "smart",
+            &expected_hash,
+        )
+        .await
+        .map_err(crate::error::ApiError::internal)?;
+        polishing_state = crate::postgres_content_overlay::read_polishing_state(
+            pool,
+            overlay,
+            "announcement",
+            &discussion_key,
+            "smart",
+            &expected_hash,
+        )
+        .await
+        .map_err(crate::error::ApiError::internal)?;
+    }
+    if polishing_state.is_none() {
+        crate::postgres_content::admit_announcement_smart_work(pool, &canonical, fallback_model)
+            .await
+            .map_err(crate::error::ApiError::internal)?;
+        polishing_state = crate::postgres_content_overlay::read_polishing_state(
+            pool,
+            overlay,
+            "announcement",
+            &discussion_key,
+            "smart",
+            &expected_hash,
+        )
+        .await
+        .map_err(crate::error::ApiError::internal)?;
+    }
+    let projection = polishing_state
+        .as_ref()
+        .map(crate::postgres_content_overlay::PolishingState::as_projection);
+    let failure = polishing_state
+        .as_ref()
+        .and_then(|state| state.failure.as_ref());
+    Ok(smart_resolution_item(item, projection.as_ref(), failure))
+}
+
+/// Read-only snapshot for a kind this runtime does not generate on demand.
+///
+/// A request id supplied by the caller is reported with the row's current
+/// status; without one the item stays `missing` so the reader keeps the
+/// original text instead of claiming AI translation is unavailable.
+async fn legacy_translation_item(
+    pool: &sqlx::PgPool,
+    user_id: &str,
+    item: &TranslationRequestItemInput,
+    request_ids: &std::collections::HashMap<String, String>,
+) -> Result<Value, crate::error::ApiError> {
+    let mut out = base_translation_item(item);
+    let Some(request_id) = request_ids.get(item.producer_ref.as_str()) else {
+        return Ok(out);
+    };
+    let row = sqlx::query(
+        "SELECT status, result_status, title_zh, summary_md, body_md, error_text, work_item_id FROM public.translation_requests WHERE id = $1 AND scope_user_id = $2",
+    )
+    .bind(request_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(crate::error::ApiError::internal)?;
+    let Some(row) = row else {
+        return Ok(out);
+    };
+    let request_status: String = row.try_get("status").unwrap_or_default();
+    let result_status: Option<String> = row.try_get("result_status").ok().flatten();
+    let status = match (request_status.as_str(), result_status.as_deref()) {
+        (_, Some("ready")) => "ready",
+        (_, Some("error")) => "failed",
+        ("failed", _) => "failed",
+        ("queued", _) => "queued",
+        ("running", _) => "running",
+        _ => "disabled",
+    };
+    out["status"] = json!(status);
+    out["title_zh"] = json!(row.try_get::<Option<String>, _>("title_zh").ok().flatten());
+    out["summary_md"] = json!(
+        row.try_get::<Option<String>, _>("summary_md")
+            .ok()
+            .flatten()
+    );
+    out["body_md"] = json!(row.try_get::<Option<String>, _>("body_md").ok().flatten());
+    out["work_item_id"] = json!(
+        row.try_get::<Option<String>, _>("work_item_id")
+            .ok()
+            .flatten()
+    );
+    if let Some(error_text) = row
+        .try_get::<Option<String>, _>("error_text")
+        .ok()
+        .flatten()
+    {
+        apply_error_fields(&mut out, error_text.as_str());
+    }
+    Ok(out)
+}
+
+/// Resolve every request item and build the `items` envelope.
+///
+/// Extracted from the HTTP handler so the wire contract and per-item isolation
+/// are testable without a session. One item must never fail its chunk.
+pub(crate) struct ResolveBatch<'a> {
+    pub user_id: &'a str,
+    pub overlay: crate::postgres_content_overlay::OverlayState,
+    pub request_ids: &'a std::collections::HashMap<String, String>,
+    pub announcement_sources: &'a std::collections::HashMap<
+        String,
+        crate::postgres_repo_releases::AnnouncementSmartSource,
+    >,
+    pub retry_on_error: bool,
+    pub fallback_model: &'a str,
+}
+
+pub(crate) async fn resolve_translation_items(
+    pool: &sqlx::PgPool,
+    request_items: &[TranslationRequestItemInput],
+    batch: &ResolveBatch<'_>,
+) -> Result<Value, crate::error::ApiError> {
+    let release_batch =
+        prepare_release_resolve_batch(pool, batch.user_id, batch.overlay, request_items).await?;
+    let announcement_specs: Vec<crate::postgres_content_overlay::PolishingStateKey> = request_items
+        .iter()
+        .filter(|item| item.kind == "announcement_smart")
+        .filter_map(|item| {
+            let source = batch.announcement_sources.get(&item.entity_id)?;
+            let (key, _, source_hash) = announcement_smart_canonical(source);
+            Some((key, "smart".to_owned(), source_hash))
+        })
+        .collect();
+    let announcement_states = crate::postgres_content_overlay::read_polishing_states(
+        pool,
+        batch.overlay,
+        "announcement",
+        &announcement_specs,
+    )
+    .await
+    .map_err(crate::error::ApiError::internal)?;
+    let mut items = Vec::with_capacity(request_items.len());
+    for item in request_items {
+        let resolved = match item.kind.as_str() {
+            "release_smart" => {
+                resolve_prepared_release_item(
+                    pool,
+                    batch.user_id,
+                    batch.overlay,
+                    item,
+                    &release_batch,
+                    batch.fallback_model,
+                    batch.retry_on_error,
+                )
+                .await?
+            }
+            "announcement_smart" => {
+                resolve_announcement_smart_item(
+                    pool,
+                    batch.overlay,
+                    item,
+                    batch.announcement_sources,
+                    &announcement_states,
+                    batch.fallback_model,
+                    batch.retry_on_error,
+                )
+                .await?
+            }
+            _ => legacy_translation_item(pool, batch.user_id, item, batch.request_ids).await?,
+        };
+        items.push(resolved);
+    }
+    Ok(resolve_translation_results_body(items))
+}
+
 async fn resolve_translation_results(
     State(state): State<PostgresServerState>,
     session: Session,
     Json(request): Json<TranslationResolveRequest>,
-) -> impl IntoResponse {
+) -> Result<Response, crate::error::ApiError> {
     let Some(user_id) = session.get::<String>("user_id").await.ok().flatten() else {
-        return (
+        return Ok((
             StatusCode::UNAUTHORIZED,
             axum::Json(json!({"code": "unauthorized"})),
-        );
+        )
+            .into_response());
     };
-    let mut resolved = 0usize;
-    let mut tx = match state.runtime.pool.begin().await {
-        Ok(tx) => tx,
-        Err(_) => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                axum::Json(json!({"code": "postgres_unavailable"})),
-            );
-        }
-    };
-    for (request_id, _) in request.request_ids {
+    // Stage-A retirement: a request id that points at a retired translation
+    // kind must not be resolved into a fake ready item.
+    for request_id in request.request_ids.values() {
         match sqlx::query_scalar::<_, String>(
             "SELECT kind FROM public.translation_requests WHERE id = $1 AND scope_user_id = $2",
         )
-        .bind(&request_id)
+        .bind(request_id)
         .bind(&user_id)
         .fetch_optional(&state.runtime.pool)
         .await
         {
             Ok(Some(kind)) if crate::translation_retirement::is_retired_kind(kind.as_str()) => {
-                return crate::translation_retirement::retired_json();
+                return Ok(crate::translation_retirement::retired_json().into_response());
             }
             Ok(_) => {}
             Err(_) => {
-                return (
+                return Ok((
                     StatusCode::INTERNAL_SERVER_ERROR,
                     axum::Json(json!({"code": "translation_resolve_failed"})),
-                );
+                )
+                    .into_response());
             }
         }
-        // A linked request's terminal state belongs to the global worker. This
-        // admin-style resolve step must not declare it ready.
-        if crate::postgres_content::linked_work(&state.runtime.pool, &request_id, &user_id)
-            .await
-            .is_some()
-        {
-            continue;
-        }
-        if let Ok(result) = sqlx::query(
-            "UPDATE public.translation_requests SET status = 'completed', result_status = 'ready', error_text = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND scope_user_id = $2 AND status IN ('queued', 'running', 'failed')",
-        )
-        .bind(request_id)
-        .bind(&user_id)
-        .execute(&mut *tx)
-        .await
-        {
-            resolved += result.rows_affected() as usize;
-        }
     }
-    if tx.commit().await.is_err() {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(json!({"code": "translation_resolve_failed"})),
-        );
-    }
-    (
-        StatusCode::OK,
-        axum::Json(json!({"resolved": resolved, "status": "completed"})),
+    let overlay = crate::postgres_content_overlay::OverlayState::load(&state.runtime.pool).await;
+    let fallback_model = state.ai_model.clone().unwrap_or_default();
+    let announcement_sources = crate::postgres_repo_releases::load_announcement_smart_sources(
+        &state,
+        &user_id,
+        &request.items,
     )
+    .await?;
+    let batch = ResolveBatch {
+        user_id: &user_id,
+        overlay,
+        request_ids: &request.request_ids,
+        announcement_sources: &announcement_sources,
+        retry_on_error: request.retry_on_error,
+        fallback_model: fallback_model.as_str(),
+    };
+    let body = resolve_translation_items(&state.runtime.pool, &request.items, &batch).await?;
+    Ok((StatusCode::OK, axum::Json(body)).into_response())
 }
 
 async fn stream_translation_request(
@@ -6024,7 +6696,157 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod translation_admission_tests {
-    use super::{release_detail_request_body, request_view_status};
+    use super::{
+        base_translation_item, disabled_item, release_detail_request_body, request_view_status,
+        resolve_translation_results_body, smart_insufficient_item, smart_resolution_item,
+    };
+    use serde_json::{Value, json};
+
+    use crate::translations::TranslationRequestItemInput;
+
+    fn smart_request_item(entity_id: &str) -> TranslationRequestItemInput {
+        TranslationRequestItemInput {
+            producer_ref: format!("feed.smart:release:{entity_id}"),
+            kind: "release_smart".to_owned(),
+            variant: "feed_card".to_owned(),
+            entity_id: entity_id.to_owned(),
+            target_lang: "zh-CN".to_owned(),
+            max_wait_ms: 500,
+            source_blocks: Vec::new(),
+            target_slots: vec!["title_zh".to_owned(), "body_md".to_owned()],
+        }
+    }
+
+    fn projection(
+        status: &str,
+        payload: Value,
+    ) -> crate::postgres_content_overlay::ContentProjection {
+        crate::postgres_content_overlay::ContentProjection {
+            status: status.to_owned(),
+            payload,
+        }
+    }
+
+    /// The web client reads `items`; the retired admin-style envelope
+    /// (`resolved`/`status`) makes every feed smart trigger throw on page load.
+    #[test]
+    fn resolve_results_use_the_items_envelope() {
+        let item = smart_request_item("42");
+        let body = resolve_translation_results_body(vec![base_translation_item(&item)]);
+        assert!(body.get("items").is_some());
+        assert!(body.get("resolved").is_none());
+        assert_eq!(
+            body["items"].as_array().map(Vec::len),
+            Some(1),
+            "one request item must produce one result item"
+        );
+    }
+
+    #[test]
+    fn ready_polishing_projection_maps_to_a_ready_feed_item() {
+        let item = smart_request_item("42");
+        let body = smart_resolution_item(
+            &item,
+            Some(&projection(
+                "ready",
+                json!({"title_zh": "项目 v1", "summary_md": "- 新增"}),
+            )),
+            None,
+        );
+        assert_eq!(body["status"], "ready");
+        assert_eq!(body["producer_ref"], "feed.smart:release:42");
+        assert_eq!(body["entity_id"], "42");
+        assert_eq!(body["kind"], "release_smart");
+        assert_eq!(body["title_zh"], "项目 v1");
+        assert_eq!(body["body_md"], "- 新增");
+    }
+
+    #[test]
+    fn queued_polishing_projection_stays_pending() {
+        let body = smart_resolution_item(
+            &smart_request_item("42"),
+            Some(&projection("queued", json!({}))),
+            None,
+        );
+        assert_eq!(body["status"], "queued");
+    }
+
+    #[test]
+    fn failed_polishing_projection_carries_a_classified_error() {
+        let body = smart_resolution_item(
+            &smart_request_item("42"),
+            Some(&projection(
+                "failed",
+                json!({"error_summary": "AI response missing content"}),
+            )),
+            None,
+        );
+        assert_eq!(body["status"], "failed");
+        assert_eq!(body["error_code"], "empty_content");
+        assert_eq!(body["body_md"], Value::Null);
+    }
+
+    #[test]
+    fn insufficient_polishing_answer_is_terminal_without_an_error_code() {
+        let body = smart_insufficient_item(&smart_request_item("42"));
+        assert_eq!(body["status"], "missing");
+        assert_eq!(body["error"], "no_valuable_version_info");
+        assert_eq!(body["error_code"], Value::Null);
+    }
+
+    #[test]
+    fn malformed_item_is_disabled_instead_of_failing_its_chunk() {
+        let body = disabled_item(&smart_request_item("not-an-id"));
+        assert_eq!(body["status"], "disabled");
+        assert_eq!(body["producer_ref"], "feed.smart:release:not-an-id");
+    }
+
+    #[test]
+    fn failed_polishing_work_surfaces_the_structured_failure() {
+        let failure = crate::postgres_content_overlay::PolishingFailureDetail {
+            work_item_id: "work-1".to_owned(),
+            failure_class: Some("rate_limited".to_owned()),
+            error_code: Some("rate_limited".to_owned()),
+            error_summary: Some("上游请求被限流".to_owned()),
+        };
+        let body = smart_resolution_item(
+            &smart_request_item("42"),
+            Some(&projection("failed", json!({}))),
+            Some(&failure),
+        );
+        assert_eq!(body["status"], "failed");
+        assert_eq!(body["error_code"], "rate_limited");
+        assert_eq!(body["error_summary"], "上游请求被限流");
+        assert_eq!(body["error"], "上游请求被限流");
+    }
+
+    #[test]
+    fn ready_polishing_projection_strips_reading_evidence() {
+        let body = smart_resolution_item(
+            &smart_request_item("42"),
+            Some(&projection(
+                "ready",
+                json!({
+                    "title_zh": "项目 v1",
+                    "summary_md": "- 新增",
+                    "reading": {
+                        "version": "v1",
+                        "outcome": "changes",
+                        "title": "项目 v1",
+                        "changes": [{"text": "Added nested virtualization support."}],
+                        "machine_materials": [],
+                        "evidence": [{"kind": "release_text", "reference": "42"}]
+                    }
+                }),
+            )),
+            None,
+        );
+        assert_eq!(body["status"], "ready");
+        assert!(
+            body["reading"].get("evidence").is_none(),
+            "server-side evidence must not reach the browser"
+        );
+    }
 
     /// The per-user adapter keeps the pre-existing wire shape while the global
     /// model owns the work: the same top-level keys, one `result`, and the
