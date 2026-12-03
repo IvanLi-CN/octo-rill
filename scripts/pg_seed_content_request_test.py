@@ -301,7 +301,7 @@ def main():
                     'target_slots': ['title_zh'],
                 },
             })
-            assert code == 410 and body.get('code') == 'translation_retired', (code, body)
+            assert code == 400 and body.get('code') == 'unsupported_content_kind', (code, body)
 
             code, body = post_json('/api/translate/requests', {
                 'mode': 'async',
