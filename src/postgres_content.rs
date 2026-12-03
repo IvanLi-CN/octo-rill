@@ -2392,6 +2392,12 @@ mod tests {
             .bind(GLOBAL_PROTOCOL_VERSION)
             .execute(&pool)
             .await?;
+            let debug_row: Option<(String, String, Option<String>, String)> = sqlx::query_as(
+                "SELECT status, pipeline, lease_expires_at::text, now()::text FROM public.content_work_items WHERE id = 'expired-work'",
+            )
+            .fetch_optional(&pool)
+            .await?;
+            eprintln!("expired-work debug: {debug_row:?}");
             let recovered = recover_expired_leases(&pool).await?;
             assert_eq!(recovered, 1, "the expired text-schema lease is recovered");
             let (expired_status, expired_next): (String, Option<String>) =
