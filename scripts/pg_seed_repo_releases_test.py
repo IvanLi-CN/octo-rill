@@ -274,6 +274,15 @@ def main():
             def get(path, user=None):
                 return call('GET', path, user)
 
+            def status_code(path, user=None):
+                headers = {'Cookie': cookies[user]} if user else {}
+                request = urllib.request.Request(base + path, headers=headers, method='GET')
+                try:
+                    with urllib.request.urlopen(request, timeout=10) as response:
+                        return response.status
+                except urllib.error.HTTPError as error:
+                    return error.code
+
             detail_path = '/api/repos/seed/repo/releases/tag/v2.0.0/detail'
             code, body = get(detail_path, 'seed-owner')
             assert code == 200, body
@@ -320,8 +329,8 @@ def main():
                 public_list,
                 '/api/public/repos/seed/repo/releases/102',
             ):
-                code, body = get(endpoint + '?content=translated')
-                assert code == 400, (endpoint, code, body)
+                code = status_code(endpoint + '?content=translated')
+                assert code == 400, (endpoint, code)
 
             code, body = get(public_list + '?limit=1')
             assert code == 200 and len(body['items']) == 1
