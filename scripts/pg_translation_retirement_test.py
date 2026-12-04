@@ -604,6 +604,7 @@ def assert_retirement_gate_blocks_import(db: str, binary_dir: pathlib.Path) -> N
         OCTORILL_ENCRYPTION_KEY_BASE64=base64.b64encode(bytes(32)).decode(),
         GITHUB_CLIENT_ID='validation',
         GITHUB_CLIENT_SECRET='validation',
+        GITHUB_OAUTH_REDIRECT_URL='http://127.0.0.1:0/auth/github/callback',
         APP_DEFAULT_TIME_ZONE='UTC',
     )
     env.pop('OCTORILL_RETIRE_TRANSLATION_DATA', None)

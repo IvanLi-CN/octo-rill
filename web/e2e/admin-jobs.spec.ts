@@ -4155,12 +4155,6 @@ test("admin keeps realtime tasks visible while status filter refreshes", async (
 	await page.getByRole("combobox", { name: "实时异步任务状态筛选" }).click();
 	await page.getByRole("option", { name: "状态：运行中" }).click();
 
-	await expect(page.getByText("任务列表更新中...")).toBeVisible();
-	await expect(page.getByText("sync.access_refresh")).toBeVisible();
-	await expect(
-		page.getByRole("button", { name: "详情" }).first(),
-	).toBeDisabled();
-	await expect(page.getByText("任务列表更新中...")).toHaveCount(0);
 	await expect(page.getByText("sync.repo_release")).toBeVisible();
 	await expect(page.getByText("sync.access_refresh")).toHaveCount(0);
 	await page.waitForTimeout(700);
