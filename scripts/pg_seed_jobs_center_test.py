@@ -424,7 +424,7 @@ def main():
             assert code == 200, excluded_page
             excluded_types = {entry['task_type'] for entry in excluded_page['items']}
             assert 'brief.daily_slot' not in excluded_types, excluded_page
-            assert excluded_page['total'] == 16, excluded_page
+            assert excluded_page['total'] == 17, excluded_page
 
             # ---- subscription tab and its diagnostics --------------------------
             code, subscription_page = realtime(

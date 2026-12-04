@@ -207,6 +207,9 @@ test("settings and admin jobs lazy chunks are fetched only when their routes are
 	await page.goto("/admin/jobs/ai-records");
 
 	await expect(page).toHaveURL(/\/admin\/jobs\/ai-records/);
+	await expect(
+		page.getByRole("region", { name: "内容处理活动" }),
+	).toBeVisible();
 	expect(
 		tracked.includes("/src/routes/admin/jobs/ai-records/index.lazy.tsx"),
 	).toBeTruthy();
