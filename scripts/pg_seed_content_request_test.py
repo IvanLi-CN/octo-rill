@@ -288,6 +288,19 @@ def main():
 
             start_server(True, tmp)
 
+            for retired in (
+                '/api/translate/release',
+                '/api/translate/release/detail',
+                '/api/translate/release/requests',
+                '/api/translate/notification',
+                '/api/translate/notification/detail',
+                '/api/translate/notification/requests',
+                '/translate/release',
+                '/translate/notification',
+            ):
+                status, _, _ = post(retired, {}, user='seed-user')
+                assert status == 404, (retired, status)
+
             code, body = post_json('/api/translate/requests', {
                 'mode': 'async',
                 'item': {

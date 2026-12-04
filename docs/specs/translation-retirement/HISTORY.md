@@ -7,7 +7,7 @@
 - Lifecycle: active。
 - 本主题取代翻译能力的长期合同，不取代润色内容语义或共享内容处理运行时。
 - 阶段 A 是兼容退役，可回滚；阶段 B 是 forward-only 删除，不可回滚。阶段 B 的公开 wire、端点、管理面、任务类型与搜索 lane 已删除，阶段 A 的 `null` / `410` 兼容不再保留。
-- 生产数据删除未随实现执行；必须取得主人对生产数据的明确授权，并在删除前完成访问日志检查与仓库外一次性导出。
+- 生产数据删除未随实现执行；启动 migrator 在 pending `0026` 且存在翻译行时 fail closed，必须取得主人对生产数据的明确授权，并在删除前完成访问日志检查与仓库外一次性导出，随后设置 `OCTORILL_RETIRE_TRANSLATION_DATA=1`。
 
 ## Replacements / Background
 
@@ -31,7 +31,7 @@
 ## Related Changes
 
 - PR #443: `feat(content): retire translation and keep polished reading`（阶段 A 兼容退役）。
-- 阶段 B（PR #448）：不可逆删除的公开破坏性变更；迁移已实现但生产数据删除与一次性导出未执行，需主人显式授权。
+- 阶段 B（PR #448）：不可逆删除的公开破坏性变更；迁移已实现但生产数据删除与一次性导出未执行；启动迁移受 `OCTORILL_RETIRE_TRANSLATION_DATA` 门禁保护，需主人显式授权。
 
 ## References
 

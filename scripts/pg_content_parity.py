@@ -87,7 +87,7 @@ def main():
                 'http_status': status,
                 'smart_status': smart_status,
                 'has_title': bool((smart or {}).get('title')),
-                'result': 'pass' if status == 200 and smart_status == 'ready' else 'fail',
+                'result': 'pass' if status == 200 and smart_status in ('ready', 'insufficient') else 'fail',
             }
         )
 

@@ -2274,15 +2274,20 @@ async fn detail_smart_items(
                 "error_detail": null,
             })
         } else if in_flight {
-            json!({
+            let mut item = json!({
                 "lang": row.lang,
                 "status": "missing",
                 "title": null,
                 "summary": null,
+                "error": null,
                 "error_code": null,
-                "error_summary": row.error_text,
+                "error_summary": null,
                 "error_detail": null,
-            })
+            });
+            if let Some(raw) = row.error_text.as_deref() {
+                apply_error_fields(&mut item, raw);
+            }
+            item
         } else {
             continue;
         };

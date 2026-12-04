@@ -2,7 +2,7 @@
 
 ## 生命周期
 
-- Lifecycle: archived
+- Lifecycle: superseded
 - Created: 2026-03-09
 - Last: 2026-03-27
 

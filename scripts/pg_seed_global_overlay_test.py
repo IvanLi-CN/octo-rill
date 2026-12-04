@@ -380,7 +380,31 @@ def content_rows():
         'wi-4001-smart',
     )
 
-    # 4002/4003/4004/4006 have no polishing projection: the read surfaces must
+    # 4003: the current work failed, but a retained projection must keep the
+    # reading readable and downgrade the failed status to ready.
+    add(
+        'release',
+        '4003',
+        'polishing',
+        'smart_public',
+        'polishing-public-4003',
+        {},
+        'wi-4003-failed',
+        work_status='failed',
+        current=False,
+    )
+    add(
+        'release',
+        '4003',
+        'polishing',
+        'smart_public',
+        'polishing-public-4003-retained',
+        {'title_zh': '保留精读 4003', 'summary_md': '保留摘要 4003'},
+        'wi-4003-retained',
+        active_work_item_id='wi-4003-failed',
+    )
+
+    # 4002/4004/4006 have no polishing projection: the read surfaces must
     # report their smart reading as missing.
 
     # Announcement: both published polishing variants.
@@ -702,6 +726,11 @@ def main():
                 assert detail['smart']['title'] == '精读 4001', detail['smart']
                 assert 'request_id' not in detail['smart'], detail['smart']
 
+                code, detail = release_detail('v4.0.3')
+                assert code == 200, detail
+                assert detail['smart']['status'] == 'ready', detail['smart']
+                assert detail['smart']['title'] == '保留精读 4003', detail['smart']
+
                 code, detail = release_detail('v4.0.4')
                 assert code == 200, detail
                 assert detail['smart']['status'] == 'missing', detail['smart']
@@ -715,9 +744,11 @@ def main():
                 assert code == 200, detail
                 assert detail['smart']['title'] == '公告精读 77', detail['smart']
 
-                polished = content('polished', [4001, 4003])
+                polished = content('polished', [4001, 4003, 4004])
                 assert polished['4001']['smart']['title'] == '精读 4001', polished
-                assert polished['4003']['smart']['status'] == 'missing', polished
+                assert polished['4003']['smart']['status'] == 'ready', polished
+                assert polished['4003']['smart']['title'] == '保留精读 4003', polished
+                assert polished['4004']['smart']['status'] == 'missing', polished
 
             def assert_legacy_payloads():
                 items = feed_items()

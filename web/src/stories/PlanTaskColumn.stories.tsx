@@ -8,7 +8,7 @@ const polishBackfill: AdminPlanTaskType = {
 	task_type: "polish.backfill",
 	label: "润色受众变体回填",
 	group_key: "operations",
-	group_label: "运营",
+	group_label: "运维",
 	lane: "scheduled",
 	triggerable: true,
 	trigger_params: [

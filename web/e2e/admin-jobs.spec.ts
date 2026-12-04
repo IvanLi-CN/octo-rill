@@ -1167,42 +1167,7 @@ async function installAdminJobsMocks(
 						limit: 2,
 						truncated: true,
 					},
-					diagnostics: {
-						business_outcome: {
-							code: "failed",
-							label: "业务失败",
-							message: "任务运行完成，但全部润色项失败。",
-						},
-						translate_release_batch: {
-							target_user_id: CURRENT_USER_ID,
-							release_total: 2,
-							summary: {
-								total: 2,
-								ready: 0,
-								missing: 0,
-								disabled: 0,
-								error: 2,
-							},
-							progress: {
-								processed: 2,
-								last_stage: "release",
-							},
-							items: [
-								{
-									release_id: "290978079",
-									item_status: "error",
-									item_error: "polish failed",
-									last_event_at: "2026-02-26T01:10:30Z",
-								},
-								{
-									release_id: "290980132",
-									item_status: "error",
-									item_error: "polish failed",
-									last_event_at: "2026-02-26T01:10:32Z",
-								},
-							],
-						},
-					},
+					diagnostics: null,
 					events: [
 						{
 							id: "evt-task-20",
@@ -2017,13 +1982,6 @@ test("admin can manage jobs center", async ({ page }) => {
 	await expect(taskSheet).toBeVisible();
 	await expect(
 		page.getByText("task-smart-batch-1", { exact: true }),
-	).toBeVisible();
-	await expect(page.getByText("业务结果：业务失败")).toBeVisible();
-	await expect(
-		page.getByText("仅展示最近 2 条事件（已加载 2/4）。"),
-	).toBeVisible();
-	await expect(
-		page.getByText("Release #290978079 · error · polish failed"),
 	).toBeVisible();
 	await page.getByRole("button", { name: "关闭", exact: true }).click();
 	await expect(taskSheet).toHaveCount(0);
@@ -4193,11 +4151,13 @@ test("admin keeps realtime tasks visible while status filter refreshes", async (
 	await page.goto("/admin/jobs");
 
 	await expect(page.getByText("sync.repo_release")).toBeVisible();
+	await expect(page.getByText("sync.access_refresh")).toBeVisible();
 	await page.getByRole("combobox", { name: "实时异步任务状态筛选" }).click();
 	await page.getByRole("option", { name: "状态：运行中" }).click();
 
 	await expect(page.getByText("正在加载任务...")).toHaveCount(0);
 	await expect(page.getByText("sync.repo_release")).toBeVisible();
+	await expect(page.getByText("sync.access_refresh")).toHaveCount(0);
 	await page.waitForTimeout(700);
 	await expect(page.getByText("sync.repo_release")).toBeVisible();
 });

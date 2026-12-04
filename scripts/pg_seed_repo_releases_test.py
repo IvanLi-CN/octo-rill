@@ -316,6 +316,13 @@ def main():
             assert code == 200 and body['items'][0]['body'] == 'Hello body', body
             assert body['items'][1]['smart']['status'] == 'missing'
 
+            for endpoint in (
+                public_list,
+                '/api/public/repos/seed/repo/releases/102',
+            ):
+                code, body = get(endpoint + '?content=translated')
+                assert code == 400, (endpoint, code, body)
+
             code, body = get(public_list + '?limit=1')
             assert code == 200 and len(body['items']) == 1
             assert body['items'][0]['tag_name'] == 'v2.0.0'

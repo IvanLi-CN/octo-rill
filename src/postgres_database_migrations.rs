@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use sqlx::{PgPool, migrate::Migrator};
 
 /// PostgreSQL keeps an independent SQLx migration history. The SQLite
@@ -30,6 +30,7 @@ pub async fn run(pool: &PgPool) -> Result<()> {
     .execute(&mut *tx)
     .await
     .context("point the migration session at the runtime history")?;
+    guard_translation_retirement_data(&mut tx).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('octo-rill:runtime-baseline', 0))")
         .execute(&mut *tx)
         .await
@@ -40,6 +41,76 @@ pub async fn run(pool: &PgPool) -> Result<()> {
         .context("failed to apply PostgreSQL migrations")?;
     tx.commit().await.context("commit PostgreSQL migrations")?;
     Ok(())
+}
+
+/// Refuse the destructive translation retirement migration until an operator
+/// has completed the one-off export, access-log check, and owner authorization.
+/// A fresh database has no history and proceeds normally; an existing database
+/// fails closed before the migrator can delete translation rows.
+async fn guard_translation_retirement_data(tx: &mut sqlx::PgConnection) -> Result<()> {
+    let history_exists: bool =
+        sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
+            .fetch_one(&mut *tx)
+            .await
+            .context("check PostgreSQL migration history for the retirement gate")?;
+    if !history_exists {
+        return Ok(());
+    }
+    let applied: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = 26 AND success)",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .context("check whether translation retirement already ran")?;
+    if applied {
+        return Ok(());
+    }
+    let authorized = std::env::var("OCTORILL_RETIRE_TRANSLATION_DATA")
+        .map(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        .unwrap_or(false);
+    if authorized {
+        return Ok(());
+    }
+    let mut rows = 0_i64;
+    for (table, predicate) in [
+        ("content_work_items", "pipeline = 'translation'"),
+        (
+            "translation_work_items",
+            "kind IN ('release_summary','release_detail','announcement_summary','announcement_detail','notification')",
+        ),
+        (
+            "translation_requests",
+            "kind IN ('release_summary','release_detail','announcement_summary','announcement_detail','notification')",
+        ),
+        (
+            "ai_translations",
+            "entity_type IN ('release','release_summary','release_detail','announcement','announcement_summary','announcement_detail','notification')",
+        ),
+        (
+            "llm_calls",
+            "source LIKE 'content_processing.global.translation.%'",
+        ),
+    ] {
+        let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(table)
+            .fetch_one(&mut *tx)
+            .await
+            .with_context(|| format!("check retirement table {table}"))?;
+        if exists {
+            rows += sqlx::query_scalar::<_, i64>(&format!(
+                "SELECT COUNT(*) FROM {table} WHERE {predicate}"
+            ))
+            .fetch_one(&mut *tx)
+            .await
+            .with_context(|| format!("count retirement rows in {table}"))?;
+        }
+    }
+    if rows == 0 {
+        return Ok(());
+    }
+    bail!(
+        "translation retirement migration 0026 is pending and {rows} translation rows still exist; complete the access-log check and one-off export, obtain owner authorization, then set OCTORILL_RETIRE_TRANSLATION_DATA=1 and restart"
+    )
 }
 
 #[cfg(test)]

@@ -72,11 +72,11 @@ GET {OCTORILL_ORIGIN}/api/public/repos/{owner}/{repo}/releases/tag/{tag}
 GET {OCTORILL_ORIGIN}/api/public/repos/{owner}/{repo}/releases/content
 ```
 
-常用 query 参数：
+公开列表与详情端点接受 `content=original|polished|all`，默认 `all`；hydration 端点只接受 `content=polished`。下表同时记录两者的参数差异。
 
 | 参数 | 可选值 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `content` | `polished` | 必填 | hydration 只返回润色内容；其它值返回 `400 bad_request`。 |
+| `content` | 列表/详情：`original`、`polished`、`all`；hydration：`polished` | 列表/详情 `all`；hydration 必填 | 列表/详情可返回原文或润色；hydration 只返回润色，其它值返回 `400 bad_request`。 |
 | `lang` | `zh-CN` | `zh-CN` | 当前只支持 `zh-CN` 润色。 |
 | `limit` | `1` 到 `30` | `6` | 仅列表接口支持。 |
 | `cursor` | 上次响应的 `next_cursor` | 空 | 仅列表接口支持，用于分页。 |
