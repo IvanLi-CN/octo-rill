@@ -201,9 +201,9 @@ async function installBaseMocks(
 					queued_tasks: 0,
 					running_tasks: 0,
 					ongoing_by_task: {
-						translations: 0,
-						summaries: 0,
+						sync: 0,
 						briefs: 0,
+						operations: 0,
 					},
 				},
 				today_live: {

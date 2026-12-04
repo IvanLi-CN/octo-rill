@@ -65,14 +65,14 @@ type LandingProps = {
 
 const heroTitle = "集中查看与你相关的 GitHub 动态";
 const heroDescription =
-	"登录后可在同一页面查看发布更新、获星与关注动态，并使用日报与通知入口；发布内容支持中文翻译与要点整理。";
+	"登录后可在同一页面查看发布更新、获星与关注动态，并使用日报与通知入口；发布内容支持中文润色与要点整理。";
 const loginCardDescription =
 	"可直接使用 GitHub 或 Passkey 登录；也可以先创建 Passkey，再继续绑定 GitHub。";
 
 const heroHighlights = [
 	{
 		title: "发布更新",
-		description: "查看发布译文与要点",
+		description: "查看发布润色与要点",
 		icon: Package2,
 	},
 	{

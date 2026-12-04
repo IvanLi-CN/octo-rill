@@ -1,9 +1,8 @@
 //! PostgreSQL-native global content worker.
 //!
-//! The PostgreSQL runtime owns the authoritative content tables, but until now
-//! nothing claimed `content_work_items`: the SQLite scheduler stayed behind the
-//! retired runtime and `translation.generate` only writes the per-user
-//! translation tables. This module is the missing executor.
+//! The PostgreSQL runtime owns the authoritative content tables and this module
+//! is their executor: it claims `content_work_items`, runs the shared pipeline
+//! output contract and publishes the result projections.
 //!
 //! Scope of this module:
 //! - claim one queued work item with a bounded lease (`FOR UPDATE SKIP LOCKED`),
@@ -13,26 +12,18 @@
 //! - publish `content_result_projections` and `content_current_result_projections`,
 //! - recover expired leases and expose a bounded producer for Release polishing.
 //!
-//! This module also owns the **only** result-projection writer. The translation
-//! lane (`postgres_translate`) stays admission and attempt state; when one of
-//! its attempts finishes with output that passes the shared output contract, it
-//! hands the validated payload to [`publish_translation_result`] instead of
-//! writing `content_result_projections` itself.
+//! This module also owns the **only** result-projection writer.
 //!
 //! Terminal-status ownership for one identity lives in exactly one place:
 //!
 //! * `content_work_items.status` is written by this worker
 //!   (`claim_next`, `publish_ready`, `publish_failure`, recovery) and by
 //!   admission when it must refuse to reopen a terminal identity;
-//! * `translation_work_items` / `translation_requests` are the legacy
-//!   caller-facing adapter. For an identity routed through global admission they
-//!   only mirror the work status ([`linked_work`] +
+//! * `translation_work_items` / `translation_requests` are the caller-facing
+//!   smart-request adapter. A linked request only mirrors the work status
+//!   ([`linked_work`] +
 //!   [`sync_linked_request_status`]) and never decide a terminal state
 //!   themselves.
-//!
-//! Release detail translation uses global admission
-//! ([`admit_release_detail_translation`]); Release feed/detail reads resolve its
-//! projection through `postgres_content_overlay`.
 //!
 //! Reading polishing is admitted per audience: `smart_public` for public
 //! readers and `smart_authorized` for authorized viewers, derived from the
@@ -51,7 +42,7 @@ use reqwest::Client;
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use tokio::sync::watch;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::{
     config::AiConfig,
@@ -72,17 +63,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(15);
 const WORKER_CONFIG_REFRESH: Duration = Duration::from_secs(10);
 const CONTENT_WORKER_MAX_CONCURRENCY: usize = 32;
-/// `model_profile` stamped on projections published for a translation attempt.
-///
-/// The projection's `model_profile` is display metadata (readers select the
-/// newest row for the identity, not a model), so a stable profile keeps a
-/// republished identity to exactly one `content_result_projections` row even
-/// when a retry lands on a different routed model.
-const PUBLICATION_MODEL_PROFILE: &str = "translation-publish";
 const TARGET_LANG: &str = "zh-CN";
 /// Upper bound on how many Releases one release sync may admit polishing work
-/// for, mirroring the translation enqueue cap so a cold repository cannot
-/// create an unbounded provider burst.
+/// for, so a cold repository cannot create an unbounded provider burst.
 ///
 /// This bounds *Releases*, not work items. A Release that states a change is
 /// admitted with its whole variant set (`smart` plus both reading audiences),
@@ -184,7 +167,7 @@ async fn claim_next(pool: &PgPool, fallback_model: &str) -> Result<Option<Claim>
                attempt_count::integer AS attempt_count
         FROM public.content_work_items
         WHERE status = 'queued'
-          AND pipeline <> 'translation'
+          AND pipeline = 'polishing'
           AND evidence_status IN ('not_required', 'ready')
           AND (next_retry_at IS NULL OR next_retry_at::timestamptz <= now())
           AND (retry_expires_at IS NULL OR retry_expires_at::timestamptz > now())
@@ -395,187 +378,6 @@ async fn write_projection(
     .bind(write.published_at)
     .execute(&mut **tx)
     .await?;
-    Ok(())
-}
-
-/// What the translation lane hands to [`publish_translation_result`].
-///
-/// The lane owns admission and attempt state and already ran
-/// `content_processing::validate_output`; it owns neither the identity rows nor
-/// the projection tables. `item` must be the same request item the read path
-/// rebuilds from live content, because the projection is keyed by its
-/// `source_hash_for_item` hash.
-pub(crate) struct TranslationPublication<'a> {
-    /// Canonical resource type (`release`).
-    pub canonical_resource_type: &'a str,
-    /// Pipeline that produced the payload (`translation`).
-    pub pipeline: &'a str,
-    /// The request item the projection identity is keyed by.
-    pub item: &'a TranslationRequestItemInput,
-    /// Identity hash the attempt was bound to. It must equal the canonical hash
-    /// of `item`; a stale or mismatched hash is rejected instead of published.
-    pub source_hash: &'a str,
-    pub payload: &'a Value,
-}
-
-/// Why a publication was rejected before it touched the projection tables.
-#[derive(Debug)]
-pub(crate) enum PublicationError {
-    /// The attempt's hash does not describe the content being published.
-    SourceHashMismatch { reported: String, canonical: String },
-}
-
-impl std::fmt::Display for PublicationError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SourceHashMismatch {
-                reported,
-                canonical,
-            } => write!(
-                formatter,
-                "translation publication source_hash {reported} does not match the canonical identity hash {canonical}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for PublicationError {}
-
-/// Publication-time fingerprint for the work item created to own a projection.
-///
-/// It identifies the publisher path that produced the row, not a model route:
-/// the attempt happened on the translation lane and its routing is recorded
-/// there.
-fn publication_fingerprint(source_hash: &str) -> String {
-    crate::content_source_identity::sha256_hex(&format!(
-        "{GLOBAL_PROTOCOL_VERSION}\ntranslation-publication\n{source_hash}"
-    ))
-}
-
-/// Return the work item that owns a projection, creating it when absent.
-///
-/// A projection requires a `content_work_items` row (foreign key and admin
-/// joins), but the translation lane tracks its attempt in
-/// `translation_work_items`. The created row records a completed publication
-/// with `attempt_count = 0`, so no content attempt, provider admission or LLM
-/// audit fact is fabricated for it.
-async fn publication_work_item(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    identity: &ContentWorkIdentity,
-    item: &TranslationRequestItemInput,
-    now: DateTime<Utc>,
-) -> Result<String> {
-    let snapshot = serde_json::to_string(&json!({
-        "source_blocks": item.source_blocks,
-        "target_slots": item.target_slots,
-        "evidence_snapshot_id": Value::Null,
-        "evidence_status": "not_required",
-    }))?;
-    let token_estimate = i64::try_from(
-        item.source_blocks
-            .iter()
-            .map(|block| block.text.chars().count())
-            .sum::<usize>(),
-    )
-    .unwrap_or(i64::MAX);
-    let inserted = sqlx::query_scalar::<_, String>(
-        "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, token_estimate, attempt_count, evidence_status, finished_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'ready', 0, $12, 0, 'not_required', $13, $13, $13) ON CONFLICT (canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile) DO NOTHING RETURNING id",
-    )
-    .bind(local_id::generate_local_id())
-    .bind(&identity.canonical_resource_type)
-    .bind(&identity.canonical_resource_id)
-    .bind(&identity.pipeline)
-    .bind(&identity.variant)
-    .bind(&identity.target_lang)
-    .bind(&identity.source_hash)
-    .bind(&identity.protocol_version)
-    .bind(PUBLICATION_MODEL_PROFILE)
-    .bind(&snapshot)
-    .bind(publication_fingerprint(&identity.source_hash))
-    .bind(token_estimate)
-    .bind(now)
-    .fetch_optional(&mut **tx)
-    .await?;
-    if let Some(work_item_id) = inserted {
-        return Ok(work_item_id);
-    }
-    sqlx::query_scalar::<_, String>(
-        "SELECT id FROM public.content_work_items WHERE canonical_resource_type = $1 AND canonical_resource_id = $2 AND pipeline = $3 AND variant = $4 AND target_lang = $5 AND source_hash = $6 AND protocol_version = $7 AND model_profile = $8 LIMIT 1",
-    )
-    .bind(&identity.canonical_resource_type)
-    .bind(&identity.canonical_resource_id)
-    .bind(&identity.pipeline)
-    .bind(&identity.variant)
-    .bind(&identity.target_lang)
-    .bind(&identity.source_hash)
-    .bind(&identity.protocol_version)
-    .bind(PUBLICATION_MODEL_PROFILE)
-    .fetch_one(&mut **tx)
-    .await
-    .context("load publication work item")
-}
-
-/// Publish the projection for one completed translation attempt.
-///
-/// This is the only writer of `content_result_projections` for translations:
-/// the legacy enqueue path stays admission-only and never writes projections.
-/// It publishes inside the caller's transaction so the attempt's terminal state
-/// and its projection commit together — a stored `ready` attempt always has its
-/// projection, and a failed commit leaves neither behind.
-///
-/// Publication is idempotent: the identity is keyed by the attempt's canonical
-/// `source_hash`, so a retried publication updates the same rows instead of
-/// appending duplicates.
-pub(crate) async fn publish_translation_result(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    publication: TranslationPublication<'_>,
-) -> Result<()> {
-    let canonical_hash = crate::content_source_identity::source_hash_for_item(publication.item);
-    if canonical_hash != publication.source_hash {
-        return Err(anyhow::Error::new(PublicationError::SourceHashMismatch {
-            reported: publication.source_hash.to_owned(),
-            canonical: canonical_hash,
-        }));
-    }
-    let identity = ContentWorkIdentity {
-        canonical_resource_type: publication.canonical_resource_type.to_owned(),
-        canonical_resource_id: publication.item.entity_id.clone(),
-        pipeline: publication.pipeline.to_owned(),
-        variant: publication.item.variant.clone(),
-        target_lang: publication.item.target_lang.clone(),
-        source_hash: canonical_hash,
-        protocol_version: GLOBAL_PROTOCOL_VERSION.to_owned(),
-    };
-    let payload_json = publication.payload.to_string();
-    let now = Utc::now();
-    let identity_id = ensure_identity_registered(tx, &identity, now).await?;
-    let work_item_id = publication_work_item(tx, &identity, publication.item, now).await?;
-    link_identity_member(tx, &work_item_id, &identity_id, &identity, now).await?;
-    write_projection(
-        tx,
-        ProjectionWrite {
-            identity_id: &identity_id,
-            canonical_resource_type: &identity.canonical_resource_type,
-            canonical_resource_id: &identity.canonical_resource_id,
-            pipeline: &identity.pipeline,
-            variant: &identity.variant,
-            target_lang: &identity.target_lang,
-            protocol_version: &identity.protocol_version,
-            model_profile: PUBLICATION_MODEL_PROFILE,
-            source_hash: &identity.source_hash,
-            work_item_id: &work_item_id,
-            payload_json: &payload_json,
-            published_at: now,
-        },
-    )
-    .await?;
-    info!(
-        identity_id = %identity_id,
-        variant = %identity.variant,
-        source_hash = %identity.source_hash,
-        work_item_id = %work_item_id,
-        "translation projection published"
-    );
     Ok(())
 }
 
@@ -1027,12 +829,12 @@ async fn execute(pool: &PgPool, http: &Client, ai_config: &AiConfig, claim: &Cla
 /// Requeue work whose worker lease expired without a terminal attempt.
 pub(crate) async fn recover_expired_leases(pool: &PgPool) -> Result<u64> {
     let rows = sqlx::query_as::<_, (String, i32)>(
-        "UPDATE public.content_work_items SET status = CASE WHEN retry_expires_at IS NOT NULL AND retry_expires_at::timestamptz <= now() THEN 'failed' ELSE 'queued' END, lease_owner = NULL, lease_expires_at = NULL, next_retry_at = CASE WHEN retry_expires_at IS NOT NULL AND retry_expires_at::timestamptz <= now() THEN NULL ELSE now() + interval '60 seconds' END, retry_expires_at = COALESCE(retry_expires_at::timestamptz, now() + interval '24 hours'), retry_after_at = now() + interval '60 seconds', updated_at = now() WHERE id IN (SELECT id FROM public.content_work_items WHERE status = 'running' AND pipeline <> 'translation' AND lease_expires_at IS NOT NULL AND lease_expires_at::timestamptz <= now() ORDER BY lease_expires_at::timestamptz LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING id, attempt_count::integer AS attempt_count",
+        "UPDATE public.content_work_items SET status = CASE WHEN retry_expires_at IS NOT NULL AND retry_expires_at::timestamptz <= now() THEN 'failed' ELSE 'queued' END, lease_owner = NULL, lease_expires_at = NULL, next_retry_at = CASE WHEN retry_expires_at IS NOT NULL AND retry_expires_at::timestamptz <= now() THEN NULL ELSE now() + interval '60 seconds' END, retry_expires_at = COALESCE(retry_expires_at::timestamptz, now() + interval '24 hours'), retry_after_at = now() + interval '60 seconds', updated_at = now() WHERE id IN (SELECT id FROM public.content_work_items WHERE status = 'running' AND pipeline = 'polishing' AND lease_expires_at IS NOT NULL AND lease_expires_at::timestamptz <= now() ORDER BY lease_expires_at::timestamptz LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING id, attempt_count::integer AS attempt_count"
     )
-    .bind(RECOVERY_BATCH)
-    .fetch_all(pool)
-    .await
-    .context("recover expired content leases")?;
+        .bind(RECOVERY_BATCH)
+        .fetch_all(pool)
+        .await
+        .context("recover expired content leases")?;
     for (id, attempt_count) in &rows {
         sqlx::query(
             "INSERT INTO public.content_attempt_events (id, work_item_id, attempt_no, trigger, event_type, result_status, error_code, error_summary, failure_class, retry_eligible, next_retry_at, created_at) VALUES ($1, $2, $3, 'automatic_recovery', 'attempt_completed', 'failed', 'runtime_lease_expired', 'worker lease expired', 'runtime_lease_expired', 1, now() + interval '60 seconds', now()) ON CONFLICT (work_item_id, attempt_no, event_type) DO NOTHING",
@@ -1105,7 +907,7 @@ pub(crate) async fn unblock_reconfigured_work(pool: &PgPool, fallback_model: &st
             SELECT blocked.id
             FROM public.content_work_items blocked
             WHERE blocked.status = 'blocked_config'
-              AND blocked.pipeline <> 'translation'
+              AND blocked.pipeline = 'polishing'
               AND (
                   blocked.configuration_fingerprint <> $1
                   OR NOT EXISTS (
@@ -2147,333 +1949,6 @@ pub(crate) async fn admit_release_polish(
     Ok(admitted)
 }
 
-// ---------------------------------------------------------------------------
-// Release detail translation admission
-// ---------------------------------------------------------------------------
-
-/// What global admission did with one Release detail request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DetailAdmission {
-    /// A current projection already covers this exact identity. The work item
-    /// is `ready`, `cache_hit`, carries zero attempts, and no provider call can
-    /// ever run for it (REQ-GTP-CACHE-HIT).
-    CacheHit,
-    /// New work for this identity was created and queued.
-    Created,
-    /// Existing work for this identity was reused with its own status.
-    Reused,
-}
-
-/// Admitted Release detail translation work, as the HTTP adapter reports it.
-#[derive(Debug, Clone)]
-pub(crate) struct AdmittedDetailWork {
-    pub work_item_id: String,
-    /// Authoritative `content_work_items.status`. The caller-facing adapter
-    /// mirrors this value and never derives a competing terminal status.
-    pub status: String,
-    pub outcome: DetailAdmission,
-    /// Canonical source version. The adapter records it on its request row so
-    /// the row describes the same identity the work item is keyed by.
-    pub source_hash: String,
-    /// Canonical source blocks and target slots. They come from the server-side
-    /// Release row, never from client input, so a per-user request row cannot
-    /// describe a different identity than the global work it links to.
-    pub source_blocks_json: String,
-    pub target_slots_json: String,
-}
-
-/// Canonical identity of one Release detail translation source version.
-///
-/// Admission and the read path derive identities from the same request item
-/// (`postgres_content_overlay::release_detail_translation_item`), so this is a
-/// lookup helper, not a second identity construction.
-struct DetailIdentity {
-    item: TranslationRequestItemInput,
-    identity: ContentWorkIdentity,
-    identity_id: String,
-    snapshot_json: String,
-}
-
-fn detail_identity(
-    origin: &crate::postgres_content_overlay::ReleaseDetailOrigin<'_>,
-    producer_ref: &str,
-) -> Result<DetailIdentity> {
-    let item =
-        crate::postgres_content_overlay::release_detail_translation_item(origin, producer_ref);
-    let source_hash = crate::content_source_identity::source_hash_for_item(&item);
-    let identity = ContentWorkIdentity {
-        canonical_resource_type: "release".to_owned(),
-        canonical_resource_id: origin.release_id.to_string(),
-        pipeline: "translation".to_owned(),
-        variant: "detail".to_owned(),
-        target_lang: TARGET_LANG.to_owned(),
-        source_hash,
-        protocol_version: GLOBAL_PROTOCOL_VERSION.to_owned(),
-    };
-    let identity_id = crate::content_source_identity::identity_id_for(&identity)?;
-    let snapshot_json = serde_json::to_string(&json!({
-        "source_blocks": item.source_blocks,
-        "target_slots": item.target_slots,
-        "source_revision": {
-            "source_observed_at": origin.observed_at,
-            "source_revision_tiebreak": item
-                .source_blocks
-                .iter()
-                .find(|block| block.slot == "source_revision_tiebreak")
-                .map(|block| block.text.clone()),
-        },
-        "evidence_snapshot_id": Value::Null,
-        "evidence_status": "not_required",
-    }))?;
-    Ok(DetailIdentity {
-        item,
-        identity,
-        identity_id,
-        snapshot_json,
-    })
-}
-
-/// Admit one Release detail translation through the global content model.
-///
-/// Ownership rule: **this function is the only code that admits Release detail
-/// translation work, and the global content worker is the only writer of its
-/// terminal status.** The HTTP adapter writes a per-user `translation_requests`
-/// row, but that row is a view: `content_work_items.status` decides what the
-/// caller sees, and `publish_failure`/`publish_ready` (worker) are the only
-/// places a terminal `ready`/`failed` is written for a work item this function
-/// did not retire at admission time.
-///
-/// Order of decisions, deliberately:
-/// 1. a current projection for the exact identity → `cache_hit` with zero
-///    attempts, no provider call (REQ-GTP-CACHE-HIT);
-/// 2. otherwise insert-or-reuse one work item keyed by the canonical identity,
-///    which makes concurrent duplicate admission idempotent (REQ-PGCP-008);
-/// 3. `superseded` stays a strict terminal (ADR 0015): admission never reopens
-///    it, and reports the real status so the adapter can redirect or surface
-///    it instead of pretending new work started.
-pub(crate) async fn admit_release_detail_translation(
-    pool: &PgPool,
-    release_id: i64,
-    fallback_model: &str,
-    producer_ref: &str,
-) -> Result<AdmittedDetailWork> {
-    let row = sqlx::query(
-        "SELECT repo_id, html_url, tag_name, name, body, updated_at, detected_at FROM public.repo_releases WHERE release_id = $1",
-    )
-    .bind(release_id)
-    .fetch_optional(pool)
-    .await
-    .context("load release source for detail admission")?
-    .ok_or_else(|| anyhow::anyhow!("release {release_id} not found"))?;
-    let repo_id: i64 = row.try_get("repo_id")?;
-    let html_url: String = row.try_get("html_url")?;
-    let tag_name: String = row.try_get("tag_name")?;
-    let name: Option<String> = row.try_get("name")?;
-    let body: Option<String> = row.try_get("body")?;
-    let updated_at: Option<String> = row.try_get("updated_at").ok().flatten();
-    let detected_at: Option<String> = row.try_get("detected_at").ok().flatten();
-    let observed_at = crate::content_source_identity::authoritative_release_revision(
-        updated_at.as_deref().unwrap_or_default(),
-        detected_at.as_deref(),
-    );
-    let detail = detail_identity(
-        &crate::postgres_content_overlay::ReleaseDetailOrigin {
-            release_id,
-            html_url: &html_url,
-            repo_id,
-            tag_name: &tag_name,
-            name: name.as_deref(),
-            body: body.as_deref(),
-            observed_at,
-        },
-        producer_ref,
-    )?;
-    let source_hash = detail.identity.source_hash.clone();
-    let token_estimate = i64::try_from(
-        detail
-            .item
-            .source_blocks
-            .iter()
-            .map(|block| block.text.chars().count())
-            .sum::<usize>(),
-    )
-    .unwrap_or(i64::MAX);
-
-    // Configuration validity only picks the initial status of *new* work; it
-    // never rewrites existing work or a published projection.
-    //
-    // Validity is "an attempt could reach a model now", not "a model is
-    // configured": a route whose every model is backing off hands the
-    // worker nothing to call, so admitting `queued` would cost one wasted
-    // attempt per item before the block is recorded.
-    let (configuration_valid, fingerprint) =
-        match postgres_translate::attempt_route_for_runtime(pool, fallback_model).await {
-            Ok(route) if !route.callable.is_empty() => {
-                (true, configuration_fingerprint(&route.models))
-            }
-            _ => (false, cache_hit_fingerprint()),
-        };
-
-    let mut tx = pool.begin().await.context("begin detail admission")?;
-    let has_projection: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.content_current_result_projections WHERE identity_id = $1)",
-    )
-    .bind(&detail.identity_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let initial_status = if has_projection {
-        // The projection already satisfies this identity: the work item exists
-        // to record the hit and the requester link, with zero attempts and no
-        // provider call ever made for it (REQ-GTP-CACHE-HIT).
-        "ready"
-    } else if configuration_valid {
-        "queued"
-    } else {
-        "blocked_config"
-    };
-    let new_work_id = local_id::generate_local_id();
-    // One statement, so two simultaneous admissions of the same identity cannot
-    // both create work; `xmax = 0` distinguishes the insert from the conflict
-    // branch, which is what makes "admitted exactly once" observable.
-    // `cache_hit` stays out of the insert: the migrated schema declares it
-    // boolean, an imported snapshot declares it bigint, and both default to a
-    // falsy value (see `migrations_pg/0016_normalize_flag_columns.sql`).
-    let (work_item_id, status, attempt_count, inserted) =
-        sqlx::query_as::<_, (String, String, i32, bool)>(
-            r#"
-        INSERT INTO public.content_work_items (
-            id, canonical_resource_type, canonical_resource_id, pipeline, variant,
-            target_lang, source_hash, protocol_version, model_profile,
-            source_snapshot_json, configuration_fingerprint, status, priority,
-            token_estimate, attempt_count, evidence_status, created_at, updated_at
-        ) VALUES (
-            $1, 'release', $2, 'translation', 'detail', $3, $4, $5, 'postgres-default',
-            $6, $7, $8, 0, $9, 0, 'not_required', now(), now()
-        )
-        ON CONFLICT (
-            canonical_resource_type, canonical_resource_id, pipeline, variant,
-            target_lang, source_hash, protocol_version, model_profile
-        ) DO UPDATE SET updated_at = public.content_work_items.updated_at
-        RETURNING id, status, attempt_count::integer AS attempt_count, (xmax = 0) AS inserted
-        "#,
-        )
-        .bind(&new_work_id)
-        .bind(release_id.to_string())
-        .bind(TARGET_LANG)
-        .bind(&source_hash)
-        .bind(GLOBAL_PROTOCOL_VERSION)
-        .bind(&detail.snapshot_json)
-        .bind(&fingerprint)
-        .bind(initial_status)
-        .bind(token_estimate)
-        .fetch_one(&mut *tx)
-        .await?;
-    let outcome = match (inserted, has_projection) {
-        (true, true) => DetailAdmission::CacheHit,
-        (true, false) => DetailAdmission::Created,
-        // A repeated cache hit sees the zero-attempt `ready` row the first hit
-        // created. Any other retained row keeps its own status and attempts:
-        // admission never relabels work it did not observe, and never reopens a
-        // terminal identity (ADR 0015).
-        (false, _) if status == "ready" && attempt_count == 0 => DetailAdmission::CacheHit,
-        (false, _) => DetailAdmission::Reused,
-    };
-    if outcome == DetailAdmission::CacheHit {
-        mark_cache_hit(&mut tx, &work_item_id).await?;
-    }
-    if outcome == DetailAdmission::Created {
-        // Register the identity and its membership at admission, so the worker
-        // publishes under a registered identity even when it races this call.
-        ensure_identity_registered(&mut tx, &detail.identity, Utc::now()).await?;
-        link_identity_member(
-            &mut tx,
-            &work_item_id,
-            &detail.identity_id,
-            &detail.identity,
-            Utc::now(),
-        )
-        .await?;
-    }
-    sqlx::query(
-        "INSERT INTO public.content_work_admission_events (id, work_item_id, event_type, source_hash, source_revision_json, producer_ref, reason_code, created_at) VALUES ($1, $2, $3, $4, $5, $6, 'source_current', now()) ON CONFLICT DO NOTHING",
-    )
-    .bind(local_id::generate_local_id())
-    .bind(&work_item_id)
-    .bind(if outcome == DetailAdmission::Created {
-        "admission_accepted"
-    } else {
-        "admission_noop"
-    })
-    .bind(&source_hash)
-    .bind(source_revision_json(&detail.snapshot_json))
-    .bind(producer_ref)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await.context("commit detail admission")?;
-    if outcome == DetailAdmission::Created {
-        info!(
-            work_item_id = %work_item_id,
-            release_id,
-            status = %status,
-            "global release detail translation admitted"
-        );
-    } else {
-        debug!(
-            work_item_id = %work_item_id,
-            release_id,
-            status = %status,
-            attempts = attempt_count,
-            ?outcome,
-            "release detail admission reused retained work"
-        );
-    }
-    Ok(AdmittedDetailWork {
-        work_item_id,
-        status,
-        outcome,
-        source_hash,
-        source_blocks_json: serde_json::to_string(&detail.item.source_blocks)
-            .unwrap_or_else(|_| "[]".to_owned()),
-        target_slots_json: serde_json::to_string(&detail.item.target_slots)
-            .unwrap_or_else(|_| "[]".to_owned()),
-    })
-}
-
-/// Fingerprint recorded on work whose identity was satisfied from a cache hit.
-/// It records that fact; it is not a provider route the item ever used.
-fn cache_hit_fingerprint() -> String {
-    crate::content_source_identity::sha256_hex(&format!("{GLOBAL_PROTOCOL_VERSION}\ncache_hit"))
-}
-
-/// Record that a work item was admitted without ever needing an attempt.
-///
-/// `cache_hit` is `boolean` on the migrated schema but `bigint` on an imported
-/// snapshot (`migrations_pg/0016_normalize_flag_columns.sql` rewrites it), and
-/// PostgreSQL will not coerce one to the other. Binding a Rust `bool` or an
-/// integer therefore fails on one of the two shapes, so the column type decides
-/// which literal is written.
-async fn mark_cache_hit(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    work_item_id: &str,
-) -> Result<()> {
-    let data_type: Option<String> = sqlx::query_scalar(
-        "SELECT data_type FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'content_work_items' AND column_name = 'cache_hit'",
-    )
-    .fetch_optional(&mut **tx)
-    .await?;
-    let statement = if data_type.as_deref() == Some("boolean") {
-        "UPDATE public.content_work_items SET cache_hit = TRUE WHERE id = $1"
-    } else {
-        "UPDATE public.content_work_items SET cache_hit = 1 WHERE id = $1"
-    };
-    sqlx::query(statement)
-        .bind(work_item_id)
-        .execute(&mut **tx)
-        .await
-        .with_context(|| format!("mark content cache hit for {work_item_id}"))?;
-    Ok(())
-}
-
 /// Global work behind one caller-facing request row.
 ///
 /// The link, not the request row, is authoritative: when a request is linked to
@@ -2525,35 +2000,6 @@ pub(crate) async fn sync_linked_request_status(
     Ok(())
 }
 
-/// Register the requester link that makes a caller-facing request row a view
-/// of global work instead of a second writer.
-pub(crate) async fn register_detail_request_link(
-    pool: &PgPool,
-    request_id: &str,
-    work_item_id: &str,
-    user_id: &str,
-    producer_ref: &str,
-    delivery_mode: &str,
-    response_status: Option<&str>,
-) -> Result<()> {
-    let authorization = json!({"user_id": user_id, "captured_at": Utc::now().to_rfc3339()});
-    sqlx::query(
-        "INSERT INTO public.content_request_links (id, request_id, work_item_id, requester_type, requester_id, authorization_snapshot_json, producer_ref, request_source, delivery_mode, response_status, created_at, updated_at) VALUES ($1, $2, $3, 'user', $4, $5, $6, 'api', $7, $8, now(), now()) ON CONFLICT (request_id) DO UPDATE SET work_item_id = EXCLUDED.work_item_id, response_status = EXCLUDED.response_status, updated_at = now()",
-    )
-    .bind(local_id::generate_local_id())
-    .bind(request_id)
-    .bind(work_item_id)
-    .bind(user_id)
-    .bind(authorization.to_string())
-    .bind(producer_ref)
-    .bind(delivery_mode)
-    .bind(response_status)
-    .execute(pool)
-    .await
-    .context("register content request link")?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2583,237 +2029,6 @@ mod tests {
         assert_eq!(
             clamp_worker_concurrency(None, None),
             crate::translation_runtime::DEFAULT_TRANSLATION_GENERAL_WORKER_CONCURRENCY
-        );
-    }
-
-    /// Round-trip the publication path against a real PostgreSQL cluster:
-    /// a validated translation output becomes a readable projection, a retry
-    /// updates rather than duplicates, a stale/foreign hash is refused, and the
-    /// public detail read reports `ready`.
-    #[tokio::test]
-    #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
-    async fn postgres_translation_publication_publishes_once_and_is_readable() -> anyhow::Result<()>
-    {
-        use sqlx::PgPool;
-
-        let admin_url = std::env::var("TEST_PG_TRANSLATE_URL")?;
-        let admin = PgPool::connect(&admin_url).await?;
-        let database = format!("content_publish_{}", local_id::generate_local_id());
-        sqlx::query(&format!("CREATE DATABASE {database}"))
-            .execute(&admin)
-            .await?;
-        let mut url = url::Url::parse(&admin_url)?;
-        url.set_path(&database);
-        let pool = PgPool::connect(url.as_str()).await?;
-
-        let result = async {
-            sqlx::raw_sql(
-                r#"
-                CREATE TABLE public.repo_releases(release_id bigint PRIMARY KEY, repo_id bigint NOT NULL, html_url text NOT NULL, tag_name text NOT NULL, name text, body text);
-                INSERT INTO public.repo_releases(release_id, repo_id, html_url, tag_name, name, body) VALUES (42, 7, 'https://github.com/acme/demo/releases/tag/v1', 'v1', 'v1', 'Release notes body');
-                CREATE TABLE public.content_work_items(id text PRIMARY KEY, canonical_resource_type text NOT NULL, canonical_resource_id text NOT NULL, pipeline text NOT NULL, variant text NOT NULL, target_lang text NOT NULL, source_hash text NOT NULL, protocol_version text NOT NULL, model_profile text NOT NULL, source_snapshot_json text NOT NULL, configuration_fingerprint text NOT NULL, status text NOT NULL, priority integer NOT NULL DEFAULT 0, cache_hit boolean NOT NULL DEFAULT false, token_estimate integer NOT NULL DEFAULT 0, attempt_count integer NOT NULL DEFAULT 0, evidence_status text NOT NULL DEFAULT 'not_required', finished_at timestamptz, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL, UNIQUE (canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile));
-                CREATE TABLE public.content_work_identities(id text PRIMARY KEY, canonical_resource_type text NOT NULL, canonical_resource_id text NOT NULL, pipeline text NOT NULL, variant text NOT NULL, target_lang text NOT NULL, source_hash text NOT NULL, protocol_version text NOT NULL, created_at text NOT NULL, updated_at text NOT NULL, UNIQUE (canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version));
-                CREATE TABLE public.content_work_identity_members(work_item_id text PRIMARY KEY, identity_id text NOT NULL, canonical_resource_type text NOT NULL, canonical_resource_id text NOT NULL, pipeline text NOT NULL, variant text NOT NULL, target_lang text NOT NULL, source_hash text NOT NULL, protocol_version text NOT NULL, linked_at text NOT NULL, UNIQUE (identity_id, work_item_id));
-                CREATE TABLE public.content_result_projections(id text PRIMARY KEY, canonical_resource_type text NOT NULL, canonical_resource_id text NOT NULL, pipeline text NOT NULL, variant text NOT NULL, target_lang text NOT NULL, protocol_version text NOT NULL, model_profile text NOT NULL, source_hash text NOT NULL, work_item_id text NOT NULL, active_work_item_id text, payload_json text NOT NULL, published_at timestamptz NOT NULL, updated_at timestamptz NOT NULL, UNIQUE (canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, protocol_version, model_profile, source_hash));
-                CREATE TABLE public.content_current_result_projections(identity_id text PRIMARY KEY, work_item_id text NOT NULL, active_work_item_id text, source_projection_id text, payload_json text NOT NULL, published_at text NOT NULL, updated_at text NOT NULL);
-                CREATE TABLE public.content_processing_control(id integer PRIMARY KEY, mode text NOT NULL, switch_token text, updated_at timestamptz NOT NULL);
-                INSERT INTO public.content_processing_control(id, mode, updated_at) VALUES (1, 'global', now());
-                CREATE TABLE public.content_identity_upgrade_control(id bigint PRIMARY KEY, status text NOT NULL, phase text NOT NULL);
-                INSERT INTO public.content_identity_upgrade_control(id, status, phase) VALUES (1, 'completed', 'complete');
-                "#,
-            )
-            .execute(&pool)
-            .await?;
-
-            let item = release_item("42", "v1", "v1", Some("Release notes body"));
-            let source_hash = crate::content_source_identity::source_hash_for_item(&item);
-            let payload = json!({"title_zh": "项目 v1 发布", "body_md": "发布说明正文"});
-
-            // 1. Publish on completion.
-            let mut tx = pool.begin().await?;
-            publish_translation_result(
-                &mut tx,
-                TranslationPublication {
-                    canonical_resource_type: "release",
-                    pipeline: "translation",
-                    item: &item,
-                    source_hash: &source_hash,
-                    payload: &payload,
-                },
-            )
-            .await?;
-            tx.commit().await?;
-
-            let (projections, currents, work_items): (i64, i64, i64) = sqlx::query_as(
-                "SELECT (SELECT COUNT(*) FROM public.content_result_projections), (SELECT COUNT(*) FROM public.content_current_result_projections), (SELECT COUNT(*) FROM public.content_work_items)",
-            )
-            .fetch_one(&pool)
-            .await?;
-            assert_eq!(projections, 1, "one result projection");
-            assert_eq!(currents, 1, "one current projection");
-            assert_eq!(work_items, 1, "one work item owns the projection");
-
-            // A publication creates no provider attempt or LLM audit fact.
-            let attempt_rows: i64 = sqlx::query_scalar(
-                "SELECT attempt_count::bigint FROM public.content_work_items LIMIT 1",
-            )
-            .fetch_one(&pool)
-            .await?;
-            assert_eq!(attempt_rows, 0, "publication never fabricates an attempt");
-
-            // 2. Idempotent retry: same identity republishes in place.
-            let mut tx = pool.begin().await?;
-            publish_translation_result(
-                &mut tx,
-                TranslationPublication {
-                    canonical_resource_type: "release",
-                    pipeline: "translation",
-                    item: &item,
-                    source_hash: &source_hash,
-                    payload: &payload,
-                },
-            )
-            .await?;
-            tx.commit().await?;
-            let projections_after: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM public.content_result_projections")
-                    .fetch_one(&pool)
-                    .await?;
-            let currents_after: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM public.content_current_result_projections")
-                    .fetch_one(&pool)
-                    .await?;
-            let work_items_after: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM public.content_work_items")
-                    .fetch_one(&pool)
-                    .await?;
-            assert_eq!(projections_after, 1, "a retry must not add a projection");
-            assert_eq!(currents_after, 1, "a retry must not add a current projection");
-            assert_eq!(work_items_after, 1, "a retry must not add a work item");
-
-            // 3. A source hash that does not describe the item is refused and
-            // writes nothing.
-            let mut foreign = source_hash.clone();
-            foreign.push('0');
-            let mut tx = pool.begin().await?;
-            let error = publish_translation_result(
-                &mut tx,
-                TranslationPublication {
-                    canonical_resource_type: "release",
-                    pipeline: "translation",
-                    item: &item,
-                    source_hash: &foreign,
-                    payload: &payload,
-                },
-            )
-            .await
-            .expect_err("a mismatched source hash must be refused");
-            tx.rollback().await?;
-            assert!(
-                error.to_string().contains("does not match the canonical identity"),
-                "unexpected refusal reason: {error}"
-            );
-            let projections_after_mismatch: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM public.content_result_projections")
-                    .fetch_one(&pool)
-                    .await?;
-            assert_eq!(projections_after_mismatch, 1, "a refused publish writes nothing");
-
-            // 4. The public detail read resolves the published row as ready.
-            let overlay = crate::postgres_content_overlay::OverlayState::load(&pool).await;
-            assert!(overlay.is_global());
-            let source = crate::postgres_content_overlay::ReleaseSource {
-                release_id: 42,
-                repo_full_name: "acme/demo",
-                repo_identity: "acme/demo",
-                tag_name: "v1",
-                name: Some("v1"),
-                body: Some("Release notes body"),
-                previous_tag_name: None,
-            };
-            let projection =
-                crate::postgres_content_overlay::public_release_translation(&pool, overlay, &source)
-                    .await?
-                    .expect("the published translation is readable");
-            assert_eq!(projection.status, "ready");
-            assert_eq!(projection.title().as_deref(), Some("项目 v1 发布"));
-            assert_eq!(projection.translation_summary().as_deref(), Some("发布说明正文"));
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-
-        pool.close().await;
-        sqlx::query(&format!("DROP DATABASE {database} WITH (FORCE)"))
-            .execute(&admin)
-            .await?;
-        admin.close().await;
-        result
-    }
-
-    fn release_item(
-        entity_id: &str,
-        tag: &str,
-        title: &str,
-        body: Option<&str>,
-    ) -> TranslationRequestItemInput {
-        crate::postgres_content_overlay::identity_item(
-            "release_detail",
-            "detail",
-            entity_id,
-            format!("acme/demo\n{tag}"),
-            title.to_owned(),
-            body.map(str::to_owned),
-        )
-    }
-
-    /// The writer and the reader must derive one identity from one release
-    /// text; a divergence would publish a projection no read path can resolve.
-    #[test]
-    fn writer_and_reader_derive_the_same_release_identity() {
-        let item = release_item("42", "v1.2.0", "v1.2.0 release", Some("## Notes\n- item"));
-        let written = crate::content_source_identity::source_hash_for_item(&item);
-        let reader = crate::postgres_content_overlay::ReleaseSource {
-            release_id: 42,
-            repo_full_name: "acme/demo",
-            repo_identity: "acme/demo",
-            tag_name: "v1.2.0",
-            name: Some("v1.2.0 release"),
-            body: Some("## Notes\n- item"),
-            previous_tag_name: None,
-        };
-        assert_eq!(
-            reader.identity_hash("release_detail", "detail", reader.body),
-            written
-        );
-    }
-
-    /// The stored body keeps whatever line endings it was ingested with; both
-    /// sides normalize them, so the identity must not depend on them.
-    #[test]
-    fn release_identity_is_stable_across_line_endings() {
-        let lf = release_item("7", "v1", "one", Some("a\nb"));
-        let crlf = release_item("7", "v1", "one", Some("a\r\nb"));
-        assert_eq!(
-            crate::content_source_identity::source_hash_for_item(&lf),
-            crate::content_source_identity::source_hash_for_item(&crlf)
-        );
-    }
-
-    /// A title-less release falls back to its tag on both sides.
-    #[test]
-    fn release_identity_uses_the_tag_when_the_name_is_blank() {
-        let with_blank_name = crate::postgres_content_overlay::identity_item(
-            "release_detail",
-            "detail",
-            "9",
-            "acme/demo\nv2".to_owned(),
-            "v2".to_owned(),
-            None,
-        );
-        let item = release_item("9", "v2", "v2", None);
-        assert_eq!(
-            crate::content_source_identity::source_hash_for_item(&with_blank_name),
-            crate::content_source_identity::source_hash_for_item(&item)
         );
     }
 
@@ -3284,9 +2499,7 @@ mod tests {
             CREATE TABLE public.content_work_identity_members(work_item_id text PRIMARY KEY, identity_id text NOT NULL, canonical_resource_type text NOT NULL, canonical_resource_id text NOT NULL, pipeline text NOT NULL, variant text NOT NULL, target_lang text NOT NULL, source_hash text NOT NULL, protocol_version text NOT NULL, linked_at text NOT NULL, UNIQUE (identity_id, work_item_id));
             CREATE TABLE public.content_result_projections(id text PRIMARY KEY, canonical_resource_type text NOT NULL, canonical_resource_id text NOT NULL, pipeline text NOT NULL, variant text NOT NULL, target_lang text NOT NULL, protocol_version text NOT NULL, model_profile text NOT NULL, source_hash text NOT NULL, work_item_id text NOT NULL, active_work_item_id text, payload_json text NOT NULL, published_at text NOT NULL, updated_at text NOT NULL, UNIQUE (canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, protocol_version, model_profile, source_hash));
             CREATE TABLE public.content_current_result_projections(identity_id text PRIMARY KEY, work_item_id text NOT NULL, active_work_item_id text, source_projection_id text, payload_json text NOT NULL, published_at text NOT NULL, updated_at text NOT NULL);
-            CREATE TABLE public.content_work_admission_events(id text PRIMARY KEY, work_item_id text NOT NULL, event_type text NOT NULL, replaced_by_work_item_id text, source_hash text NOT NULL, source_revision_json text NOT NULL DEFAULT '{}', producer_ref text NOT NULL DEFAULT '', requester_id text, reason_code text NOT NULL DEFAULT '', created_at text NOT NULL, UNIQUE (work_item_id, event_type, source_hash));
             CREATE TABLE public.content_attempt_events(id text PRIMARY KEY, work_item_id text NOT NULL, attempt_no bigint NOT NULL, trigger text NOT NULL, event_type text NOT NULL, result_status text, error_code text, error_summary text, failure_class text, retry_eligible bigint NOT NULL DEFAULT 0, next_retry_at text, duration_ms bigint, token_count bigint, cost_microunits bigint, created_at text NOT NULL, configuration_snapshot_json text, route_snapshot_json text, configuration_fingerprint text, UNIQUE (work_item_id, attempt_no, event_type));
-            CREATE TABLE public.content_request_links(id text PRIMARY KEY, request_id text NOT NULL UNIQUE, work_item_id text NOT NULL, requester_type text NOT NULL, requester_id text, authorization_snapshot_json text NOT NULL, producer_ref text NOT NULL, request_source text NOT NULL, delivery_mode text NOT NULL, response_status text, created_at text NOT NULL, updated_at text NOT NULL);
             CREATE TABLE public.content_processing_control(id integer PRIMARY KEY, mode text NOT NULL, switch_token text, updated_at text NOT NULL);
             INSERT INTO public.content_processing_control(id, mode, updated_at) VALUES (1, 'global', now()::text);
             CREATE TABLE public.content_identity_upgrade_control(id bigint PRIMARY KEY, status text NOT NULL, phase text NOT NULL);
@@ -3302,8 +2515,6 @@ mod tests {
             CREATE TABLE public.public_repo_release_usage(repo_id bigint, access_kind text, last_sync_status text);
             CREATE TABLE public.briefs(id text PRIMARY KEY, user_id text NOT NULL);
             CREATE TABLE public.brief_release_memberships(brief_id text NOT NULL, release_id bigint NOT NULL);
-            CREATE TABLE public.translation_work_items(id text PRIMARY KEY, dedupe_key text UNIQUE NOT NULL, scope_user_id text NOT NULL, kind text NOT NULL, variant text NOT NULL, entity_id text NOT NULL, target_lang text NOT NULL, protocol_version text NOT NULL, model_profile text NOT NULL, source_hash text NOT NULL, source_blocks_json text NOT NULL, target_slots_json text NOT NULL, token_estimate integer NOT NULL, deadline_at text NOT NULL, status text NOT NULL, result_status text, title_zh text, summary_md text, body_md text, error_text text, cache_hit bigint NOT NULL DEFAULT 0, batch_id text, retry_count bigint NOT NULL DEFAULT 0, created_at text NOT NULL, started_at text, finished_at text, updated_at text NOT NULL);
-            CREATE TABLE public.translation_requests(id text PRIMARY KEY, mode text NOT NULL, source text NOT NULL, request_origin text NOT NULL, requested_by text, scope_user_id text NOT NULL, producer_ref text NOT NULL, kind text NOT NULL, variant text NOT NULL, entity_id text NOT NULL, target_lang text NOT NULL, max_wait_ms integer NOT NULL, source_hash text NOT NULL, source_blocks_json text NOT NULL, target_slots_json text NOT NULL, work_item_id text, status text NOT NULL, result_status text, title_zh text, summary_md text, body_md text, error_text text, created_at text NOT NULL, started_at text, finished_at text, updated_at text NOT NULL, UNIQUE (mode, request_origin, scope_user_id, producer_ref, kind, variant, entity_id, target_lang, source_hash));
             "#,
         )
         .execute(pool)
@@ -3750,253 +2961,6 @@ mod tests {
         result
     }
 
-    /// Two different users asking for the same Release detail share exactly one
-    /// work item, and each requester gets its own link.
-    #[tokio::test]
-    #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
-    async fn postgres_detail_admission_shares_one_work_item_between_requesters()
-    -> anyhow::Result<()> {
-        let (admin, pool, database, _) = create_admission_database().await?;
-        let result = async {
-            let first = admit_release_detail_translation(&pool, 42, "m1", "user-a:detail").await?;
-            assert_eq!(first.outcome, DetailAdmission::Created);
-            let second = admit_release_detail_translation(&pool, 42, "m1", "user-b:detail").await?;
-            assert_eq!(second.outcome, DetailAdmission::Reused);
-            assert_eq!(
-                second.work_item_id, first.work_item_id,
-                "one canonical identity has one work item"
-            );
-            let work_items: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM public.content_work_items")
-                    .fetch_one(&pool)
-                    .await?;
-            assert_eq!(work_items, 1);
-            let events: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM public.content_work_admission_events WHERE event_type = 'admission_noop'",
-            )
-            .fetch_one(&pool)
-            .await?;
-            assert_eq!(events, 1, "the repeat admission records its own fact");
-
-            register_detail_request_link(
-                &pool,
-                "request-a",
-                &first.work_item_id,
-                "user-a",
-                "user-a:detail",
-                "async",
-                Some("queued"),
-            )
-            .await?;
-            register_detail_request_link(
-                &pool,
-                "request-b",
-                &second.work_item_id,
-                "user-b",
-                "user-b:detail",
-                "async",
-                Some("queued"),
-            )
-            .await?;
-            let links: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM public.content_request_links WHERE work_item_id = $1",
-            )
-            .bind(&first.work_item_id)
-            .fetch_one(&pool)
-            .await?;
-            assert_eq!(links, 2, "both requesters are linked to the shared work");
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-        drop_admission_database(&admin, pool, &database).await?;
-        result
-    }
-
-    /// A current projection answers the request with zero attempts: the work
-    /// item is `ready`, `cache_hit`, and never claimable.
-    #[tokio::test]
-    #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
-    async fn postgres_detail_admission_cache_hit_creates_zero_attempts() -> anyhow::Result<()> {
-        let (admin, pool, database, _) = create_admission_database().await?;
-        let result = async {
-            let first = admit_release_detail_translation(&pool, 42, "m1", "seed").await?;
-            assert_eq!(first.outcome, DetailAdmission::Created);
-
-            // Publish a current projection for the exact identity.
-            let row = sqlx::query(
-                "SELECT repo_id, html_url, tag_name, name, body, updated_at, detected_at FROM public.repo_releases WHERE release_id = 42",
-            )
-            .fetch_one(&pool)
-            .await?;
-            let html_url: String = row.try_get("html_url")?;
-            let repo_id: i64 = row.try_get("repo_id")?;
-            let tag_name: String = row.try_get("tag_name")?;
-            let name: Option<String> = row.try_get("name")?;
-            let body: Option<String> = row.try_get("body")?;
-            let observed_at: Option<String> = row.try_get("updated_at")?;
-            let detail = detail_identity(
-                &crate::postgres_content_overlay::ReleaseDetailOrigin {
-                    release_id: 42,
-                    html_url: &html_url,
-                    repo_id,
-                    tag_name: &tag_name,
-                    name: name.as_deref(),
-                    body: body.as_deref(),
-                    observed_at: observed_at.as_deref(),
-                },
-                "seed",
-            )?;
-            let mut tx = pool.begin().await?;
-            ensure_identity_registered(&mut tx, &detail.identity, Utc::now()).await?;
-            link_identity_member(
-                &mut tx,
-                &first.work_item_id,
-                &detail.identity_id,
-                &detail.identity,
-                Utc::now(),
-            )
-            .await?;
-            write_projection(
-                &mut tx,
-                ProjectionWrite {
-                    identity_id: &detail.identity_id,
-                    canonical_resource_type: "release",
-                    canonical_resource_id: "42",
-                    pipeline: "translation",
-                    variant: "detail",
-                    target_lang: TARGET_LANG,
-                    protocol_version: GLOBAL_PROTOCOL_VERSION,
-                    model_profile: "m1",
-                    source_hash: &detail.identity.source_hash,
-                    work_item_id: &first.work_item_id,
-                    payload_json: r#"{"title_zh":"项目 v1","body_md":"发布说明"}"#,
-                    published_at: Utc::now(),
-                },
-            )
-            .await?;
-            sqlx::query("UPDATE public.content_work_items SET status = 'ready' WHERE id = $1")
-                .bind(&first.work_item_id)
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
-
-            // A new source version with the same text is the same identity; a
-            // second release row must not be needed to observe the hit.
-            sqlx::query("DELETE FROM public.content_work_items WHERE id = $1")
-                .bind(&first.work_item_id)
-                .execute(&pool)
-                .await?;
-            let hit = admit_release_detail_translation(&pool, 42, "m1", "user-b:detail").await?;
-            assert_eq!(hit.outcome, DetailAdmission::CacheHit);
-            assert_eq!(hit.status, "ready");
-            let zero_attempts: i64 = sqlx::query_scalar(
-                "SELECT attempt_count::bigint FROM public.content_work_items WHERE id = $1",
-            )
-            .bind(&hit.work_item_id)
-            .fetch_one(&pool)
-            .await?;
-            assert_eq!(zero_attempts, 0, "a cache hit never fabricates an attempt");
-            let cache_hit: bool = sqlx::query_scalar(
-                "SELECT cache_hit FROM public.content_work_items WHERE id = $1",
-            )
-            .bind(&hit.work_item_id)
-            .fetch_one(&pool)
-            .await?;
-            assert!(cache_hit, "the work item records the real cache hit");
-            let attempt_events: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM public.content_attempt_events WHERE work_item_id = $1",
-            )
-            .bind(&hit.work_item_id)
-            .fetch_one(&pool)
-            .await?;
-            assert_eq!(attempt_events, 0);
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-        drop_admission_database(&admin, pool, &database).await?;
-        result
-    }
-
-    /// Concurrent duplicate admission of one identity creates exactly one work
-    /// item and one accepted admission fact.
-    #[tokio::test]
-    #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
-    async fn postgres_detail_admission_is_idempotent_under_concurrency() -> anyhow::Result<()> {
-        let (admin, pool, database, _) = create_admission_database().await?;
-        let result = async {
-            let mut handles = Vec::with_capacity(6);
-            for index in 0..6 {
-                let pool = pool.clone();
-                handles.push(tokio::spawn(async move {
-                    admit_release_detail_translation(
-                        &pool,
-                        42,
-                        "m1",
-                        format!("user-{index}:detail").as_str(),
-                    )
-                    .await
-                }));
-            }
-            let mut created = 0;
-            let mut work_item_ids = std::collections::HashSet::new();
-            for handle in handles {
-                let admitted = handle.await??;
-                if admitted.outcome == DetailAdmission::Created {
-                    created += 1;
-                }
-                work_item_ids.insert(admitted.work_item_id);
-            }
-            assert_eq!(created, 1, "exactly one concurrent admission creates work");
-            assert_eq!(work_item_ids.len(), 1, "every admission shares one work item");
-            let work_items: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM public.content_work_items")
-                    .fetch_one(&pool)
-                    .await?;
-            assert_eq!(work_items, 1);
-            let accepted: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM public.content_work_admission_events WHERE event_type = 'admission_accepted'",
-            )
-            .fetch_one(&pool)
-            .await?;
-            assert_eq!(accepted, 1);
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-        drop_admission_database(&admin, pool, &database).await?;
-        result
-    }
-
-    /// The admission source item and the detail reader must agree on identity;
-    /// a divergence would publish a projection no read path resolves.
-    #[test]
-    fn admission_item_matches_the_detail_reader_identity() {
-        let item = crate::postgres_content_overlay::release_detail_translation_item(
-            &crate::postgres_content_overlay::ReleaseDetailOrigin {
-                release_id: 42,
-                html_url: "https://github.com/acme/demo/releases/tag/v1",
-                repo_id: 7,
-                tag_name: "v1",
-                name: Some("v1"),
-                body: Some("Release notes body"),
-                observed_at: Some("2026-11-24T00:00:00Z"),
-            },
-            "release_detail:42",
-        );
-        let reader = crate::postgres_content_overlay::ReleaseSource {
-            release_id: 42,
-            repo_full_name: "acme/demo",
-            repo_identity: "acme/demo",
-            tag_name: "v1",
-            name: Some("v1"),
-            body: Some("Release notes body"),
-            previous_tag_name: None,
-        };
-        assert_eq!(
-            crate::content_source_identity::source_hash_for_item(&item),
-            reader.identity_hash("release_detail", "detail", reader.body)
-        );
-    }
-
     /// Puts every routed model into its backoff, the state a provider outage
     /// leaves behind: `route_candidates` excludes all of them while the
     /// persisted route is untouched.
@@ -4177,47 +3141,6 @@ mod tests {
                 unblock_reconfigured_work(&pool, "m1").await?,
                 1,
                 "a route edit re-probes work the previous route rejected"
-            );
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-        drop_admission_database(&admin, pool, &database).await?;
-        result
-    }
-
-    /// (c) Admission must not queue work it cannot run: with every model backing
-    /// off the new item is admitted as `blocked_config` instead of burning an
-    /// attempt, and it is queued normally once the route is callable.
-    #[tokio::test]
-    #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
-    async fn detail_admission_blocks_new_work_while_every_model_is_backing_off()
-    -> anyhow::Result<()> {
-        let (admin, pool, database, _) = create_admission_database().await?;
-        let result = async {
-            back_off_every_model(&pool, &["m1"]).await?;
-            let blocked = admit_release_detail_translation(&pool, 42, "m1", "seed").await?;
-            assert_eq!(blocked.outcome, DetailAdmission::Created);
-            assert_eq!(
-                blocked.status, "blocked_config",
-                "admission must not queue work while no model is callable"
-            );
-            let attempts: i64 = sqlx::query_scalar(
-                "SELECT attempt_count::bigint FROM public.content_work_items WHERE id = $1",
-            )
-            .bind(&blocked.work_item_id)
-            .fetch_one(&pool)
-            .await?;
-            assert_eq!(attempts, 0, "admission never fabricates an attempt");
-
-            // The same source on a callable route queues normally.
-            clear_model_backoffs(&pool).await?;
-            sqlx::query("UPDATE public.repo_releases SET body = 'Second notes', tag_name = 'v2', html_url = 'https://github.com/acme/demo/releases/tag/v2' WHERE release_id = 42")
-                .execute(&pool)
-                .await?;
-            let queued = admit_release_detail_translation(&pool, 42, "m1", "seed").await?;
-            assert_eq!(
-                queued.status, "queued",
-                "a callable route admits work for execution"
             );
             Ok::<_, anyhow::Error>(())
         }

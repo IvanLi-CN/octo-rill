@@ -53,7 +53,7 @@
 - **产品到底承诺了什么行为**：先看 [`product.md`](./product.md)，再回对应 spec
 - **接口 / 会话 / 静态资源由谁接住**：先看 [`architecture.md`](./architecture.md)，再看 `src/server.rs` / `src/api.rs`
 - **OAuth / Passkey / LinuxDO 登录链路在哪里**：看 [`architecture.md`](./architecture.md) 的认证边界，再看 `src/auth.rs`、`src/passkeys.rs`、`src/linuxdo.rs`
-- **日报 / 翻译 / 后台任务为什么这样运作**：先看 [`product.md`](./product.md) 与 [`architecture.md`](./architecture.md)，再看相关 spec 与 `src/briefs.rs`、`src/translations.rs`、`src/ai.rs`、`src/jobs.rs`
+- **日报 / 内容处理 / 后台任务为什么这样运作**：先看 [`product.md`](./product.md) 与 [`architecture.md`](./architecture.md)，再看相关 spec 与 `src/briefs.rs`、`src/content_processing.rs`、`src/ai.rs`、`src/jobs.rs`
 - **UI 改动应该从哪里验证**：先看 [`../web/README.md`](../web/README.md)，优先用 Storybook 和现有 e2e / story 入口
 - **PR 合并、GitHub ruleset 与 required checks 怎么维护**：看 [`repository-governance.md`](./repository-governance.md)，再看 `.github/quality-gates.json`
 

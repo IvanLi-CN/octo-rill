@@ -1577,7 +1577,7 @@ export function SettingsPage(props: {
 											<p className="text-muted-foreground text-sm leading-6">
 												开启后，当前 GitHub 账号本人 owner 的仓库 release
 												会像已加星仓库一样进入 “全部 /
-												发布”、详情、翻译、润色与日报链路；真实“加星”列表和社交动态不会被污染。
+												发布”、详情、润色与日报链路；真实“加星”列表和社交动态不会被污染。
 											</p>
 										</div>
 										<Switch
@@ -1610,7 +1610,7 @@ export function SettingsPage(props: {
 										/>
 										<DetailItem
 											label="影响范围"
-											value="发布列表 / Release 详情 / 翻译与润色 / 日报"
+											value="发布列表 / Release 详情 / 润色 / 日报"
 											hint="不影响真实加星列表，也不会新增社交事件。"
 										/>
 									</div>
@@ -2242,7 +2242,7 @@ export function SettingsPage(props: {
 
 									<div className="rounded-2xl border border-border/70 bg-muted/20 px-4 py-3 text-sm text-muted-foreground">
 										API Key
-										只能调用发布、Feed、通知、日报、同步、翻译与任务流等用户态业务接口；账号设置、凭据管理、登录与管理员接口仍需网页登录。
+										只能调用发布、Feed、通知、日报、同步、润色与任务流等用户态业务接口；账号设置、凭据管理、登录与管理员接口仍需网页登录。
 										列表会显示完整 Key，请只在可信设备上打开本页。
 									</div>
 

@@ -36,7 +36,6 @@ import { Route as FocusOrgOrgRouteImport } from './routes/focus/org/$org'
 import { Route as FocusMineReleasesRouteImport } from './routes/focus/mine/releases'
 import { Route as FocusFollowingReleasesRouteImport } from './routes/focus/following/releases'
 import { Route as AdminJobsUserSyncRouteImport } from './routes/admin/jobs/user-sync'
-import { Route as AdminJobsTranslationsRouteImport } from './routes/admin/jobs/translations'
 import { Route as AdminJobsSubscriptionsRouteImport } from './routes/admin/jobs/subscriptions'
 import { Route as AdminJobsScheduledRouteImport } from './routes/admin/jobs/scheduled'
 import { Route as AdminJobsLlmRouteImport } from './routes/admin/jobs/llm'
@@ -217,13 +216,6 @@ const AdminJobsUserSyncRoute = AdminJobsUserSyncRouteImport.update({
   getParentRoute: () => AdminJobsRouteRoute,
 } as any).lazy(() =>
   import('./routes/admin/jobs/user-sync.lazy').then((d) => d.Route),
-)
-const AdminJobsTranslationsRoute = AdminJobsTranslationsRouteImport.update({
-  id: '/translations',
-  path: '/translations',
-  getParentRoute: () => AdminJobsRouteRoute,
-} as any).lazy(() =>
-  import('./routes/admin/jobs/translations.lazy').then((d) => d.Route),
 )
 const AdminJobsSubscriptionsRoute = AdminJobsSubscriptionsRouteImport.update({
   id: '/subscriptions',
@@ -411,7 +403,6 @@ export interface FileRoutesByFullPath {
   '/admin/jobs/llm': typeof AdminJobsLlmRoute
   '/admin/jobs/scheduled': typeof AdminJobsScheduledRoute
   '/admin/jobs/subscriptions': typeof AdminJobsSubscriptionsRouteWithChildren
-  '/admin/jobs/translations': typeof AdminJobsTranslationsRoute
   '/admin/jobs/user-sync': typeof AdminJobsUserSyncRoute
   '/focus/following/releases': typeof FocusFollowingReleasesRoute
   '/focus/mine/releases': typeof FocusMineReleasesRoute
@@ -455,7 +446,6 @@ export interface FileRoutesByTo {
   '/admin/jobs/llm': typeof AdminJobsLlmRoute
   '/admin/jobs/scheduled': typeof AdminJobsScheduledRoute
   '/admin/jobs/subscriptions': typeof AdminJobsSubscriptionsRouteWithChildren
-  '/admin/jobs/translations': typeof AdminJobsTranslationsRoute
   '/admin/jobs/user-sync': typeof AdminJobsUserSyncRoute
   '/focus/following/releases': typeof FocusFollowingReleasesRoute
   '/focus/mine/releases': typeof FocusMineReleasesRoute
@@ -504,7 +494,6 @@ export interface FileRoutesById {
   '/admin/jobs/llm': typeof AdminJobsLlmRoute
   '/admin/jobs/scheduled': typeof AdminJobsScheduledRoute
   '/admin/jobs/subscriptions': typeof AdminJobsSubscriptionsRouteWithChildren
-  '/admin/jobs/translations': typeof AdminJobsTranslationsRoute
   '/admin/jobs/user-sync': typeof AdminJobsUserSyncRoute
   '/focus/following/releases': typeof FocusFollowingReleasesRoute
   '/focus/mine/releases': typeof FocusMineReleasesRoute
@@ -557,7 +546,6 @@ export interface FileRouteTypes {
     | '/admin/jobs/llm'
     | '/admin/jobs/scheduled'
     | '/admin/jobs/subscriptions'
-    | '/admin/jobs/translations'
     | '/admin/jobs/user-sync'
     | '/focus/following/releases'
     | '/focus/mine/releases'
@@ -601,7 +589,6 @@ export interface FileRouteTypes {
     | '/admin/jobs/llm'
     | '/admin/jobs/scheduled'
     | '/admin/jobs/subscriptions'
-    | '/admin/jobs/translations'
     | '/admin/jobs/user-sync'
     | '/focus/following/releases'
     | '/focus/mine/releases'
@@ -649,7 +636,6 @@ export interface FileRouteTypes {
     | '/admin/jobs/llm'
     | '/admin/jobs/scheduled'
     | '/admin/jobs/subscriptions'
-    | '/admin/jobs/translations'
     | '/admin/jobs/user-sync'
     | '/focus/following/releases'
     | '/focus/mine/releases'
@@ -889,13 +875,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AdminJobsUserSyncRouteImport
       parentRoute: typeof AdminJobsRouteRoute
     }
-    '/admin/jobs/translations': {
-      id: '/admin/jobs/translations'
-      path: '/translations'
-      fullPath: '/admin/jobs/translations'
-      preLoaderRoute: typeof AdminJobsTranslationsRouteImport
-      parentRoute: typeof AdminJobsRouteRoute
-    }
     '/admin/jobs/subscriptions': {
       id: '/admin/jobs/subscriptions'
       path: '/subscriptions'
@@ -1097,7 +1076,6 @@ interface AdminJobsRouteRouteChildren {
   AdminJobsLlmRoute: typeof AdminJobsLlmRoute
   AdminJobsScheduledRoute: typeof AdminJobsScheduledRoute
   AdminJobsSubscriptionsRoute: typeof AdminJobsSubscriptionsRouteWithChildren
-  AdminJobsTranslationsRoute: typeof AdminJobsTranslationsRoute
   AdminJobsUserSyncRoute: typeof AdminJobsUserSyncRoute
   AdminJobsIndexRoute: typeof AdminJobsIndexRoute
   AdminJobsTasksTaskIdRouteRoute: typeof AdminJobsTasksTaskIdRouteRouteWithChildren
@@ -1108,7 +1086,6 @@ const AdminJobsRouteRouteChildren: AdminJobsRouteRouteChildren = {
   AdminJobsLlmRoute: AdminJobsLlmRoute,
   AdminJobsScheduledRoute: AdminJobsScheduledRoute,
   AdminJobsSubscriptionsRoute: AdminJobsSubscriptionsRouteWithChildren,
-  AdminJobsTranslationsRoute: AdminJobsTranslationsRoute,
   AdminJobsUserSyncRoute: AdminJobsUserSyncRoute,
   AdminJobsIndexRoute: AdminJobsIndexRoute,
   AdminJobsTasksTaskIdRouteRoute: AdminJobsTasksTaskIdRouteRouteWithChildren,

@@ -331,7 +331,7 @@ export const Default: Story = {
 			canvas.getByRole("link", { name: "打开 OctoRill 首页" }),
 		).toHaveAttribute("href", "/");
 		await expect(
-			canvas.getByText("GitHub 动态 · 中文翻译 · 日报与 Inbox"),
+			canvas.getByText("GitHub 动态 · 中文润色 · 日报与 Inbox"),
 		).toBeVisible();
 		await expect(canvas.getByRole("group", { name: "主题模式" })).toBeVisible();
 		await expect(canvas.queryByText(/Logged in as/)).not.toBeInTheDocument();
@@ -673,7 +673,7 @@ export const EvidenceTabletInline: Story = {
 	play: async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
 		await expect(
-			canvas.getByText("GitHub 动态 · 中文翻译 · 日报与 Inbox"),
+			canvas.getByText("GitHub 动态 · 中文润色 · 日报与 Inbox"),
 		).toBeVisible();
 		expectTabletInlineLayout({
 			mainRow: canvasElement.querySelector<HTMLElement>(

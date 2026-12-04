@@ -16,7 +16,6 @@ import {
 	ADMIN_JOBS_SCHEDULED_PATH,
 	ADMIN_JOBS_SUBSCRIPTIONS_PATH,
 	ADMIN_JOBS_USER_SYNC_PATH,
-	ADMIN_JOBS_TRANSLATIONS_PATH,
 } from "@/admin/jobsRouteState";
 import { AdminJobs } from "@/pages/AdminJobs";
 import { AdminJobsStartupSkeleton, AppBoot } from "@/pages/AppBoot";
@@ -27,35 +26,17 @@ function buildAdminJobsCanonicalSearch(
 	routeState: AdminJobsRouteState,
 ): AdminJobsSearchInput {
 	if (routeState.taskDrawerRoute) {
-		if (routeState.drawerFromTab === "translations") {
-			return {
-				from: "translations",
-				view: routeState.translationView,
-			};
-		}
 		if (routeState.drawerFromTab) {
 			return {
 				from: routeState.drawerFromTab,
-				view: undefined,
 			};
 		}
-		return {
-			from: undefined,
-			view: undefined,
-		};
-	}
-
-	if (routeState.primaryTab === "translations") {
-		return {
-			from: undefined,
-			view: routeState.translationView,
-		};
+		return { from: undefined };
 	}
 
 	if (routeState.primaryTab === "llm") {
 		return {
 			from: undefined,
-			view: undefined,
 			...llmCallRouteFiltersToSearch(
 				routeState.llmCallFilters ?? parseLlmCallRouteFilters({}),
 			),
@@ -65,22 +46,17 @@ function buildAdminJobsCanonicalSearch(
 	if (routeState.aiRecordDetailRoute) {
 		return {
 			from: undefined,
-			view: undefined,
 			ai_attempt: routeState.aiRecordDetailRoute.attemptId ?? undefined,
 			ai_llm: routeState.aiRecordDetailRoute.llmCallId ?? undefined,
 		};
 	}
 
-	return {
-		from: undefined,
-		view: undefined,
-	};
+	return { from: undefined };
 }
 
 function sameSearch(left: AdminJobsSearchInput, right: AdminJobsSearchInput) {
 	return (
 		(left.from ?? undefined) === (right.from ?? undefined) &&
-		(left.view ?? undefined) === (right.view ?? undefined) &&
 		(left.llm_status ?? undefined) === (right.llm_status ?? undefined) &&
 		(left.llm_model ?? undefined) === (right.llm_model ?? undefined) &&
 		(left.llm_source ?? undefined) === (right.llm_source ?? undefined) &&
@@ -162,18 +138,13 @@ export function AdminJobsRoutePage(props: {
 		if (sameSearch(search, canonicalSearch)) return;
 		const canonicalUrl = buildAdminJobsRouteUrl({
 			...routeState,
-			translationView:
-				canonicalSearch.view === "history"
-					? "history"
-					: routeState.translationView,
 			drawerFromTab:
 				canonicalSearch.from === undefined
 					? routeState.drawerFromTab
 					: canonicalSearch.from === "realtime" ||
 							canonicalSearch.from === "scheduled" ||
 							canonicalSearch.from === "user_sync" ||
-							canonicalSearch.from === "llm" ||
-							canonicalSearch.from === "translations"
+							canonicalSearch.from === "llm"
 						? canonicalSearch.from
 						: routeState.drawerFromTab,
 		});
@@ -217,6 +188,5 @@ export const ADMIN_JOBS_ROUTE_PATHS = {
 	user_sync: ADMIN_JOBS_USER_SYNC_PATH,
 	subscriptions: ADMIN_JOBS_SUBSCRIPTIONS_PATH,
 	llm: ADMIN_JOBS_LLM_PATH,
-	translations: ADMIN_JOBS_TRANSLATIONS_PATH,
 	ai_records: ADMIN_JOBS_AI_RECORDS_PATH,
 } as const;

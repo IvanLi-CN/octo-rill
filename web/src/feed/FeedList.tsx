@@ -21,14 +21,11 @@ export type FeedCardListProps = {
 	currentViewer?: FeedViewer | null;
 	sourceTab?: DashboardTab | null;
 	currentScope?: DashboardScope | null;
-	translationInFlightKeys: Set<string>;
-	translationAutoRetryingKeys: Set<string>;
 	smartInFlightKeys: Set<string>;
 	smartAutoRetryingKeys: Set<string>;
 	registerItemRef: (item: FeedItem) => (el: HTMLElement | null) => void;
 	selectedLaneByKey: Record<string, FeedLane>;
 	onSelectLane: (item: FeedItem, lane: FeedLane) => void;
-	onTranslateNow: (item: FeedItem) => void;
 	onSmartNow: (item: FeedItem) => void;
 	reactionBusyKeys: Set<string>;
 	reactionErrorByKey: Record<string, string>;
@@ -42,14 +39,11 @@ export function FeedItems(props: FeedCardListProps) {
 		currentViewer,
 		sourceTab = null,
 		currentScope = null,
-		translationInFlightKeys,
-		translationAutoRetryingKeys,
 		smartInFlightKeys,
 		smartAutoRetryingKeys,
 		registerItemRef,
 		selectedLaneByKey,
 		onSelectLane,
-		onTranslateNow,
 		onSmartNow,
 		reactionBusyKeys,
 		reactionErrorByKey,
@@ -60,8 +54,6 @@ export function FeedItems(props: FeedCardListProps) {
 	return items.map((item) => {
 		const key = keyOf(item);
 		const activeLane = selectedLaneByKey[key] ?? "original";
-		const isTranslating = translationInFlightKeys.has(key);
-		const isTranslationAutoRetrying = translationAutoRetryingKeys.has(key);
 		const isSmartGenerating = smartInFlightKeys.has(key);
 		const isSmartAutoRetrying = smartAutoRetryingKeys.has(key);
 		const isReactionBusy = reactionBusyKeys.has(key);
@@ -79,15 +71,12 @@ export function FeedItems(props: FeedCardListProps) {
 					sourceTab={sourceTab}
 					currentScope={currentScope}
 					activeLane={activeLane}
-					isTranslating={isTranslating}
-					isTranslationAutoRetrying={isTranslationAutoRetrying}
 					isSmartGenerating={isSmartGenerating}
 					isSmartAutoRetrying={isSmartAutoRetrying}
 					isReactionBusy={isReactionBusy}
 					reactionError={reactionError}
 					isFresh={freshKeys.has(key)}
 					onSelectLane={(lane) => onSelectLane(item, lane)}
-					onTranslateNow={() => onTranslateNow(item)}
 					onSmartNow={() => onSmartNow(item)}
 					onToggleReaction={(content) => onToggleReaction(item, content)}
 				/>
@@ -113,8 +102,6 @@ export function FeedList(
 		loadingInitial,
 		loadingMore,
 		hasMore,
-		translationInFlightKeys,
-		translationAutoRetryingKeys,
 		smartInFlightKeys,
 		smartAutoRetryingKeys,
 		registerItemRef,
@@ -182,8 +169,6 @@ export function FeedList(
 			<FeedItems
 				items={items}
 				currentViewer={currentViewer}
-				translationInFlightKeys={translationInFlightKeys}
-				translationAutoRetryingKeys={translationAutoRetryingKeys}
 				smartInFlightKeys={smartInFlightKeys}
 				smartAutoRetryingKeys={smartAutoRetryingKeys}
 				registerItemRef={registerItemRef}

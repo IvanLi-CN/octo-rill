@@ -31,25 +31,26 @@ export function resolvePreferredLaneForItem(
 	if (!isLaneCapableFeedItem(item)) {
 		return "original";
 	}
-	const lane = preferredLane === "translated" ? "smart" : preferredLane;
 	if (item.smart?.status === "insufficient") {
 		return "smart";
 	}
-	if (lane === "smart" && item.smart?.status === "disabled") {
+	if (preferredLane === "smart" && item.smart?.status === "disabled") {
 		return "original";
 	}
-	return lane;
+	return preferredLane;
 }
 
 export function resolveDisplayLaneForFeed(
 	items: FeedItem[],
 	preferredLane: FeedLane,
 ): FeedLane {
-	const lane = preferredLane === "translated" ? "smart" : preferredLane;
-	if (lane === "original" || items.length === 0) {
-		return lane;
+	if (preferredLane === "original" || items.length === 0) {
+		return preferredLane;
 	}
-	return items.some((item) => resolvePreferredLaneForItem(item, lane) === lane)
-		? lane
+	return items.some(
+		(item) =>
+			resolvePreferredLaneForItem(item, preferredLane) === preferredLane,
+	)
+		? preferredLane
 		: "original";
 }

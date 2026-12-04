@@ -112,7 +112,6 @@ const OVERVIEW_SKELETON_KEYS = [
 	"metric-total",
 ] as const;
 const LANE_SKELETON_KEYS = [
-	"lane-translate",
 	"lane-sync",
 	"lane-brief",
 	"lane-operations",

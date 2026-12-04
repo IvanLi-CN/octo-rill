@@ -176,7 +176,6 @@ mod tests {
             "job_task_events",
             "search_documents",
             "content_work_items",
-            "translation_work_items",
             "briefs",
         ] {
             assert!(source.contains(table));

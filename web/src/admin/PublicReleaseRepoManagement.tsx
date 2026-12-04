@@ -312,7 +312,6 @@ export function PublicReleaseRepoManagement() {
 													<TableCell className="text-right text-sm">
 														<p>{formatCount(item.release_count)} releases</p>
 														<p className="text-muted-foreground">
-															翻译 {formatCount(item.translated_ready_count)} /
 															润色 {formatCount(item.polished_ready_count)}
 														</p>
 													</TableCell>

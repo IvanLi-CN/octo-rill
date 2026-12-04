@@ -3,13 +3,13 @@
 ## 当前状态
 
 - Lifecycle: superseded
-- Implementation: 重新设计（release-translation-input-budget-runtime）
+- Implementation: 重新设计（postgres-content-processing）
 - Created: 2026-03-27
 - Last: 2026-04-13
-- Summary: 已由 release-translation-input-budget-runtime 接替；historical worker-only contract superseded by release-translation-input-budget-runtime translation runtime settings
+- Summary: 已由 postgres-content-processing 接替；historical worker-only contract superseded by PostgreSQL global content-processing runtime settings
 - Spec: [SPEC.md](./SPEC.md)
 - History: [HISTORY.md](./HISTORY.md)
-- Superseded by: [../release-translation-input-budget-runtime/SPEC.md](../release-translation-input-budget-runtime/SPEC.md)
+- Superseded by: [../postgres-content-processing/SPEC.md](../postgres-content-processing/SPEC.md)
 
 ## 当前实现说明
 

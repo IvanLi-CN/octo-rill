@@ -30,12 +30,6 @@ function releaseItem(id: string, repoFullName: string) {
 		html_url: `https://github.com/${repoFullName}/releases/tag/v1.0.0`,
 		unread: null,
 		actor: null,
-		translated: {
-			lang: "zh-CN",
-			status: "missing",
-			title: null,
-			summary: null,
-		},
 		smart: { lang: "zh-CN", status: "missing", title: null, summary: null },
 		reactions: null,
 	};

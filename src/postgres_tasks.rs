@@ -1418,7 +1418,6 @@ impl TaskExecutor for ReleasesExecutor {
                 "releases": 0,
                 "repositories": 0,
                 "user_id": user_id,
-                "translations_enqueued": 0,
                 "failed_count": 0,
                 "deferred_count": 0,
                 "failure_ratio": 0.0,
@@ -1611,7 +1610,7 @@ impl TaskExecutor for ReleasesExecutor {
                 summary.deferred_count
             );
         }
-        let translations_enqueued = self.admit_release_translations(&new_release_ids).await;
+        self.admit_release_polish(&new_release_ids).await;
         let release_freshness_assessment = freshness
             .map(|policy| policy.snapshot())
             .map(serde_json::to_value)
@@ -1627,7 +1626,6 @@ impl TaskExecutor for ReleasesExecutor {
             "user_id": user_id,
             "failed_repositories": failed,
             "deferred_repositories": deferred,
-            "translations_enqueued": translations_enqueued,
             "failed_count": summary.failed_count,
             "deferred_count": summary.deferred_count,
             "failure_ratio": summary.failure_ratio,
@@ -1645,39 +1643,26 @@ impl TaskExecutor for ReleasesExecutor {
 }
 
 impl ReleasesExecutor {
-    /// Admit this sync's newly inserted Releases to the global content pipeline.
+    /// Admit this sync's newly inserted Releases to the polishing pipeline.
     ///
-    /// The lane no longer writes per-user `translation_work_items`,
-    /// `translation_requests` or `translation.generate` tasks: Release detail
-    /// translation goes through global admission and Release polishing through
-    /// its own admission, so the global worker owns every attempt and
-    /// projection (REQ-PGCP-006).
-    ///
-    /// Returns how many Releases got new global translation work: a Release
-    /// without translatable content, an already-admitted identity or a satisfied
-    /// projection counts zero. The sync already committed its repository writes,
-    /// so a failure here is reported and swallowed: the Releases stay stored and
-    /// the next sync or an explicit request re-admits them. Without a configured
-    /// AI provider the lane admits nothing.
-    async fn admit_release_translations(&self, new_release_ids: &[i64]) -> usize {
+    /// The global content worker owns every attempt and projection. The sync
+    /// already committed its repository writes, so a failure here is reported
+    /// and swallowed: the Releases stay stored and the next sync re-admits them.
+    /// Without a configured AI provider the lane admits nothing.
+    async fn admit_release_polish(&self, new_release_ids: &[i64]) {
+        if new_release_ids.is_empty() {
+            return;
+        }
         let Some(ai) = self.ai.as_ref() else {
-            return 0;
+            return;
         };
-        let admitted = crate::postgres_translate::admit_release_detail_translations(
+        if let Err(error) = crate::postgres_content::admit_release_polish(
             &self.pool,
             new_release_ids,
             ai.model.as_str(),
-            "sync.releases.auto_translate",
+            true,
         )
-        .await;
-        if !new_release_ids.is_empty()
-            && let Err(error) = crate::postgres_content::admit_release_polish(
-                &self.pool,
-                new_release_ids,
-                ai.model.as_str(),
-                true,
-            )
-            .await
+        .await
         {
             warn!(
                 event = "content.polish.enqueue",
@@ -1686,7 +1671,6 @@ impl ReleasesExecutor {
                 "global polishing admission failed"
             );
         }
-        admitted
     }
 }
 

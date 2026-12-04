@@ -61,12 +61,10 @@ import type {
 	SmartItem,
 	ReactionContent,
 	ReleaseReactions,
-	TranslatedItem,
 	ToggleReleaseReactionResponse,
 } from "@/feed/types";
 import { isLaneCapableFeedItem, isReleaseFeedItem } from "@/feed/types";
 import { useAutoSmart } from "@/feed/useAutoSmart";
-import { useAutoTranslate } from "@/feed/useAutoTranslate";
 import { type FeedRequestType, useFeed } from "@/feed/useFeed";
 import { useDashboardReadableSections } from "@/feed/useDashboardReadableSections";
 import { InboxList } from "@/inbox/InboxList";
@@ -1791,20 +1789,6 @@ export function Dashboard(props: {
 		scope,
 		enabled: !readableSectionsActive,
 	});
-	const applyTranslationToActive = useCallback(
-		(item: Pick<FeedItem, "kind" | "id">, translated: TranslatedItem) => {
-			if (readableSectionsActive) {
-				readableSections.applyTranslation(item, translated);
-			} else {
-				feed.applyTranslation(item, translated);
-			}
-		},
-		[
-			feed.applyTranslation,
-			readableSectionsActive,
-			readableSections.applyTranslation,
-		],
-	);
 	const applySmartToActive = useCallback(
 		(item: Pick<FeedItem, "kind" | "id">, smart: SmartItem) => {
 			if (readableSectionsActive) readableSections.applySmart(item, smart);
@@ -2228,20 +2212,18 @@ export function Dashboard(props: {
 	const notifyFeedLaneError = useCallback(
 		(
 			item: FeedItem,
-			lane: Extract<FeedLane, "translated" | "smart">,
 			error: unknown,
 			retry: (item: FeedItem) => Promise<unknown>,
 		) => {
-			const isSmart = lane === "smart";
 			const key = feedItemKey(item);
 			let toastId = "";
 			toastId = notifyGlobalError(
-				isSmart ? "润色触发失败" : "翻译触发失败",
+				"润色触发失败",
 				error,
-				isSmart ? "润色触发失败，请稍后重试。" : "翻译触发失败，请稍后重试。",
+				"润色触发失败，请稍后重试。",
 				{
-					dedupeKey: `dashboard-feed:${lane}:${key}`,
-					actionLabel: isSmart ? "重试润色" : "重试翻译",
+					dedupeKey: `dashboard-feed:smart:${key}`,
+					actionLabel: "重试润色",
 					onAction: async () => {
 						const currentItem = feedItemsRef.current.find(
 							(feedItem) => feedItemKey(feedItem) === key,
@@ -2254,7 +2236,7 @@ export function Dashboard(props: {
 							await retry(currentItem);
 							dismissToast(toastId);
 						} catch (nextError) {
-							notifyFeedLaneError(currentItem, lane, nextError, retry);
+							notifyFeedLaneError(currentItem, nextError, retry);
 						}
 					},
 					secondaryActionLabel: "定位到卡片",
@@ -3120,16 +3102,6 @@ export function Dashboard(props: {
 	);
 
 	const {
-		register: registerTranslate,
-		retryLoadedErrors: retryLoadedTranslations,
-		translateNow,
-		inFlightKeys: translationInFlightKeys,
-		autoRetryingKeys: translationAutoRetryingKeys,
-	} = useAutoTranslate({
-		enabled: false,
-		onTranslated: applyTranslationToActive,
-	});
-	const {
 		prime: primeSmart,
 		register: registerSmart,
 		retryLoadedErrors: retryLoadedSmart,
@@ -3324,13 +3296,6 @@ export function Dashboard(props: {
 		if (feed.loadingInitial || feed.items.length === 0) {
 			return;
 		}
-		void retryLoadedTranslations(feed.items).catch((error) => {
-			notifyGlobalError(
-				"翻译自动补救失败",
-				error,
-				"翻译自动补救失败，请稍后手动重试。",
-			);
-		});
 		void retryLoadedSmart(feed.items).catch((error) => {
 			notifyGlobalError(
 				"润色自动补救失败",
@@ -3343,7 +3308,6 @@ export function Dashboard(props: {
 		feed.loadingInitial,
 		notifyGlobalError,
 		retryLoadedSmart,
-		retryLoadedTranslations,
 		tab,
 	]);
 
@@ -3817,18 +3781,10 @@ export function Dashboard(props: {
 		};
 	}, []);
 
-	const onTranslateNow = useCallback(
-		(item: FeedItem) => {
-			void translateNow(item).catch((error) => {
-				notifyFeedLaneError(item, "translated", error, translateNow);
-			});
-		},
-		[notifyFeedLaneError, translateNow],
-	);
 	const onSmartNow = useCallback(
 		(item: FeedItem) => {
 			void smartNow(item).catch((error) => {
-				notifyFeedLaneError(item, "smart", error, smartNow);
+				notifyFeedLaneError(item, error, smartNow);
 			});
 		},
 		[notifyFeedLaneError, smartNow],
@@ -3839,27 +3795,17 @@ export function Dashboard(props: {
 				return;
 			}
 			if (
-				lane === "translated" &&
-				(item.translated?.status === "missing" ||
-					(item.translated?.status === "error" &&
-						item.translated?.auto_translate !== false))
-			) {
-				void translateNow(item).catch((error) => {
-					notifyFeedLaneError(item, "translated", error, translateNow);
-				});
-			}
-			if (
 				lane === "smart" &&
 				(item.smart?.status === "missing" ||
 					(item.smart?.status === "error" &&
 						item.smart?.auto_translate !== false))
 			) {
 				void smartNow(item).catch((error) => {
-					notifyFeedLaneError(item, "smart", error, smartNow);
+					notifyFeedLaneError(item, error, smartNow);
 				});
 			}
 		},
-		[notifyFeedLaneError, smartNow, translateNow],
+		[notifyFeedLaneError, smartNow],
 	);
 	const onSelectLane = useCallback(
 		(item: FeedItem, lane: FeedLane) => {
@@ -3878,10 +3824,9 @@ export function Dashboard(props: {
 			if (!isLaneCapableFeedItem(item)) {
 				return;
 			}
-			registerTranslate(item)(element);
 			registerSmart(item)(element);
 		},
-		[registerSmart, registerTranslate],
+		[registerSmart],
 	);
 	const openPatDialog = useCallback(
 		(
@@ -4187,10 +4132,7 @@ export function Dashboard(props: {
 	}, [accessSyncLifecycle]);
 	const syncingAll = busy === SYNC_ALL_LABEL || accessSyncRunning;
 	const aiDisabledHint = useMemo(() => {
-		const any = activeFeedItems.find(
-			(it) =>
-				it.translated?.status === "disabled" || it.smart?.status === "disabled",
-		);
+		const any = activeFeedItems.find((it) => it.smart?.status === "disabled");
 		return Boolean(any);
 	}, [activeFeedItems]);
 
@@ -4543,8 +4485,6 @@ export function Dashboard(props: {
 							},
 							sourceTab: mode,
 							currentScope: null,
-							translationInFlightKeys,
-							translationAutoRetryingKeys,
 							smartInFlightKeys,
 							smartAutoRetryingKeys,
 							registerItemRef: registerFeedItem,
@@ -4560,7 +4500,6 @@ export function Dashboard(props: {
 								]),
 							),
 							onSelectLane,
-							onTranslateNow,
 							onSmartNow,
 							reactionBusyKeys,
 							reactionErrorByKey,
@@ -4591,8 +4530,6 @@ export function Dashboard(props: {
 						loadingInitial={feed.loadingInitial}
 						loadingMore={feed.loadingMore}
 						hasMore={feed.hasMore}
-						translationInFlightKeys={translationInFlightKeys}
-						translationAutoRetryingKeys={translationAutoRetryingKeys}
 						smartInFlightKeys={smartInFlightKeys}
 						smartAutoRetryingKeys={smartAutoRetryingKeys}
 						registerItemRef={registerFeedItem}
@@ -4610,7 +4547,6 @@ export function Dashboard(props: {
 							]),
 						)}
 						onSelectLane={onSelectLane}
-						onTranslateNow={onTranslateNow}
 						onSmartNow={onSmartNow}
 						reactionBusyKeys={reactionBusyKeys}
 						reactionErrorByKey={reactionErrorByKey}

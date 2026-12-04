@@ -7,9 +7,20 @@ description: 使用 API Key 调用 OctoRill 用户态业务接口。
 
 API Key 用于让外部程序调用 OctoRill 的用户态业务接口，例如读取 feed、Release、通知、日报，或触发同步、润色与 reaction 刷新。它和网页登录态绑定到同一个用户数据范围，不提供管理员接口、登录接口或 API Key 管理接口本身。
 
-> 翻译能力已退役：阶段 A 翻译端点返回 `410`，`translated` 为 `null`；阶段 B 删除字段与端点。润色继续使用通用内容请求接口。
+> 翻译已完全退役（阶段 B）：`translated` 字段、`content=translated`、仅翻译旧端点、搜索翻译 lane、管理端翻译端点与翻译专属任务类型均已删除（共享润色执行器 `translation.generate` 保留）。阶段 A 的 `null` / `410` 兼容不再保留。润色继续使用通用内容请求接口。
 
 如果只需要展示公开 GitHub 仓库 Releases，不需要登录用户数据，请使用 [公开 Release 接入](/public-releases)。
+
+## 阶段 B 破坏性变更
+
+本版本是 forward-only 的破坏性变更，不提供回滚，也不保留阶段 A 的空值兼容：
+
+- `FeedItem`、`ReleaseDetailResponse` 与公开 Release 响应不再返回 `translated` 成员；没有恒为 `null` 的替代字段。
+- 公开 hydration 的 `content` 只接受 `polished`；列表/详情接口接受 `original`、`polished`、`all`。`content=translated` 已移除。
+- 仅翻译的旧快捷端点（`/api/translate/release*`、`/api/translate/notification*` 等）路由已删除，调用返回 `404`。
+- 通用内容接口只接受 `release_smart`、`announcement_smart`、`notification_smart`；其它 kind（含已退役翻译 kind）返回 `400 unsupported_content_kind`。
+- 搜索不再匹配翻译文本，也不返回 `translated` lane；原文与润色命中保持可用。
+- 管理端翻译端点（`/api/admin/jobs/translations/*`）、翻译专属任务类型与翻译 worker board 已删除；共享润色执行器 `translation.generate` 保留。
 
 ## 创建与使用
 
@@ -56,8 +67,9 @@ API Key 管理接口只能用网页登录态调用，不能用 API Key 调用：
 | 读取 | `GET /api/starred`、`GET /api/releases`、`GET /api/releases/{release_id}/detail`、`GET /api/repos/{owner}/{repo}/releases/tag/{tag}/detail`、`GET /api/notifications`、`GET /api/briefs`、`GET /api/briefs/{brief_id}`、`GET /api/feed`、`GET /api/dashboard/updates` |
 | Reaction | `POST /api/feed/reactions/refresh`、`POST /api/release/reactions/toggle` |
 | 同步与日报生成 | `POST /api/sync/starred`、`POST /api/sync/releases`、`POST /api/sync/notifications`、`POST /api/sync/all`、`POST /api/briefs/generate`、`GET /api/tasks/{task_id}/events` |
-| 内容处理（润色） | `POST /api/translate/requests`、`GET /api/translate/requests/{request_id}`、`GET /api/translate/requests/{request_id}/stream`、`POST /api/translate/results` |
-| 旧版翻译快捷接口（阶段 A 返回 `410`） | `POST /api/translate/release`、`POST /api/translate/releases/batch`、`POST /api/translate/releases/batch/stream`、`POST /api/translate/release/detail`、`POST /api/translate/release/detail/batch`、`POST /api/translate/notification`、`POST /api/translate/notifications/batch` |
+| 内容处理（仅润色） | `POST /api/translate/requests`、`GET /api/translate/requests/{request_id}`、`GET /api/translate/requests/{request_id}/stream`、`POST /api/translate/results` |
+
+仅翻译的旧快捷端点（`/api/translate/release*`、`/api/translate/notification*` 等）路由已删除，不再属于可调用接口；调用返回 `404`。
 
 这些接口不属于 API Key 可调用范围：`/api/me*`、`/api/reaction-token*`、`/api/auth*`、`/api/admin*`、`/auth*`。
 
@@ -133,7 +145,6 @@ Query：
 | `html_url` | string? | GitHub 页面。 |
 | `unread` | integer? | 通知未读标记。 |
 | `actor` | `FeedActor`? | 事件 actor。 |
-| `translated` | `null` | 中文翻译已退役；阶段 A 恒为 `null`，阶段 B 删除。 |
 | `smart` | `SmartItem`? | 阅读润色状态。 |
 | `reactions` | `ReleaseReactions`? | Release reaction 缓存。 |
 
@@ -157,7 +168,7 @@ Query：
 | --- | --- |
 | `StarredRepoItem` | `repo_id`、`full_name`、`description`、`html_url`、`stargazed_at`、`is_private` |
 | `ReleaseItem` | `full_name`、`tag_name`、`name`、`published_at`、`html_url`、`is_prerelease`、`is_draft` |
-| `ReleaseDetailResponse` | `release_id`、`repo_full_name`、`repo_visual`、`tag_name`、`previous_tag_name`、`name`、`body`、`html_url`、`published_at`、`is_prerelease`、`is_draft`、`translated`、`smart` |
+| `ReleaseDetailResponse` | `release_id`、`repo_full_name`、`repo_visual`、`tag_name`、`previous_tag_name`、`name`、`body`、`html_url`、`published_at`、`is_prerelease`、`is_draft`、`smart` |
 | `NotificationItem` | `thread_id`、`repo_full_name`、`subject_title`、`subject_type`、`reason`、`updated_at`、`unread`、`html_url` |
 | `BriefSummaryItem` | `id`、`date`、`window_start`、`window_end`、`effective_time_zone`、`effective_local_boundary`、`release_count`、`release_ids`、`preview_markdown`、`covers_repo_stars`、`covers_followers`、`created_at`、`updated_at` |
 | `BriefDetailItem` | `BriefSummaryItem` 的全部字段，加 `content_markdown` |
@@ -260,9 +271,9 @@ Query：
 
 任务 SSE 可通过 `GET /api/tasks/{task_id}/events` 读取。这个接口同样支持 API Key；配合 `POST /api/translate/requests` 的 `mode=async` 返回的 `task_id` 使用。
 
-## 内容处理接口（翻译已退役）
+## 内容处理接口（仅润色）
 
-翻译接口已退役。通用内容处理接口继续服务润色；翻译 kind 与旧版翻译快捷接口在阶段 A 返回 `410`。
+通用内容处理接口只服务润色。翻译 kind 已删除，请求只接受 `release_smart`、`announcement_smart`、`notification_smart`；仅翻译的旧快捷接口路由已删除。
 
 `POST /api/translate/requests`
 
@@ -274,14 +285,14 @@ Body：
 | `item` | `TranslationRequestItemInput`? | 单个请求。 |
 | `items` | `TranslationRequestItemInput[]`? | 批量请求，仅支持 `mode=async`。 |
 
-`item` 与 `items` 互斥。`kind` 只支持 `release_smart`、`announcement_smart`、`notification_smart`；翻译 kind 已退役；`target_lang` 只支持 `zh-CN`。
+`item` 与 `items` 互斥。`kind` 只支持 `release_smart`、`announcement_smart`、`notification_smart`；其它 kind 返回 `400 unsupported_content_kind`；`target_lang` 只支持 `zh-CN`。
 
 `TranslationRequestItemInput`：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `producer_ref` | string | 调用方自定义引用。 |
-| `kind` | string | 内容处理类型；翻译 kind 已退役。 |
+| `kind` | string | 内容处理类型；只支持润色 kind。 |
 | `variant` | string | 调用方变体标识。 |
 | `entity_id` | string | Release id、notification thread id 或公告 discussion key。 |
 | `target_lang` | string | `zh-CN`。 |
@@ -313,7 +324,7 @@ Body：
 
 `PublicTranslationResultItem` 字段：`producer_ref`、`entity_id`、`kind`、`variant`、`status`、`title_zh`、`summary_md`、`body_md`、`error`、`work_item_id`、`batch_id`、`error_code`、`error_summary`、`error_detail`。
 
-旧版翻译快捷接口在阶段 A 一律返回 `410` 与 `{"code":"translation_retired"}`，不再返回 `TranslateResponse` 或 `TranslateBatchResponse`；阶段 B 移除路由。
+仅翻译的旧快捷接口已删除路由，调用返回 `404`，不再返回 `TranslateResponse` 或 `TranslateBatchResponse`。
 
 ## 通用字段
 
@@ -325,7 +336,7 @@ Body：
 | `open_graph_image_url` | string? |
 | `uses_custom_open_graph_image` | boolean |
 
-`SmartItem`（`translated` 在阶段 A 恒为 `null`，不存在 `TranslatedItem` 返回）：
+`SmartItem`（唯一的润色阅读结果；不存在 `translated` 或 `TranslatedItem` 返回）：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |

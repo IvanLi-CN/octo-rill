@@ -7,9 +7,8 @@ that the feed, dashboard sections, release/announcement detail, and public
 content endpoints serve the projection payloads instead of `ai_translations`.
 
 Also covers the legacy switch (`mode = 'legacy'` serves the `ai_translations`
-payloads again and switching back to global restores the projections), the
-source-hash mismatch fallback (`active_work_item_id` retained projection), and
-rows without any projection staying `missing`.
+payloads again and switching back to global restores the projections) and rows
+without any projection staying `missing`.
 """
 import argparse
 import base64
@@ -34,9 +33,7 @@ NOW = '2026-03-01T00:00:00Z'
 # Hash helpers. These mirror the Rust implementations exactly:
 #   * content_identity_upgrade::identity_id_for
 #   * content_processing::source_hash_for_item
-#   * api::global_release_source_hash / global_announcement_source_hash
-#   * api::release_feed_translation_source_hash (v=5)
-#   * api::release_detail_source_hash / announcement_detail_source_hash (v=1)
+#   * api::global_announcement_source_hash
 # ---------------------------------------------------------------------------
 
 
@@ -88,21 +85,6 @@ def global_source_hash_from_fields(kind, variant, entity_id, metadata, title, bo
     return source_hash_for_item(kind, variant, entity_id, blocks, target_slots)
 
 
-def global_release_hash(
-    release_id, repo_full_name, tag_name, name, body, kind, variant, repo_identity=None
-):
-    title = (name or '').strip() or tag_name
-    identity = repo_full_name if repo_identity is None else repo_identity
-    return global_source_hash_from_fields(
-        kind,
-        variant,
-        str(release_id),
-        f'{identity}\n{tag_name}',
-        title,
-        None if body is None else body.replace('\r\n', '\n'),
-    )
-
-
 def global_announcement_hash(discussion_key, repo_full_name, number, title, body, kind, variant):
     return global_source_hash_from_fields(
         kind,
@@ -111,43 +93,6 @@ def global_announcement_hash(discussion_key, repo_full_name, number, title, body
         f'{repo_full_name.strip()}\ndiscussion_number={number}',
         title,
         None if body is None else body.replace('\r\n', '\n'),
-    )
-
-
-def feed_body(body):
-    if body is None:
-        return None
-    trimmed = body.replace('\r\n', '\n').strip()
-    if not trimmed:
-        return None
-    return trimmed[:3000]
-
-
-def normalize_body(body):
-    return body.replace('\r\n', '\n')
-
-
-def release_feed_hash(repo_full_name, title, body):
-    return sha256_hex(
-        f'v=5\nkind=release\nrepo={repo_full_name.strip()}\ntitle={title.strip()}\nbody={(body or "").strip()}\n'
-    )
-
-
-def release_detail_hash(repo_full_name, title, body):
-    return sha256_hex(
-        f'v=1\nkind=release_detail\nrepo={repo_full_name.strip()}\ntitle={title.strip()}\nbody={normalize_body(body).strip()}\n'
-    )
-
-
-def announcement_feed_hash(repo_full_name, number, title, body):
-    return sha256_hex(
-        f'v=1\nkind=announcement\nrepo={repo_full_name.strip().lower()}\ndiscussion_number={number}\ntitle={title.strip()}\nbody={(body or "").strip()}\n'
-    )
-
-
-def announcement_detail_hash(repo_full_name, number, title, body):
-    return sha256_hex(
-        f'v=1\nkind=announcement_detail\nrepo={repo_full_name.strip().lower()}\ndiscussion_number={number}\ntitle={title.strip()}\nbody={normalize_body(body).strip()}\n'
     )
 
 
@@ -180,22 +125,11 @@ RELEASES = {
     4004: {
         'tag': 'v4.0.4',
         'name': 'Rocket 4.0.4',
-        'body': '- untranslated release',
+        'body': '- plain release',
         'published_at': '2026-03-01T08:00:00Z',
     },
-    # Slash tags keep their `/` unescaped in the release URL, so the writer could
-    # not parse the repository name and keyed the projection under
-    # `unknown/<repo_id>` (production: withastro/astro prereleases).
-    4005: {
-        'tag': '@scope/pkg@1.0.0-beta.0',
-        'name': '@scope/pkg@1.0.0-beta.0',
-        'body': '- fixed a thing',
-        'published_at': '2026-03-01T10:00:00Z',
-        'html_url': 'https://github.com/acme/rocket/releases/tag/%40scope/pkg%401.0.0-beta.0',
-        'repo_identity': f'unknown/{REPO_ID}',
-    },
-    # Only an in-flight work item: the read path must expose auto_translate and
-    # must not invent a request id.
+    # No polishing projection: the read path must report the reading as missing
+    # and must not invent a request id.
     4006: {
         'tag': 'v4.0.6',
         'name': 'Rocket 4.0.6',
@@ -435,28 +369,7 @@ def content_rows():
             )
         return identity
 
-    # 4001: feed + detail translations and the public polishing projection.
-    release = RELEASES[4001]
-    add(
-        'release',
-        '4001',
-        'translation',
-        'feed_body',
-        global_release_hash(4001, REPO, release['tag'], release['name'], release['body'],
-                            'release_summary', 'feed_body'),
-        {'title_zh': '摘要 4001', 'body_md': '- 摘要一\n- 摘要二'},
-        'wi-4001-feed',
-    )
-    add(
-        'release',
-        '4001',
-        'translation',
-        'detail',
-        global_release_hash(4001, REPO, release['tag'], release['name'], release['body'],
-                            'release_detail', 'detail'),
-        {'title_zh': '详情 4001', 'body_md': '- 详情一\n- 详情二'},
-        'wi-4001-detail',
-    )
+    # 4001: the public polishing projection served by feed and detail.
     add(
         'release',
         '4001',
@@ -467,105 +380,34 @@ def content_rows():
         'wi-4001-smart',
     )
 
-    # 4002: feed slot only, so the feed translation must come from `feed_body`.
-    release = RELEASES[4002]
-    add(
-        'release',
-        '4002',
-        'translation',
-        'feed_body',
-        global_release_hash(4002, REPO, release['tag'], release['name'], release['body'],
-                            'release_summary', 'feed_body'),
-        {'title_zh': '摘要 4002', 'body_md': '- 仅摘要二'},
-        'wi-4002-feed',
-    )
-
-    # 4003: the detail identity has no current projection; the newest record
-    # keeps `active_work_item_id` on that work item and must be served as the
-    # retained payload.
-    release = RELEASES[4003]
+    # 4003: the current work failed, but a retained projection must keep the
+    # reading readable and downgrade the failed status to ready.
     add(
         'release',
         '4003',
-        'translation',
-        'detail',
-        global_release_hash(4003, REPO, release['tag'], release['name'], release['body'],
-                            'release_detail', 'detail'),
+        'polishing',
+        'smart_public',
+        'polishing-public-4003',
         {},
-        'wi-4003-detail',
+        'wi-4003-failed',
+        work_status='failed',
         current=False,
     )
     add(
         'release',
         '4003',
-        'translation',
-        'detail',
-        'stale-detail-4003',
-        {'title_zh': '旧详情 4003', 'body_md': '- 旧详情一'},
-        'wi-4003-stale',
-        active_work_item_id='wi-4003-detail',
+        'polishing',
+        'smart_public',
+        'polishing-public-4003-retained',
+        {'title_zh': '保留精读 4003', 'summary_md': '保留摘要 4003'},
+        'wi-4003-retained',
+        active_work_item_id='wi-4003-failed',
     )
 
-    # 4005: a release whose tag contains `/`. The writer parsed the release URL,
-    # failed (six path segments), and keyed the projection under
-    # `unknown/<repo_id>`; the live row's visible repository name is
-    # `acme/rocket`, so the read path must use the writer identity or the
-    # payload is unreachable.
-    release = RELEASES[4005]
-    add(
-        'release',
-        '4005',
-        'translation',
-        'summary',
-        global_release_hash(4005, REPO, release['tag'], release['name'], release['body'],
-                            'release_summary', 'summary',
-                            repo_identity=release['repo_identity']),
-        {'title_zh': '斜杠摘要 4005', 'body_md': '- 修复了一个问题'},
-        'wi-4005-summary',
-        active_work_item_id='wi-4005-summary',
-    )
+    # 4002/4004/4006 have no polishing projection: the read surfaces must
+    # report their smart reading as missing.
 
-    # 4006: a queued work item without a published projection. The detail read
-    # shows it as missing with `auto_translate` on.
-    release = RELEASES[4006]
-    add(
-        'release',
-        '4006',
-        'translation',
-        'detail',
-        global_release_hash(4006, REPO, release['tag'], release['name'], release['body'],
-                            'release_detail', 'detail'),
-        {},
-        'wi-4006-detail',
-        work_status='queued',
-        current=False,
-    )
-
-    # 4004 has no identities or projections at all: the feed must report missing.
-
-    # Announcement: feed body, detail, and both polishing variants.
-    add(
-        'announcement',
-        ANNOUNCEMENT_KEY,
-        'translation',
-        'feed_body',
-        global_announcement_hash(ANNOUNCEMENT_KEY, REPO, ANNOUNCEMENT['number'],
-                                 ANNOUNCEMENT['title'], ANNOUNCEMENT['body'],
-                                 'announcement_summary', 'feed_body'),
-        {'title_zh': '公告摘要 77', 'body_md': '公告摘要正文 77'},
-        'wi-ann-77-feed',
-    )
-    add(
-        'announcement',
-        ANNOUNCEMENT_KEY,
-        'translation',
-        'detail',
-        global_announcement_hash(ANNOUNCEMENT_KEY, REPO, ANNOUNCEMENT['number'],
-                                 ANNOUNCEMENT['title'], ANNOUNCEMENT['body'],
-                                 'announcement_detail', 'detail'),
-        {'title_zh': '公告详情 77', 'body_md': '公告详情正文 77'},
-        'wi-ann-77-detail',
-    )
+    # Announcement: both published polishing variants.
     add(
         'announcement',
         ANNOUNCEMENT_KEY,
@@ -577,6 +419,8 @@ def content_rows():
         {'title_zh': '公告卡片 77', 'summary_md': '公告卡片摘要 77'},
         'wi-ann-77-card',
     )
+    # The exact smart identity failed; a retained projection linked through
+    # active_work_item_id must keep the detail readable as ready.
     add(
         'announcement',
         ANNOUNCEMENT_KEY,
@@ -585,8 +429,20 @@ def content_rows():
         global_announcement_hash(ANNOUNCEMENT_KEY, REPO, ANNOUNCEMENT['number'],
                                  ANNOUNCEMENT['title'], ANNOUNCEMENT['body'],
                                  'announcement_smart', 'smart'),
-        {'title_zh': '公告精读 77', 'summary_md': '公告精读摘要 77'},
-        'wi-ann-77-smart',
+        {},
+        'wi-ann-77-smart-failed',
+        work_status='failed',
+        current=False,
+    )
+    add(
+        'announcement',
+        ANNOUNCEMENT_KEY,
+        'polishing',
+        'smart',
+        'retained-ann-77-smart',
+        {'title_zh': '保留公告 77', 'summary_md': '保留公告摘要 77'},
+        'wi-ann-77-smart-retained',
+        active_work_item_id='wi-ann-77-smart-failed',
     )
 
     return work_items, identities, members, projections
@@ -680,7 +536,7 @@ def main():
         OCTORILL_PG_BOOTSTRAP_ONLY='1',
         APP_DEFAULT_TIME_ZONE='UTC',
     )
-    # Legacy hides every translation slot when AI is unconfigured, so the read
+    # Legacy hides every polished reading when AI is unconfigured, so the read
     # assertions need a configured model. Nothing is called: the probe only
     # reads projections and the ai_translations cache.
     env['AI_BASE_URL'] = 'http://127.0.0.1:9/v1/'
@@ -772,82 +628,6 @@ def main():
             url,
         )
         seed_content(sql, url)
-        # One persisted translation request owns release 4001's detail payload.
-        # Releases 4003/4004/4006 have no request row, so their payloads must
-        # omit `request_id`.
-        release_4001 = RELEASES[4001]
-        request_hash = global_release_hash(
-            4001, REPO, release_4001['tag'], release_4001['name'], release_4001['body'],
-            'release_detail', 'detail',
-        )
-        sql(
-            "INSERT INTO public.translation_requests (id, mode, source, request_origin,"
-            " requested_by, scope_user_id, producer_ref, kind, variant, entity_id, target_lang,"
-            " max_wait_ms, source_hash, source_blocks_json, target_slots_json, work_item_id,"
-            " status, result_status, title_zh, summary_md, body_md, created_at, updated_at)"
-            " VALUES ('req-4001-detail','async','postgres','user','seed-user','seed-user',"
-            " 'api.release_detail','release_detail','detail','4001','zh-CN',15000,"
-            f" '{request_hash}','[]','[]',NULL,'completed','ready','详情 4001',"
-            ' $body$- 详情一\n- 详情二$body$,$body$- 详情一\n- 详情二$body$,'
-            f" '{NOW}','{NOW}');",
-            url,
-        )
-
-        # Legacy cache rows used by the second phase of the suite.
-        release = RELEASES[4001]
-        legacy_rows = [
-            (
-                '1',
-                'release',
-                '4001',
-                release_feed_hash(REPO, release['name'], feed_body(release['body'])),
-                '旧摘要 4001',
-                '- 旧摘要一\n- 旧摘要二',
-            ),
-            (
-                '2',
-                'release_detail',
-                '4001',
-                release_detail_hash(REPO, release['name'], release['body']),
-                '旧详情 4001',
-                '- 旧详情一\n- 旧详情二',
-            ),
-            (
-                '3',
-                'announcement_detail',
-                ANNOUNCEMENT_KEY,
-                announcement_detail_hash(
-                    REPO, ANNOUNCEMENT['number'], ANNOUNCEMENT['title'], ANNOUNCEMENT['body']
-                ),
-                '旧公告详情 77',
-                '旧公告详情正文 77',
-            ),
-            (
-                '4',
-                'announcement',
-                ANNOUNCEMENT_KEY,
-                announcement_feed_hash(
-                    REPO,
-                    ANNOUNCEMENT['number'],
-                    ANNOUNCEMENT['title'],
-                    feed_body(ANNOUNCEMENT['body']),
-                ),
-                '旧公告摘要 77',
-                '旧公告摘要正文 77',
-            ),
-        ]
-        sql(
-            "INSERT INTO public.ai_translations (id, user_id, entity_type, entity_id, lang,"
-            " source_hash, status, title, summary, created_at, updated_at) VALUES "
-            + ','.join(
-                "('{0}','seed-user','{1}','{2}','zh-CN','{3}','ready',$${4}$$,$${5}$$,'{6}','{6}')".format(
-                    row[0], row[1], row[2], row[3], row[4], row[5], NOW
-                )
-                for row in legacy_rows
-            ),
-            url,
-        )
-
         # Pre-identity-upgrade projection table; only read while the identity
         # upgrade is incomplete (phase 4 of the assertions below).
         sql(
@@ -855,11 +635,10 @@ def main():
             " canonical_resource_id, pipeline, variant, target_lang, protocol_version,"
             " model_profile, source_hash, work_item_id, active_work_item_id, payload_json,"
             " published_at, updated_at) VALUES"
-            " ('proj-4001-detail','release','4001','translation','detail','zh-CN',"
-            f" '{PROTOCOL_VERSION}','postgres-default',"
-            f" '{global_release_hash(4001, REPO, release['tag'], release['name'], release['body'], 'release_detail', 'detail')}',"
-            " 'wi-4001-detail',NULL,"
-            ' $overlay${"title_zh": "表详情 4001", "body_md": "- 表详情一\\n- 表详情二"}$overlay$,'
+            " ('proj-4001-smart','release','4001','polishing','smart_public','zh-CN',"
+            f" '{PROTOCOL_VERSION}','postgres-default','polishing-public-4001',"
+            " 'wi-4001-smart',NULL,"
+            ' $overlay${"title_zh": "表精读 4001", "summary_md": "表精读摘要 4001"}$overlay$,'
             f" '{NOW}','{NOW}');",
             url,
         )
@@ -928,9 +707,6 @@ def main():
             def release_detail(tag='v4.0.1'):
                 return get(f'/api/repos/{REPO}/releases/tag/{tag}/detail')
 
-            def release_detail_by_id(release_id):
-                return get(f'/api/releases/{release_id}/detail')
-
             def announcement_detail():
                 return get(
                     f'/api/repos/{REPO}/discussions/{ANNOUNCEMENT["number"]}/detail'
@@ -944,111 +720,60 @@ def main():
                 assert code == 200, body
                 return {str(item['release_id']): item for item in body['items']}
 
-            def assert_translated_null(item, label):
-                assert item['translated'] is None, (label, item['translated'])
-
             def assert_global_payloads():
                 items = feed_items()
-                assert_translated_null(items['4001'], 'feed 4001')
                 assert items['4001']['smart']['status'] == 'ready', items['4001']['smart']
                 assert items['4001']['smart']['title'] == '精读 4001', items['4001']['smart']
                 assert items['4001']['smart']['summary'] == '精读摘要 4001', items['4001']['smart']
 
-                assert_translated_null(items['4002'], 'feed 4002')
                 assert items['4002']['smart']['status'] == 'missing', items['4002']
-                assert_translated_null(items['4003'], 'feed 4003')
-                assert_translated_null(items['4004'], 'feed 4004')
-                assert_translated_null(items['4005'], 'feed 4005')
-
-                code, detail = release_detail_by_id(4005)
-                assert code == 200, detail
-                assert_translated_null(detail, 'detail 4005')
-
-                code, detail = release_detail(
-                    urllib.parse.quote(RELEASES[4005]['tag'], safe='')
-                )
-                assert code == 200, detail
-                assert_translated_null(detail, 'detail tag 4005')
 
                 announcement = items[ANNOUNCEMENT['id']]
-                assert_translated_null(announcement, 'feed announcement')
                 assert announcement['smart']['title'] == '公告卡片 77', announcement
 
                 sections = section_items()
-                assert_translated_null(sections['4001'], 'section 4001')
                 assert sections['4001']['smart']['title'] == '精读 4001', sections['4001']
-                assert_translated_null(sections['4005'], 'section 4005')
-                assert_translated_null(sections[ANNOUNCEMENT['id']], 'section announcement')
 
                 code, detail = release_detail()
                 assert code == 200, detail
-                assert_translated_null(detail, 'detail 4001')
                 assert detail['smart']['status'] == 'ready', detail['smart']
                 assert detail['smart']['title'] == '精读 4001', detail['smart']
                 assert 'request_id' not in detail['smart'], detail['smart']
 
                 code, detail = release_detail('v4.0.3')
                 assert code == 200, detail
-                assert_translated_null(detail, 'detail 4003')
-
-                code, detail = release_detail('v4.0.6')
-                assert code == 200, detail
-                assert_translated_null(detail, 'detail 4006')
+                assert detail['smart']['status'] == 'ready', detail['smart']
+                assert detail['smart']['title'] == '保留精读 4003', detail['smart']
 
                 code, detail = release_detail('v4.0.4')
                 assert code == 200, detail
-                assert_translated_null(detail, 'detail 4004')
                 assert detail['smart']['status'] == 'missing', detail['smart']
+
+                code, detail = release_detail('v4.0.6')
+                assert code == 200, detail
+                assert detail['smart']['status'] == 'missing', detail['smart']
+                assert 'request_id' not in detail['smart'], detail['smart']
 
                 code, detail = announcement_detail()
                 assert code == 200, detail
-                assert_translated_null(detail, 'announcement detail')
-                assert detail['smart']['title'] == '公告精读 77', detail['smart']
+                assert detail['smart']['title'] == '保留公告 77', detail['smart']
 
-                translated = content('translated', [4001, 4003])
-                assert_translated_null(translated['4001'], 'public translated 4001')
-                assert_translated_null(translated['4003'], 'public translated 4003')
-                translated = content('translated', [4005])
-                assert_translated_null(translated['4005'], 'public translated 4005')
-                polished = content('polished', [4001, 4003])
+                polished = content('polished', [4001, 4003, 4004])
                 assert polished['4001']['smart']['title'] == '精读 4001', polished
-                assert polished['4003']['smart']['status'] == 'missing', polished
-
-                code, detail = get(f'/api/public/repos/{REPO}/releases/tag/v4.0.1')
-                assert code == 200, detail
-                assert_translated_null(detail, 'public tag detail 4001')
-                code, detail = get(f'/api/public/repos/{REPO}/releases/tag/v4.0.6')
-                assert code == 200, detail
-                assert_translated_null(detail, 'public tag detail 4006')
+                assert polished['4003']['smart']['status'] == 'ready', polished
+                assert polished['4003']['smart']['title'] == '保留精读 4003', polished
+                assert polished['4004']['smart']['status'] == 'missing', polished
 
             def assert_legacy_payloads():
                 items = feed_items()
-                assert_translated_null(items['4001'], 'legacy feed 4001')
                 assert items['4001']['smart']['status'] == 'missing', items['4001']
-                assert_translated_null(items['4002'], 'legacy feed 4002')
-                assert_translated_null(items['4005'], 'legacy feed 4005')
                 announcement = items[ANNOUNCEMENT['id']]
-                assert_translated_null(announcement, 'legacy feed announcement')
                 assert announcement['smart']['status'] == 'missing', announcement
-
-                sections = section_items()
-                assert_translated_null(sections['4001'], 'legacy section 4001')
-
-                code, detail = release_detail()
-                assert code == 200, detail
-                assert_translated_null(detail, 'legacy detail 4001')
-
-                code, detail = announcement_detail()
-                assert code == 200, detail
-                assert_translated_null(detail, 'legacy announcement detail')
-
-                translated = content('translated', [4001])
-                assert_translated_null(translated['4001'], 'legacy public translated 4001')
 
             # Phase 1: global mode serves the projections.
             assert_global_payloads()
 
-            # Phase 2: legacy mode serves the ai_translations cache again.
+            # Phase 2: legacy mode serves the ai_translations smart cache again.
             sql(
                 f"UPDATE public.content_processing_control SET mode='legacy', updated_at='{NOW}'"
                 " WHERE id=1;",
@@ -1072,9 +797,9 @@ def main():
                 url,
             )
             items = feed_items()
-            assert_translated_null(items['4001'], 'pre-upgrade feed 4001')
-            assert items['4001']['smart']['status'] == 'missing', items['4001']
-            assert_translated_null(items['4002'], 'pre-upgrade feed 4002')
+            assert items['4001']['smart']['status'] == 'ready', items['4001']
+            assert items['4001']['smart']['title'] == '表精读 4001', items['4001']
+            assert items['4002']['smart']['status'] == 'missing', items['4002']
             sql(
                 "UPDATE public.content_identity_upgrade_control SET status='completed',"
                 f" phase='complete', updated_at='{NOW}' WHERE id=1;",
@@ -1089,7 +814,6 @@ def main():
                         'release_and_announcement_detail': 'pass',
                         'public_release_content': 'pass',
                         'legacy_switch': 'pass',
-                        'source_hash_mismatch_fallback': 'pass',
                         'missing_projection': 'pass',
                         'pre_identity_upgrade_projection': 'pass',
                     }

@@ -2,9 +2,10 @@
 
 ## 生命周期
 
-- Lifecycle: active
+- Lifecycle: superseded
 - Created: 2026-03-09
 - Last: 2026-03-27
+- Superseded by: [../translation-retirement/SPEC.md](../translation-retirement/SPEC.md)
 
 ## 历史摘要
 

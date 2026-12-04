@@ -407,66 +407,6 @@ test("dashboard sync click creates the same access-refresh task visible in admin
 			});
 		}
 
-		if (
-			req.method() === "GET" &&
-			pathname === "/api/admin/jobs/translations/status"
-		) {
-			return json(route, {
-				scheduler_enabled: true,
-				llm_enabled: true,
-				scan_interval_ms: 250,
-				batch_token_threshold: 1800,
-				ai_model_context_limit: null,
-				effective_model_input_limit: 32768,
-				effective_model_input_limit_source: "builtin_catalog",
-				general_worker_concurrency: 1,
-				dedicated_worker_concurrency: 1,
-				worker_concurrency: 2,
-				target_general_worker_concurrency: 1,
-				target_dedicated_worker_concurrency: 1,
-				target_worker_concurrency: 2,
-				idle_workers: 2,
-				busy_workers: 0,
-				workers: [],
-				queued_requests: 0,
-				queued_work_items: 0,
-				running_batches: 0,
-				requests_24h: 0,
-				completed_batches_24h: 0,
-				clean_completed_batches_24h: 0,
-				completed_with_issues_batches_24h: 0,
-				failed_batches_24h: 0,
-				error_work_items_24h: 0,
-				missing_work_items_24h: 0,
-				avg_wait_ms_24h: null,
-				last_batch_finished_at: null,
-			});
-		}
-
-		if (
-			req.method() === "GET" &&
-			pathname === "/api/admin/jobs/translations/requests"
-		) {
-			return json(route, {
-				items: [],
-				page: 1,
-				page_size: 20,
-				total: 0,
-			});
-		}
-
-		if (
-			req.method() === "GET" &&
-			pathname === "/api/admin/jobs/translations/batches"
-		) {
-			return json(route, {
-				items: [],
-				page: 1,
-				page_size: 20,
-				total: 0,
-			});
-		}
-
 		return json(
 			route,
 			{

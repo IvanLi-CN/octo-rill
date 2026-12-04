@@ -2,7 +2,6 @@
 """Validate PG release detail, announcement detail, and public release reads."""
 import argparse
 import base64
-import hashlib
 import json
 import os
 import pathlib
@@ -14,20 +13,6 @@ import urllib.error
 import urllib.request
 from pg_seed_common import psql
 from urllib.parse import quote, urlsplit, urlunsplit
-
-
-def sha256_hex(value):
-    return hashlib.sha256(value.encode()).hexdigest()
-
-
-def release_detail_hash(repo_full_name, title, body):
-    return sha256_hex(f'v=1\nkind=release_detail\nrepo={repo_full_name}\ntitle={title}\nbody={body}\n')
-
-
-def announcement_detail_hash(repo_full_name, number, title, body):
-    return sha256_hex(
-        f'v=1\nkind=announcement_detail\nrepo={repo_full_name.lower()}\ndiscussion_number={number}\ntitle={title}\nbody={body}\n'
-    )
 
 
 SCHEMA = """
@@ -235,27 +220,6 @@ def main():
             " ('owned-2','seed-owner',2,'seed/private',1,'2026-01-01T00:00:00Z',to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'));",
             url,
         )
-        ready_hash = release_detail_hash('seed/repo', 'v2.0.0 release', 'Hello body')
-        queued_hash = release_detail_hash('seed/repo', 'v1.0.0 release', 'Hello body')
-        announcement_hash = announcement_detail_hash('seed/repo', 55, 'Announcement 55', 'Body 55')
-        sql(
-            "INSERT INTO public.ai_translations(id,user_id,entity_type,entity_id,lang,source_hash,title,summary,status,created_at,updated_at) VALUES"
-            f" (1,'seed-owner','release_detail','102','zh-CN','{ready_hash}','标题二','摘要二','ready','2026-02-02T00:00:00Z','2026-02-02T00:00:00Z'),"
-            f" (2,'seed-owner','announcement_detail','seed/repo#55','zh-CN','{announcement_hash}','公告标题','公告摘要','ready','2026-01-05T00:00:00Z','2026-01-05T00:00:00Z'),"
-            f" (3,'seed-owner','release_detail','101','zh-CN','{queued_hash}',NULL,NULL,'queued','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');",
-            url,
-        )
-        sql(
-            "INSERT INTO public.translation_requests(id,mode,source,request_origin,requested_by,"
-            " scope_user_id,producer_ref,kind,variant,entity_id,target_lang,max_wait_ms,"
-            " source_hash,source_blocks_json,target_slots_json,work_item_id,status,result_status,"
-            " title_zh,summary_md,body_md,created_at,updated_at) VALUES"
-            f" ('req-102-detail','async','postgres','user','seed-owner','seed-owner',"
-            f" 'api.release_detail','release_detail','detail','102','zh-CN',15000,'{ready_hash}',"
-            " '[]','[]',NULL,'completed','ready','标题二','摘要二','摘要二',"
-            " '2026-02-02T00:00:00Z','2026-02-02T00:00:00Z');",
-            url,
-        )
         sql(
             "INSERT INTO public.social_activity_events(id,user_id,kind,repo_id,repo_full_name,repo_owner_avatar_url,repo_uses_custom_open_graph_image,title,body,html_url,discussion_number,actor_github_user_id,actor_login,actor_html_url,occurred_at,detected_at,created_at,updated_at) VALUES"
             " ('event-announcement','seed-owner','announcement',1,'seed/repo','https://avatars.example/seed',0,'Announcement 55','Body 55','https://github.com/seed/repo/discussions/55',55,999,'octocat','https://github.com/octocat','2026-01-05T00:00:00Z','2026-01-06T00:00:00Z','2026-01-06T00:00:00Z','2026-01-06T00:00:00Z');",
@@ -310,18 +274,25 @@ def main():
             def get(path, user=None):
                 return call('GET', path, user)
 
+            def status_code(path, user=None):
+                headers = {'Cookie': cookies[user]} if user else {}
+                request = urllib.request.Request(base + path, headers=headers, method='GET')
+                try:
+                    with urllib.request.urlopen(request, timeout=10) as response:
+                        return response.status
+                except urllib.error.HTTPError as error:
+                    return error.code
+
             detail_path = '/api/repos/seed/repo/releases/tag/v2.0.0/detail'
             code, body = get(detail_path, 'seed-owner')
             assert code == 200, body
             assert body['repo_full_name'] == 'seed/repo' and body['release_id'] == '102'
             assert body['previous_tag_name'] == 'v1.0.0', body['previous_tag_name']
-            assert body['translated'] is None, body['translated']
             assert 'request_id' not in body['smart'], body['smart']
             assert body['smart']['status'] == 'missing'
 
             code, body = get('/api/repos/seed/repo/releases/tag/v1.0.0/detail', 'seed-owner')
             assert code == 200, body
-            assert body['translated'] is None, body['translated']
             assert body['is_prerelease'] == 0 and body['is_draft'] == 0
             assert 'reactions' not in body, 'release detail must not expose cached reaction counts'
             assert get(detail_path, None)[0] == 401
@@ -332,7 +303,6 @@ def main():
             assert body['discussion_key'] == 'seed/repo#55' and body['discussion_number'] == 55
             assert body['title'] == 'Announcement 55' and body['body'] == 'Body 55'
             assert body['actor']['login'] == 'octocat'
-            assert body['translated'] is None, body['translated']
             assert body['repo_visual']['owner_avatar_url'] == 'https://avatars.example/seed'
             assert get('/api/repos/seed/repo/discussions/55/detail', None)[0] == 401
             assert get('/api/repos/seed/repo/discussions/not-a-number/detail', 'seed-owner')[0] == 400
@@ -344,21 +314,23 @@ def main():
             assert body['status'] == 'ready' and body['repo_full_name'] == 'seed/repo'
             assert body['next_cursor'] is None and 'previous_cursor' not in body
             assert [item['tag_name'] for item in body['items']] == ['v2.0.0', 'v1.0.0']
-            first, second = body['items']
-            assert first['translated'] is None, first['translated']
+            first = body['items'][0]
             assert first['smart']['status'] == 'missing'
             assert first['body'] == 'Hello body'
             assert first['is_highlighted'] is False and first['is_active_highlight'] is False
             assert first['repo_visual']['open_graph_image_url'] == 'https://og.example/repo.png'
-            assert second['translated'] is None, second['translated']
             assert 'highlight' not in body and 'segments' not in body and 'gaps' not in body
 
-            code, body = get(public_list + '?content=translated')
-            assert code == 200 and body['items'][0]['body'] is None
-            assert body['items'][0]['translated'] is None
             code, body = get(public_list + '?content=polished')
-            assert code == 200 and body['items'][0]['translated'] is None
+            assert code == 200 and body['items'][0]['body'] == 'Hello body', body
             assert body['items'][1]['smart']['status'] == 'missing'
+
+            for endpoint in (
+                public_list,
+                '/api/public/repos/seed/repo/releases/tag/v2.0.0',
+            ):
+                code = status_code(endpoint + '?content=translated')
+                assert code == 400, (endpoint, code)
 
             code, body = get(public_list + '?limit=1')
             assert code == 200 and len(body['items']) == 1
@@ -390,22 +362,20 @@ def main():
 
             code, body = get('/api/public/repos/seed/repo/releases/tag/v2.0.0')
             assert code == 200, body
-            assert body['translated'] is None, body['translated']
             assert body['tag_name'] == 'v2.0.0'
             assert body['previous_tag_name'] == 'v1.0.0'
             code, body = get('/api/public/repos/seed/repo/releases/tag/v1.0.0')
-            assert code == 200 and body['translated'] is None
+            assert code == 200, body
             code, body = get('/api/public/repos/seed/repo/releases/tag/v9.9.9')
             assert code == 404 and body['error']['code'] == 'release_not_found_or_not_cached'
 
-            code, body = get('/api/public/repos/seed/repo/releases/content?release_ids=101,102&content=translated')
+            code, body = get('/api/public/repos/seed/repo/releases/content?release_ids=101,102&content=polished')
             assert code == 200 and len(body['items']) == 2, body
-            assert all(item['body'] is None for item in body['items'])
-            assert all(item['translated'] is None for item in body['items'])
+            assert all(item['body'] == 'Hello body' for item in body['items'])
             assert {item['tag_name'] for item in body['items']} == {'v1.0.0', 'v2.0.0'}
             assert get('/api/public/repos/seed/repo/releases/content?release_ids=101&content=original')[0] == 400
-            assert get('/api/public/repos/seed/repo/releases/content?release_ids=0&content=translated')[0] == 400
-            assert get('/api/public/repos/seed/repo/releases/content?release_ids=101&content=translated&lang=en')[0] == 400
+            assert get('/api/public/repos/seed/repo/releases/content?release_ids=0&content=polished')[0] == 400
+            assert get('/api/public/repos/seed/repo/releases/content?release_ids=101&content=polished&lang=en')[0] == 400
 
             code, body = get('/api/public/repos/seed/empty/releases')
             assert code == 202, body

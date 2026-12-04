@@ -1,10 +1,10 @@
-//! Content identity for the live read and translation paths.
+//! Content identity for the live read and content-processing paths.
 //!
 //! Every live writer and reader must derive the same identity for a release or
-//! announcement, both for the legacy `ai_translations` display hashes and for
-//! the content-processing projection hashes. Keeping one implementation here
-//! replaces the copies that used to live in the retiring `api`,
-//! `content_processing`, and `ai` modules.
+//! announcement, both for the legacy detail display hashes and for the
+//! content-processing and polishing projection hashes. Keeping one
+//! implementation here replaces the copies that used to live in the retiring
+//! `api`, `content_processing`, and `ai` modules.
 
 use anyhow::Result;
 use serde_json::json;
@@ -97,19 +97,6 @@ pub(crate) fn release_detail_source_hash(
     sha256_hex(&source)
 }
 
-pub(crate) fn release_feed_translation_source_hash(
-    repo_full_name: &str,
-    title: &str,
-    body: Option<&str>,
-) -> String {
-    sha256_hex(&format!(
-        "v=5\nkind=release\nrepo={}\ntitle={}\nbody={}\n",
-        repo_full_name.trim(),
-        title.trim(),
-        body.unwrap_or("").trim(),
-    ))
-}
-
 pub(crate) fn announcement_detail_source_hash(
     repo_full_name: &str,
     discussion_number: Option<i64>,
@@ -127,23 +114,6 @@ pub(crate) fn announcement_detail_source_hash(
         normalized_body.trim(),
     );
     sha256_hex(&source)
-}
-
-pub(crate) fn announcement_feed_translation_source_hash(
-    repo_full_name: &str,
-    discussion_number: Option<i64>,
-    title: &str,
-    body: Option<&str>,
-) -> String {
-    sha256_hex(&format!(
-        "v=1\nkind=announcement\nrepo={}\ndiscussion_number={}\ntitle={}\nbody={}\n",
-        repo_full_name.trim().to_ascii_lowercase(),
-        discussion_number
-            .map(|value| value.to_string())
-            .unwrap_or_default(),
-        title.trim(),
-        body.unwrap_or("").trim(),
-    ))
 }
 
 pub(crate) fn notification_source_revision_tiebreak(

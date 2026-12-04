@@ -5,7 +5,7 @@ Creates a throwaway database, bootstraps it with OCTORILL_PG_BOOTSTRAP_ONLY=1
 (no import step), asserts that migration 0015 created every table and view it
 declares, seeds one user with a visible repository, a release and a
 dashboard-visible activity row, and reads the authenticated surfaces that depend
-on the translated legacy schema.
+on the imported application schema.
 """
 import argparse
 import base64
@@ -83,7 +83,7 @@ def main():
     env.pop('AI_API_KEY', None)
     process = None
     try:
-        # 1. Runtime baseline plus the translated application schema, no import.
+        # 1. Runtime baseline plus the application schema, no import.
         subprocess.run([binary], env=env, check=True, stdout=subprocess.DEVNULL)
 
         # 2. Every object the migration declares must exist in public. This is

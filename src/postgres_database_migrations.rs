@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use sqlx::{PgPool, migrate::Migrator};
 
 /// PostgreSQL keeps an independent SQLx migration history. The SQLite
@@ -30,6 +30,7 @@ pub async fn run(pool: &PgPool) -> Result<()> {
     .execute(&mut *tx)
     .await
     .context("point the migration session at the runtime history")?;
+    guard_translation_retirement_data(&mut tx).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('octo-rill:runtime-baseline', 0))")
         .execute(&mut *tx)
         .await
@@ -40,6 +41,88 @@ pub async fn run(pool: &PgPool) -> Result<()> {
         .context("failed to apply PostgreSQL migrations")?;
     tx.commit().await.context("commit PostgreSQL migrations")?;
     Ok(())
+}
+
+/// Refuse the destructive translation retirement migration until an operator
+/// has completed the one-off export, access-log check, and owner authorization.
+/// A genuinely empty database proceeds; imported databases without SQLx
+/// history still fail closed when public translation rows exist.
+async fn guard_translation_retirement_data(tx: &mut sqlx::PgConnection) -> Result<()> {
+    let history_exists: bool =
+        sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
+            .fetch_one(&mut *tx)
+            .await
+            .context("check PostgreSQL migration history for the retirement gate")?;
+    let applied = if history_exists {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = 26 AND success)",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .context("check whether translation retirement already ran")?
+    } else {
+        false
+    };
+    if applied {
+        return Ok(());
+    }
+    let authorized = std::env::var("OCTORILL_RETIRE_TRANSLATION_DATA")
+        .map(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        .unwrap_or(false);
+    if authorized {
+        return Ok(());
+    }
+    let mut rows = 0_i64;
+    for (table, predicate) in [
+        ("content_work_items", "pipeline = 'translation'"),
+        ("content_work_identities", "pipeline = 'translation'"),
+        ("content_work_identity_members", "pipeline = 'translation'"),
+        ("content_legacy_observations", "pipeline = 'translation'"),
+        ("content_result_projections", "pipeline = 'translation'"),
+        (
+            "translation_work_items",
+            "kind IN ('release_summary','release_detail','announcement_summary','announcement_detail','notification')",
+        ),
+        (
+            "translation_requests",
+            "kind IN ('release_summary','release_detail','announcement_summary','announcement_detail','notification')",
+        ),
+        (
+            "translation_batch_items",
+            "kind IN ('release_summary','release_detail','announcement_summary','announcement_detail','notification')",
+        ),
+        (
+            "ai_translations",
+            "entity_type IN ('release','release_summary','release_detail','announcement','announcement_summary','announcement_detail','notification')",
+        ),
+        (
+            "llm_calls",
+            "source LIKE 'content_processing.global.translation.%'",
+        ),
+        ("search_documents", "translated_text IS NOT NULL"),
+        ("search_document_user_lanes", "translated_text IS NOT NULL"),
+    ] {
+        let qualified = format!("public.{table}");
+        let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(&qualified)
+            .fetch_one(&mut *tx)
+            .await
+            .with_context(|| format!("check retirement table {qualified}"))?;
+        if exists {
+            rows += sqlx::query_scalar::<_, i64>(&format!(
+                "SELECT COUNT(*) FROM public.{table} WHERE {predicate}"
+            ))
+            .fetch_one(&mut *tx)
+            .await
+            .with_context(|| format!("count retirement rows in {qualified}"))?;
+        }
+    }
+    if rows == 0 {
+        return Ok(());
+    }
+    bail!(
+        "translation retirement migration 0026 is pending and {rows} translation rows still exist; complete the access-log check and one-off export, obtain owner authorization, then set OCTORILL_RETIRE_TRANSLATION_DATA=1 and restart"
+    )
 }
 
 #[cfg(test)]
@@ -57,7 +140,7 @@ mod tests {
 
     #[test]
     fn postgres_migrator_has_an_independent_baseline() {
-        assert_eq!(MIGRATOR.iter().count(), 25);
+        assert_eq!(MIGRATOR.iter().count(), 26);
         assert_eq!(MIGRATOR.iter().next().expect("baseline").version, 1);
         let content = MIGRATOR
             .iter()
@@ -188,6 +271,65 @@ mod tests {
                 .sql
                 .contains("DROP COLUMN IF EXISTS repo_refresh_system_budget_per_window")
         );
+        let translation_retirement = MIGRATOR
+            .iter()
+            .find(|migration| migration.version == 26)
+            .expect("translation retirement migration");
+        for delete in [
+            "DELETE FROM public.content_work_items",
+            "DELETE FROM public.content_batches",
+            "DELETE FROM public.content_result_projections",
+            "DELETE FROM public.translation_work_items",
+            "DELETE FROM public.translation_requests",
+            "DELETE FROM public.translation_attempt_events",
+            "DELETE FROM public.translation_attempt_llm_calls",
+            "DELETE FROM public.translation_batches",
+            "DELETE FROM public.ai_translations",
+            "DELETE FROM public.llm_calls",
+        ] {
+            assert!(
+                translation_retirement.sql.contains(delete),
+                "missing {delete}"
+            );
+        }
+        assert!(
+            translation_retirement
+                .sql
+                .contains("WHERE pipeline = 'translation'")
+        );
+        assert!(!translation_retirement.sql.contains("'release_smart'"));
+        assert!(
+            translation_retirement
+                .sql
+                .contains("UPDATE public.search_documents")
+        );
+        assert!(
+            translation_retirement
+                .sql
+                .contains("SET translated_text = NULL")
+        );
+        assert!(
+            translation_retirement
+                .sql
+                .contains("ALTER TABLE public.search_documents DROP COLUMN search_vector")
+        );
+        assert!(
+            translation_retirement.sql.contains(
+                "ALTER TABLE public.search_document_user_lanes DROP COLUMN search_vector"
+            )
+        );
+        assert!(
+            translation_retirement
+                .sql
+                .contains("public.octo_rill_simple")
+        );
+        assert!(translation_retirement.sql.contains("attgenerated <> ''"));
+        assert!(
+            translation_retirement
+                .sql
+                .contains("CREATE INDEX IF NOT EXISTS idx_search_documents_pg_vector")
+        );
+        assert!(!translation_retirement.sql.contains("DROP TABLE"));
         let schema_convergence = MIGRATOR
             .iter()
             .find(|migration| migration.version == 23)

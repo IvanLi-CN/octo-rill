@@ -119,73 +119,6 @@ async function installAppMocks(
 					recent_events: [],
 				});
 			}
-			if (pathname === "/api/admin/jobs/tasks") {
-				return json(route, {
-					items: [],
-					next_cursor: null,
-				});
-			}
-			if (pathname === "/api/admin/jobs/llm/calls") {
-				return json(route, {
-					items: [],
-					next_cursor: null,
-				});
-			}
-			if (pathname === "/api/admin/jobs/llm/status") {
-				return json(route, {
-					scheduler_enabled: true,
-					llm_models: ["gpt-4o-mini"],
-					selected_model_for_new_calls: "gpt-4o-mini",
-					max_concurrency: 1,
-					ai_model_context_limit: null,
-					effective_model_input_limit: 128000,
-					effective_model_input_limit_source: "builtin_catalog",
-					model_statuses: [
-						{
-							model: "gpt-4o-mini",
-							priority: 1,
-							status: "ready",
-							consecutive_final_failures: 0,
-							cooldown_until: null,
-							effective_input_limit: 128000,
-							effective_input_limit_source: "builtin_catalog",
-						},
-					],
-					available_slots: 1,
-					waiting_calls: 0,
-					in_flight_calls: 0,
-					calls_24h: 0,
-					failed_24h: 0,
-					avg_wait_ms_24h: 0,
-					avg_duration_ms_24h: 0,
-					last_success_at: null,
-					last_failure_at: null,
-				});
-			}
-			if (pathname === "/api/admin/jobs/translations/status") {
-				return json(route, {
-					scheduler_enabled: true,
-					deadline_scheduler_enabled: true,
-					realtime_worker_concurrency: 1,
-					deadline_worker_concurrency: 1,
-					queued_requests: 0,
-					active_batches: 0,
-					last_batch_started_at: null,
-					last_batch_finished_at: null,
-				});
-			}
-			if (pathname === "/api/admin/jobs/translations/requests") {
-				return json(route, {
-					items: [],
-					next_cursor: null,
-				});
-			}
-			if (pathname === "/api/admin/jobs/translations/batches") {
-				return json(route, {
-					items: [],
-					next_cursor: null,
-				});
-			}
 		}
 
 		return json(
@@ -271,11 +204,13 @@ test("settings and admin jobs lazy chunks are fetched only when their routes are
 
 	await expect(page.getByRole("heading", { name: "账号与偏好" })).toBeVisible();
 	expect(tracked.includes("/src/routes/settings.lazy.tsx")).toBeTruthy();
-	expect(
-		tracked.includes("/src/routes/admin/jobs/translations.lazy.tsx"),
-	).toBeFalsy();
-
 	await page.goto("/admin/jobs/ai-records");
 
 	await expect(page).toHaveURL(/\/admin\/jobs\/ai-records/);
+	await expect(
+		page.getByRole("region", { name: "内容处理活动" }),
+	).toBeVisible();
+	expect(
+		tracked.includes("/src/routes/admin/jobs/ai-records/index.lazy.tsx"),
+	).toBeTruthy();
 });

@@ -54,7 +54,6 @@ pub(super) struct PostgresServerState {
     pub(super) encryption_key: crate::crypto::EncryptionKey,
     pub(super) task_registry: TaskExecutorRegistry,
     pub(super) ai_model: Option<String>,
-    pub(super) ai: Option<crate::config::AiConfig>,
 }
 
 /// PostgreSQL production application entry.
@@ -199,7 +198,6 @@ pub async fn serve_postgres(config: AppConfig) -> Result<()> {
         encryption_key: config.encryption_key.clone(),
         task_registry,
         ai_model: config.ai.as_ref().map(|ai| ai.model.clone()),
-        ai: config.ai.clone(),
     };
     debug_assert_eq!(
         state.task_registry.registered_task_types(),
@@ -539,110 +537,6 @@ pub async fn serve_postgres(config: AppConfig) -> Result<()> {
         .route(
             "/api/translate/requests/{request_id}/stream",
             get(stream_translation_request),
-        )
-        .route(
-            "/translate/releases/batch",
-            axum::routing::post(crate::postgres_translate::translate_releases_batch),
-        )
-        .route(
-            "/translate/releases/batch/stream",
-            axum::routing::post(crate::postgres_translate::translate_releases_batch_stream),
-        )
-        .route(
-            "/translate/release",
-            axum::routing::post(crate::postgres_translate::translate_release),
-        )
-        .route(
-            "/translate/release/stream",
-            axum::routing::post(crate::postgres_translate::translate_release_stream),
-        )
-        .route(
-            "/admin/jobs/translations/status",
-            get(admin_translation_status),
-        )
-        .route(
-            "/admin/jobs/translations/runtime-config",
-            axum::routing::patch(
-                crate::postgres_admin_actions::admin_patch_translation_runtime_config,
-            ),
-        )
-        .route(
-            "/admin/jobs/translations/requests",
-            get(admin_translation_requests),
-        )
-        .route(
-            "/admin/jobs/translations/requests/{request_id}",
-            get(admin_translation_request_detail),
-        )
-        .route(
-            "/admin/jobs/translations/attempt-events",
-            get(admin_translation_attempt_events),
-        )
-        .route(
-            "/admin/jobs/translations/batches",
-            get(admin_translation_batches),
-        )
-        .route(
-            "/admin/jobs/translations/batches/{batch_id}",
-            get(admin_translation_batch_detail),
-        )
-        .route(
-            "/api/translate/releases/batch",
-            axum::routing::post(crate::postgres_translate::translate_releases_batch),
-        )
-        .route(
-            "/api/translate/releases/batch/stream",
-            axum::routing::post(crate::postgres_translate::translate_releases_batch_stream),
-        )
-        .route(
-            "/api/translate/release",
-            axum::routing::post(crate::postgres_translate::translate_release),
-        )
-        .route(
-            "/api/translate/release/detail/batch",
-            axum::routing::post(crate::postgres_translate::translate_release_detail_batch),
-        )
-        .route(
-            "/api/translate/release/detail",
-            axum::routing::post(crate::postgres_translate::translate_release_detail),
-        )
-        .route(
-            "/api/translate/notifications/batch",
-            axum::routing::post(crate::postgres_translate::translate_notifications_batch),
-        )
-        .route(
-            "/api/translate/notification",
-            axum::routing::post(crate::postgres_translate::translate_notification),
-        )
-        .route(
-            "/api/admin/jobs/translations/status",
-            get(admin_translation_status),
-        )
-        .route(
-            "/api/admin/jobs/translations/runtime-config",
-            axum::routing::patch(
-                crate::postgres_admin_actions::admin_patch_translation_runtime_config,
-            ),
-        )
-        .route(
-            "/api/admin/jobs/translations/requests",
-            get(admin_translation_requests),
-        )
-        .route(
-            "/api/admin/jobs/translations/requests/{request_id}",
-            get(admin_translation_request_detail),
-        )
-        .route(
-            "/api/admin/jobs/translations/attempt-events",
-            get(admin_translation_attempt_events),
-        )
-        .route(
-            "/api/admin/jobs/translations/batches",
-            get(admin_translation_batches),
-        )
-        .route(
-            "/api/admin/jobs/translations/batches/{batch_id}",
-            get(admin_translation_batch_detail),
         )
         .route(
             "/api/feed",
@@ -2233,11 +2127,11 @@ async fn list_releases(
     }
 }
 
-/// Translation payloads for the release-detail endpoint.
+/// Polished (smart) payload for the release-detail endpoint.
 ///
 /// Global content processing is authoritative when enabled; otherwise the
-/// legacy per-user `ai_translations` cache is served. Both modes return the
-/// same item shape so clients keep one contract.
+/// legacy per-user `ai_translations` smart cache is served, so clients keep one
+/// reading contract.
 #[allow(clippy::too_many_arguments)]
 async fn release_detail_processing_items(
     state: &PostgresServerState,
@@ -2248,7 +2142,7 @@ async fn release_detail_processing_items(
     tag_name: &str,
     name: Option<&str>,
     body: Option<&str>,
-) -> (Option<serde_json::Value>, Option<serde_json::Value>) {
+) -> Option<serde_json::Value> {
     let overlay = crate::postgres_content_overlay::OverlayState::load(&state.runtime.pool).await;
     if overlay.is_global() {
         // Projection identities are keyed by the writer's repository identity,
@@ -2260,7 +2154,6 @@ async fn release_detail_processing_items(
         let source = crate::postgres_content_overlay::ReleaseSource {
             release_id,
             repo_full_name: repo_identity.as_str(),
-            repo_identity: repo_identity.as_str(),
             tag_name,
             name,
             body,
@@ -2274,15 +2167,6 @@ async fn release_detail_processing_items(
         .await
         .unwrap_or(crate::postgres_content_overlay::ReleaseAudience::Authorized);
         let release_key = release_id.to_string();
-        let translation_request_id =
-            crate::postgres_content_overlay::latest_translation_request_id(
-                &state.runtime.pool,
-                release_key.as_str(),
-                &crate::postgres_content_overlay::RELEASE_TRANSLATION_REQUEST_KINDS,
-                None,
-            )
-            .await
-            .unwrap_or_default();
         let smart_request_id = crate::postgres_content_overlay::latest_translation_request_id(
             &state.runtime.pool,
             release_key.as_str(),
@@ -2299,34 +2183,24 @@ async fn release_detail_processing_items(
         )
         .await
         {
-            Ok(processing) => (
-                processing.translation.map(|projection| {
-                    translation_projection_item(&projection, false, translation_request_id)
-                }),
-                processing.smart.map(|projection| {
-                    translation_projection_item(&projection, true, smart_request_id)
-                }),
-            ),
+            Ok(processing) => processing
+                .smart
+                .map(|projection| smart_projection_item(&projection, smart_request_id)),
             Err(error) => {
                 warn!(%error, release_id, "PostgreSQL global release overlay failed");
-                (None, None)
+                None
             }
         };
     }
-    detail_translation_items(&state.runtime.pool, user_id, release_id).await
+    detail_smart_items(&state.runtime.pool, user_id, release_id).await
 }
 
-fn translation_projection_item(
+fn smart_projection_item(
     projection: &crate::postgres_content_overlay::ContentProjection,
-    smart: bool,
     request_id: Option<String>,
 ) -> serde_json::Value {
     let title = projection.title();
-    let summary = if smart {
-        projection.smart_summary()
-    } else {
-        projection.translation_summary()
-    };
+    let summary = projection.smart_summary();
     let error = if projection.status == "ready" {
         None
     } else {
@@ -2345,7 +2219,7 @@ fn translation_projection_item(
         "error_summary": error.as_deref(),
         "error_detail": null
     });
-    crate::postgres_repo_releases::apply_translation_request_metadata(
+    crate::postgres_repo_releases::apply_smart_request_metadata(
         &mut item,
         request_id,
         crate::postgres_content_overlay::is_active_work_status(projection.status.as_str()),
@@ -2353,15 +2227,14 @@ fn translation_projection_item(
     item
 }
 
-/// Legacy-mode translation cache for one release.
-async fn detail_translation_items(
+/// Legacy-mode smart cache for one release.
+async fn detail_smart_items(
     pool: &sqlx::PgPool,
     user_id: &str,
     release_id: i64,
-) -> (Option<serde_json::Value>, Option<serde_json::Value>) {
+) -> Option<serde_json::Value> {
     #[derive(sqlx::FromRow)]
     struct Row {
-        entity_type: String,
         lang: String,
         status: String,
         title: Option<String>,
@@ -2370,23 +2243,20 @@ async fn detail_translation_items(
         work_status: Option<String>,
     }
     let rows = sqlx::query_as::<_, Row>(
-        "SELECT t.entity_type, t.lang, t.status, t.title, t.summary, t.error_text, \
+        "SELECT t.lang, t.status, t.title, t.summary, t.error_text, \
                 w.status AS work_status \
          FROM public.ai_translations t \
          LEFT JOIN public.translation_work_items w ON w.id = t.active_work_item_id \
-         WHERE t.user_id = $1 AND t.entity_id = $2 \
-           AND t.entity_type IN ('release_detail', 'release_smart')",
+         WHERE t.user_id = $1 AND t.entity_id = $2 AND t.entity_type = 'release_smart'",
     )
     .bind(user_id)
     .bind(release_id.to_string())
     .fetch_all(pool)
     .await;
     let Ok(rows) = rows else {
-        return (None, None);
+        return None;
     };
-    let mut translated = None;
     let mut smart = None;
-    let mut translated_in_flight = false;
     let mut smart_in_flight = false;
     for row in rows {
         let in_flight = matches!(row.status.as_str(), "queued" | "running")
@@ -2394,49 +2264,38 @@ async fn detail_translation_items(
                 row.work_status.as_deref(),
                 Some("queued" | "batched" | "running")
             );
-        let mut item = if row.status == "ready" {
-            crate::postgres_repo_releases::translated_item_json(
-                "ready",
-                row.title,
-                row.summary,
-                None,
-                None,
-                None,
-            )
+        let item = if row.status == "ready" {
+            json!({
+                "lang": row.lang,
+                "status": "ready",
+                "title": row.title,
+                "summary": row.summary,
+                "error_code": null,
+                "error_summary": null,
+                "error_detail": null,
+            })
         } else if in_flight {
-            crate::postgres_repo_releases::translated_item_json(
-                "missing",
-                None,
-                None,
-                None,
-                row.error_text.as_deref(),
-                None,
-            )
+            let mut item = json!({
+                "lang": row.lang,
+                "status": "missing",
+                "title": null,
+                "summary": null,
+                "error": null,
+                "error_code": null,
+                "error_summary": null,
+                "error_detail": null,
+            });
+            if let Some(raw) = row.error_text.as_deref() {
+                apply_error_fields(&mut item, raw);
+            }
+            item
         } else {
             continue;
         };
-        item["lang"] = serde_json::json!(row.lang);
-        match row.entity_type.as_str() {
-            "release_detail" => {
-                translated_in_flight |= in_flight;
-                translated = Some(item);
-            }
-            "release_smart" => {
-                smart_in_flight |= in_flight;
-                smart = Some(item);
-            }
-            _ => {}
-        }
+        smart_in_flight |= in_flight;
+        smart = Some(item);
     }
     let release_key = release_id.to_string();
-    let translation_request_id = crate::postgres_content_overlay::latest_translation_request_id(
-        pool,
-        release_key.as_str(),
-        &crate::postgres_content_overlay::RELEASE_TRANSLATION_REQUEST_KINDS,
-        Some(user_id),
-    )
-    .await
-    .unwrap_or_default();
     let smart_request_id = crate::postgres_content_overlay::latest_translation_request_id(
         pool,
         release_key.as_str(),
@@ -2445,21 +2304,14 @@ async fn detail_translation_items(
     )
     .await
     .unwrap_or_default();
-    if let Some(item) = translated.as_mut() {
-        crate::postgres_repo_releases::apply_translation_request_metadata(
-            item,
-            translation_request_id,
-            translated_in_flight,
-        );
-    }
     if let Some(item) = smart.as_mut() {
-        crate::postgres_repo_releases::apply_translation_request_metadata(
+        crate::postgres_repo_releases::apply_smart_request_metadata(
             item,
             smart_request_id,
             smart_in_flight,
         );
     }
-    (translated, smart)
+    smart
 }
 
 async fn release_detail(
@@ -2495,7 +2347,7 @@ async fn release_detail(
             let tag_name = row.get::<String, _>("tag_name");
             let name = row.get::<Option<String>, _>("name");
             let body = row.get::<Option<String>, _>("body");
-            let (translated, smart) = release_detail_processing_items(
+            let smart = release_detail_processing_items(
                 &state,
                 &user_id,
                 release_id_value,
@@ -2518,7 +2370,6 @@ async fn release_detail(
                     "published_at": row.get::<Option<String>, _>("published_at"),
                     "is_prerelease": row.get::<i64, _>("is_prerelease") != 0,
                     "is_draft": row.get::<i64, _>("is_draft") != 0,
-                    "translated": crate::translation_retirement::hide_translated(translated),
                     "smart": smart
                 })),
             )
@@ -4051,397 +3902,6 @@ async fn reaction_token_status(
     }
 }
 
-fn postgres_translation_request_select() -> String {
-    let mut base = crate::translation_admin_types::request_row_select_sql().to_owned();
-    for field in ["created_at", "started_at", "finished_at", "updated_at"] {
-        base = base.replace(
-            &format!("r.{field},"),
-            &format!("r.{field}::text AS {field},"),
-        );
-    }
-    base = base.replace("r.max_wait_ms,", "r.max_wait_ms::bigint AS max_wait_ms,");
-    base = base.replace("SELECT MAX(created_at)", "SELECT MAX(created_at)::text");
-    for table in [
-        "translation_work_items",
-        "translation_requests",
-        "translation_attempt_events",
-    ] {
-        base = base.replace(&format!("FROM {table} "), &format!("FROM public.{table} "));
-    }
-    base
-}
-
-async fn admin_translation_requests(
-    State(state): State<PostgresServerState>,
-    session: Session,
-    Query(query): Query<crate::translation_admin_types::AdminTranslationListQuery>,
-) -> axum::response::Response {
-    if let Err(status) = require_admin(&state, &session).await {
-        return (status, Json(json!({"code":"admin_required"}))).into_response();
-    }
-    let page = query.page.unwrap_or(1).max(1);
-    let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
-    let status = query.status.unwrap_or_else(|| "all".to_owned());
-    let group = query.task_group.unwrap_or_else(|| "all".to_owned());
-    if !matches!(group.as_str(), "all" | "translation" | "polish") {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"code":"bad_request","message":"invalid task_group filter"})),
-        )
-            .into_response();
-    }
-    let parse_time =
-        |value: Option<String>| -> Result<Option<chrono::DateTime<Utc>>, chrono::ParseError> {
-            value
-                .filter(|v| !v.trim().is_empty())
-                .map(|v| {
-                    chrono::DateTime::parse_from_rfc3339(v.trim()).map(|t| t.with_timezone(&Utc))
-                })
-                .transpose()
-        };
-    let (from, before) = match (
-        parse_time(query.discovered_from),
-        parse_time(query.discovered_before),
-    ) {
-        (Ok(from), Ok(before)) => (from, before),
-        _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"code":"bad_request","message":"invalid timestamp filter"})),
-            )
-                .into_response();
-        }
-    };
-    let base = postgres_translation_request_select();
-    let filter = " WHERE ($1='all' OR CASE WHEN status='queued' AND work_item_status IN ('running','batched') THEN 'running' ELSE status END=$1) AND ($2='all' OR ($2='translation' AND kind!='release_smart') OR ($2='polish' AND kind='release_smart')) AND ($3::timestamptz IS NULL OR created_at::timestamptz >= $3) AND ($4::timestamptz IS NULL OR created_at::timestamptz < $4)";
-    let count_sql = format!("SELECT COUNT(*) FROM ({base}) request_rows {filter}");
-    let items_sql = format!(
-        "SELECT * FROM ({base}) request_rows {filter} ORDER BY CASE WHEN status IN ('queued','running') THEN 0 ELSE 1 END, created_at DESC,id DESC LIMIT $5 OFFSET $6"
-    );
-    let result = async {
-        let total = sqlx::query_scalar::<_, i64>(&count_sql)
-            .bind(&status)
-            .bind(&group)
-            .bind(from)
-            .bind(before)
-            .fetch_one(&state.runtime.pool)
-            .await?;
-        let rows = sqlx::query_as::<_, crate::translation_admin_types::RequestRow>(&items_sql)
-            .bind(&status)
-            .bind(&group)
-            .bind(from)
-            .bind(before)
-            .bind(page_size)
-            .bind(page.saturating_sub(1).saturating_mul(page_size))
-            .fetch_all(&state.runtime.pool)
-            .await?;
-        Ok::<_, sqlx::Error>(
-            crate::translation_admin_types::AdminTranslationRequestsResponse {
-                items: rows
-                    .iter()
-                    .map(|r| r.to_admin_request_list_item())
-                    .collect(),
-                page,
-                page_size,
-                total,
-            },
-        )
-    }
-    .await;
-    match result {
-        Ok(body) => Json(body).into_response(),
-        Err(error) => {
-            warn!(%error,"PostgreSQL admin translation requests failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"code":"database_error"})),
-            )
-                .into_response()
-        }
-    }
-}
-
-async fn admin_translation_batches(
-    State(state): State<PostgresServerState>,
-    session: Session,
-    Query(query): Query<crate::translation_admin_types::AdminTranslationListQuery>,
-) -> axum::response::Response {
-    if let Err(status) = require_admin(&state, &session).await {
-        return (status, Json(json!({"code":"admin_required"}))).into_response();
-    }
-    let page = query.page.unwrap_or(1).max(1);
-    let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
-    let status = query.status.unwrap_or_else(|| "all".to_owned());
-    let result = async {
-        let total = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM public.translation_batches WHERE ($1='all' OR status=$1)",
-        ).bind(&status).fetch_one(&state.runtime.pool).await?;
-        let rows = sqlx::query_as::<_, crate::translation_admin_types::AdminTranslationBatchRow>(
-            "SELECT id,status,trigger_reason,worker_slot::bigint AS worker_slot,request_count::bigint AS request_count,item_count::bigint AS item_count,estimated_input_tokens::bigint AS estimated_input_tokens,error_text,created_at::text AS created_at,started_at::text AS started_at,finished_at::text AS finished_at,updated_at::text AS updated_at FROM public.translation_batches WHERE ($1='all' OR status=$1) ORDER BY created_at DESC,id DESC LIMIT $2 OFFSET $3",
-        ).bind(&status).bind(page_size).bind(page.saturating_sub(1).saturating_mul(page_size))
-            .fetch_all(&state.runtime.pool).await?;
-        let batch_ids = rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
-        let summaries = sqlx::query_as::<_, (String, String, i64)>(
-            "SELECT bi.batch_id, CASE WHEN bi.result_status IS NOT NULL AND bi.result_status!='' THEN bi.result_status WHEN w.result_status IS NOT NULL AND w.result_status!='' THEN w.result_status WHEN w.status='queued' OR w.status IS NULL THEN 'queued' ELSE 'running' END AS result_status,COUNT(*) FROM public.translation_batch_items bi JOIN public.translation_work_items w ON w.id=bi.work_item_id WHERE bi.batch_id=ANY($1) GROUP BY bi.batch_id,2",
-        ).bind(&batch_ids).fetch_all(&state.runtime.pool).await?;
-        let mut by_id = std::collections::HashMap::<String, crate::translation_admin_types::AdminTranslationBatchResultSummary>::new();
-        for (id, status, count) in summaries {
-            let entry = by_id.entry(id).or_default();
-            match status.as_str() {
-                "ready" => entry.ready=count,
-                "error" => entry.error=count,
-                "missing" => entry.missing=count,
-                "disabled" => entry.disabled=count,
-                "queued" => entry.queued=count,
-                "running" => entry.running=count,
-                _ => {}
-            }
-        }
-        Ok::<_, sqlx::Error>((total, rows, by_id))
-    }.await;
-    match result {
-        Ok((total, rows, mut summaries)) => {
-            let items = rows
-                .into_iter()
-                .map(|row| {
-                    let summary = summaries.remove(&row.id).unwrap_or_default();
-                    row.into_list_item(summary)
-                })
-                .collect::<Vec<_>>();
-            Json(
-                crate::translation_admin_types::AdminTranslationBatchesResponse {
-                    items,
-                    page,
-                    page_size,
-                    total,
-                },
-            )
-            .into_response()
-        }
-        Err(error) => {
-            warn!(%error,"PostgreSQL admin translation batches failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"code":"database_error"})),
-            )
-                .into_response()
-        }
-    }
-}
-
-async fn load_pg_translation_attempts(
-    state: &PostgresServerState,
-    work_item_id: &str,
-) -> Result<Vec<crate::translation_admin_types::AdminTranslationAttemptEvent>, sqlx::Error> {
-    use sqlx::Row;
-    let rows = sqlx::query("SELECT to_jsonb(e) AS data FROM public.translation_attempt_events e WHERE work_item_id=$1 ORDER BY created_at,id")
-        .bind(work_item_id).fetch_all(&state.runtime.pool).await?;
-    let mut result = Vec::new();
-    for row in rows {
-        let mut data: serde_json::Value = row.try_get("data")?;
-        let text = |key: &str| {
-            data.get(key)
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_owned()
-        };
-        let ids =
-            serde_json::from_str::<Vec<String>>(&text("llm_call_ids_json")).unwrap_or_default();
-        let attempt = data.get("attempt_no").and_then(|v| v.as_i64()).unwrap_or(0);
-        let links = sqlx::query("SELECT llm_call_id,stage,relation_role,evidence_availability FROM public.translation_attempt_llm_calls WHERE work_item_id=$1 AND attempt_no=$2")
-            .bind(work_item_id).bind(attempt).fetch_all(&state.runtime.pool).await?;
-        let calls = sqlx::query_as::<_,crate::translation_admin_types::AdminTranslationLinkedLlmCall>("SELECT id,status,source,model,scheduler_wait_ms,duration_ms,created_at::text AS created_at FROM public.llm_calls WHERE id=ANY($1)")
-            .bind(&ids).fetch_all(&state.runtime.pool).await?;
-        let mut hydrated = Vec::new();
-        for id in &ids {
-            let link = links
-                .iter()
-                .find(|l| l.get::<String, _>("llm_call_id") == *id);
-            let call = calls.iter().find(|c| c.id == *id).cloned().or_else(|| {
-                link.map(
-                    |l| crate::translation_admin_types::AdminTranslationLinkedLlmCall {
-                        id: id.clone(),
-                        status: "expired".to_owned(),
-                        source: "诊断载荷已过期".to_owned(),
-                        model: "unknown".to_owned(),
-                        scheduler_wait_ms: 0,
-                        duration_ms: None,
-                        stage: Some(l.get("stage")),
-                        relation_role: Some(l.get("relation_role")),
-                        evidence_availability: Some(l.get("evidence_availability")),
-                        created_at: String::new(),
-                    },
-                )
-            });
-            if let Some(mut call) = call {
-                if let Some(link) = link {
-                    call.stage = Some(link.get("stage"));
-                    call.relation_role = Some(link.get("relation_role"));
-                    call.evidence_availability = Some(link.get("evidence_availability"));
-                } else {
-                    call.relation_role = Some("legacy_unverified".to_owned());
-                    call.evidence_availability = Some("not_captured".to_owned());
-                }
-                hydrated.push(call);
-            }
-        }
-        if let Some(id) = data
-            .get("id")
-            .and_then(|v| v.as_str())
-            .and_then(|v| v.parse::<i64>().ok())
-        {
-            data["id"] = json!(id);
-        }
-        if let Some(value) = data.get("retry_eligible").and_then(|v| v.as_i64()) {
-            data["retry_eligible"] = json!(value != 0);
-        }
-        data["llm_call_ids"] = json!(ids);
-        data["llm_calls"] = json!(hydrated);
-        let event = serde_json::from_value(data).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
-        result.push(event);
-    }
-    Ok(result)
-}
-
-async fn admin_translation_request_detail(
-    State(state): State<PostgresServerState>,
-    session: Session,
-    Path(request_id): Path<String>,
-) -> axum::response::Response {
-    if let Err(status) = require_admin(&state, &session).await {
-        return (status, Json(json!({"code":"admin_required"}))).into_response();
-    }
-    let query = format!(
-        "{} WHERE r.id=$1 LIMIT 1",
-        postgres_translation_request_select()
-    );
-    let result = async {
-        let row = sqlx::query_as::<_, crate::translation_admin_types::RequestRow>(&query)
-            .bind(&request_id)
-            .fetch_optional(&state.runtime.pool)
-            .await?;
-        let Some(row) = row else {
-            return Ok::<_, sqlx::Error>(None);
-        };
-        let item = row.to_result();
-        let attempts = if let Some(id) = item.work_item_id.as_deref() {
-            load_pg_translation_attempts(&state, id).await?
-        } else {
-            Vec::new()
-        };
-        Ok(Some(
-            crate::translation_admin_types::AdminTranslationRequestDetailResponse {
-                request: row.to_admin_request_list_item(),
-                result: crate::translation_admin_types::admin_translation_result_item(item),
-                attempts,
-            },
-        ))
-    }
-    .await;
-    match result {
-        Ok(Some(value)) => Json(value).into_response(),
-        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({"code":"not_found"}))).into_response(),
-        Err(error) => {
-            warn!(%error,"PostgreSQL translation request detail failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"code":"database_error"})),
-            )
-                .into_response()
-        }
-    }
-}
-
-async fn admin_translation_attempt_events(
-    State(state): State<PostgresServerState>,
-    session: Session,
-    Query(query): Query<crate::translation_admin_types::AdminTranslationAttemptListQuery>,
-) -> axum::response::Response {
-    if let Err(status) = require_admin(&state, &session).await {
-        return (status, Json(json!({"code":"admin_required"}))).into_response();
-    }
-    let entity = query.entity_id.unwrap_or_default().trim().to_owned();
-    let request = query.request_id.unwrap_or_default().trim().to_owned();
-    let work = query.work_item_id.unwrap_or_default().trim().to_owned();
-    let kind = query.kind.unwrap_or_default().trim().to_owned();
-    let variant = query.variant.unwrap_or_default().trim().to_owned();
-    if entity.is_empty() && request.is_empty() && work.is_empty() {
-        return (StatusCode::BAD_REQUEST,Json(json!({"code":"bad_request","message":"entity_id, request_id, or work_item_id is required"}))).into_response();
-    }
-    let page = query.page.unwrap_or(1).max(1);
-    let page_size = query.page_size.unwrap_or(50).clamp(1, 200);
-    let result=async {
-        let filter=" WHERE ($1='' OR entity_id=$1) AND ($2='' OR request_id=$2) AND ($3='' OR work_item_id=$3) AND ($4='' OR kind=$4) AND ($5='' OR variant=$5)";
-        let total=sqlx::query_scalar::<_,i64>(&format!("SELECT COUNT(*) FROM public.translation_attempt_events {filter}")).bind(&entity).bind(&request).bind(&work).bind(&kind).bind(&variant).fetch_one(&state.runtime.pool).await?;
-        let query=format!("SELECT id::text,work_item_id FROM public.translation_attempt_events {filter} ORDER BY created_at,id LIMIT $6 OFFSET $7");
-        let rows=sqlx::query_as::<_,(String,String)>(&query).bind(&entity).bind(&request).bind(&work).bind(&kind).bind(&variant).bind(page_size).bind(page.saturating_sub(1).saturating_mul(page_size)).fetch_all(&state.runtime.pool).await?;
-        let ids=rows.iter().map(|r|r.0.clone()).collect::<std::collections::HashSet<_>>();
-        let works=rows.into_iter().map(|r|r.1).collect::<std::collections::HashSet<_>>();
-        let mut items=Vec::new();
-        for work in works {items.extend(load_pg_translation_attempts(&state,&work).await?.into_iter().filter(|e|ids.contains(&e.id.to_string())));}
-        items.sort_by(|a,b|a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
-        Ok::<_,sqlx::Error>(crate::translation_admin_types::AdminTranslationAttemptEventsResponse{items,page,page_size,total})
-    }.await;
-    match result {
-        Ok(body) => Json(body).into_response(),
-        Err(error) => {
-            warn!(%error,"PostgreSQL translation attempt list failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"code":"database_error"})),
-            )
-                .into_response()
-        }
-    }
-}
-
-pub(crate) async fn admin_translation_status(
-    State(state): State<PostgresServerState>,
-    session: Session,
-) -> axum::response::Response {
-    use sqlx::Row;
-    if let Err(status) = require_admin(&state, &session).await {
-        return (status, Json(json!({"code":"admin_required"}))).into_response();
-    }
-    let result=async {
-        let counts=sqlx::query("SELECT (SELECT COUNT(*) FROM public.translation_requests WHERE status='queued') AS queued_requests,(SELECT COUNT(*) FROM public.translation_work_items WHERE status='queued') AS queued_work_items,(SELECT COUNT(*) FROM public.translation_batches WHERE status='running') AS running_batches,(SELECT COUNT(*) FROM public.translation_requests WHERE created_at::timestamptz BETWEEN now()-interval '24 hours' AND now()) AS requests_24h,(SELECT MAX(finished_at)::text FROM public.translation_batches) AS last_batch_finished_at").fetch_one(&state.runtime.pool).await?;
-        let batches=sqlx::query("SELECT id,status,item_count::bigint AS item_count,error_text FROM public.translation_batches WHERE created_at::timestamptz BETWEEN now()-interval '24 hours' AND now()").fetch_all(&state.runtime.pool).await?;
-        let mut completed=0_i64;let mut clean=0_i64;let mut issues=0_i64;let mut failed=0_i64;
-        let mut errors=0_i64;let mut missing=0_i64;
-        for batch in batches {
-            let id:String=batch.try_get("id")?;
-            let rows=sqlx::query_as::<_,(String,i64)>("SELECT CASE WHEN bi.result_status IS NOT NULL AND bi.result_status!='' THEN bi.result_status WHEN w.result_status IS NOT NULL AND w.result_status!='' THEN w.result_status WHEN w.status='queued' OR w.status IS NULL THEN 'queued' ELSE 'running' END AS result_status,COUNT(*) FROM public.translation_batch_items bi JOIN public.translation_work_items w ON w.id=bi.work_item_id WHERE bi.batch_id=$1 GROUP BY 1").bind(id).fetch_all(&state.runtime.pool).await?;
-            let mut summary=crate::translation_admin_types::AdminTranslationBatchResultSummary::default();
-            for (status,n) in rows {match status.as_str(){"ready"=>summary.ready=n,"error"=>summary.error=n,"missing"=>summary.missing=n,"disabled"=>summary.disabled=n,"queued"=>summary.queued=n,"running"=>summary.running=n,_=>{}}}
-            errors+=summary.error;missing+=summary.missing;
-            let status:String=batch.try_get("status")?;
-            if status=="completed" {completed+=1;let outcome=crate::translation_types::translation_batch_business_outcome(&status,&summary,batch.try_get("item_count")?,batch.try_get::<Option<String>,_>("error_text")?.as_deref());if matches!(outcome.code.as_str(),"ok"|"disabled"){clean+=1}else{issues+=1}}
-            if status=="failed" {failed+=1}
-        }
-        let avg=sqlx::query_scalar::<_,Option<f64>>("SELECT AVG(EXTRACT(EPOCH FROM (deadline_at::timestamptz-created_at::timestamptz))*1000)::float8 FROM public.translation_work_items WHERE finished_at IS NOT NULL AND created_at::timestamptz BETWEEN now()-interval '24 hours' AND now()").fetch_one(&state.runtime.pool).await?;
-        let context=sqlx::query_scalar::<_,Option<i64>>("SELECT ai_model_context_limit FROM public.admin_runtime_settings WHERE id=1").fetch_optional(&state.runtime.pool).await?.flatten();
-        let (limit,source)=context.map(|v|(v.max(1) as u32,"admin_override")).unwrap_or_else(||crate::llm_contract::resolve_model_input_limit_for_model(state.ai_model.as_deref().unwrap_or_default()));
-        // The PG registry is a single sequential worker; it has no separate
-        // batching scheduler or dedicated workers. Report that actual state.
-        let enabled=postgres_worker_enabled();
-        let running=sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM public.job_tasks WHERE task_type='translation.generate' AND status='running' AND runtime_owner_id=$1").bind(state.owner_id.as_ref()).fetch_one(&state.runtime.pool).await?;
-        let workers=if enabled {vec![crate::translation_admin_types::AdminTranslationWorkerStatus{worker_id:state.owner_id.to_string(),worker_slot:1,worker_kind:"general".to_owned(),status:if running>0{"running"}else{"idle"}.to_owned(),current_batch_id:None,request_count:running,work_item_count:running,trigger_reason:None,updated_at:Utc::now().to_rfc3339(),error_text:None,error_code:None,error_summary:None,error_detail:None}]}else{Vec::new()};
-        let concurrency=i64::from(enabled);
-        Ok::<_,sqlx::Error>(crate::translation_admin_types::AdminTranslationStatusResponse{scheduler_enabled:enabled,llm_enabled:state.ai_model.is_some(),scan_interval_ms:250,batch_token_threshold:i64::from(limit.saturating_sub(1800).saturating_sub(((f64::from(limit)*0.05).ceil() as u32).max(512)).clamp(1,1800)),ai_model_context_limit:context,effective_model_input_limit:i64::from(limit),effective_model_input_limit_source:source.to_owned(),general_worker_concurrency:concurrency,dedicated_worker_concurrency:0,worker_concurrency:concurrency,target_general_worker_concurrency:concurrency,target_dedicated_worker_concurrency:0,target_worker_concurrency:concurrency,idle_workers:if enabled&&running==0{1}else{0},busy_workers:running.min(concurrency),workers,queued_requests:counts.try_get("queued_requests")?,queued_work_items:counts.try_get("queued_work_items")?,running_batches:counts.try_get("running_batches")?,requests_24h:counts.try_get("requests_24h")?,completed_batches_24h:completed,clean_completed_batches_24h:clean,completed_with_issues_batches_24h:issues,failed_batches_24h:failed,error_work_items_24h:errors,missing_work_items_24h:missing,avg_wait_ms_24h:avg.map(|v|v.round() as i64),last_batch_finished_at:counts.try_get("last_batch_finished_at")?})
-    }.await;
-    match result {
-        Ok(body) => Json(body).into_response(),
-        Err(error) => {
-            warn!(%error,"PostgreSQL translation status failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"code":"database_error"})),
-            )
-                .into_response()
-        }
-    }
-}
-
 async fn admin_webhook_runtime_config(
     State(state): State<PostgresServerState>,
     session: Session,
@@ -4510,13 +3970,10 @@ pub(crate) async fn public_release_repos_body(
         let total=sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM public.public_repo_release_usage WHERE $1='' OR full_name_lower LIKE $2").bind(text).bind(&pattern).fetch_one(&state.runtime.pool).await?;
         let rows=sqlx::query_scalar::<_,serde_json::Value>(r#"SELECT to_jsonb(item) FROM (
             SELECT pu.id,pu.repo_id,pu.full_name,pu.first_registered_at,pu.last_requested_at,pu.last_list_requested_at,pu.last_detail_requested_at,pu.api_list_requests,pu.api_detail_requests,pu.page_list_requests,pu.page_detail_requests,pu.last_sync_status,pu.last_sync_error,COUNT(DISTINCT r.release_id) AS release_count,
-            COUNT(DISTINCT CASE WHEN td.status='ready' THEN r.release_id END) AS translated_ready_count,
-            COUNT(DISTINCT CASE WHEN COALESCE(td.status,'missing')!='ready' THEN r.release_id END) AS translated_missing_count,
             COUNT(DISTINCT CASE WHEN sm.status='ready' THEN r.release_id END) AS polished_ready_count,
             COUNT(DISTINCT CASE WHEN COALESCE(sm.status,'missing')!='ready' THEN r.release_id END) AS polished_missing_count,pu.created_at,pu.updated_at
             FROM (SELECT * FROM public.public_repo_release_usage WHERE $1='' OR full_name_lower LIKE $2 ORDER BY last_requested_at DESC,full_name LIMIT $3 OFFSET $4) pu
             LEFT JOIN public.repo_releases r ON r.repo_id=pu.repo_id
-            LEFT JOIN LATERAL(SELECT status FROM public.ai_translations WHERE entity_type='release_detail' AND entity_id=r.release_id::text AND lang='zh-CN' ORDER BY CASE WHEN status='ready' THEN 0 ELSE 1 END,updated_at DESC LIMIT 1) td ON true
             LEFT JOIN LATERAL(SELECT status FROM public.ai_translations WHERE entity_type='release_smart' AND entity_id=r.release_id::text AND lang='zh-CN' ORDER BY CASE WHEN status='ready' THEN 0 ELSE 1 END,updated_at DESC LIMIT 1) sm ON true
             GROUP BY pu.id,pu.repo_id,pu.full_name,pu.first_registered_at,pu.last_requested_at,pu.last_list_requested_at,pu.last_detail_requested_at,pu.api_list_requests,pu.api_detail_requests,pu.page_list_requests,pu.page_detail_requests,pu.last_sync_status,pu.last_sync_error,pu.created_at,pu.updated_at
             ORDER BY pu.last_requested_at DESC,pu.full_name) item"#).bind(text).bind(&pattern).bind(size).bind(page.saturating_sub(1).saturating_mul(size)).fetch_all(&state.runtime.pool).await?;
@@ -5030,43 +4487,6 @@ async fn admin_repo_governance_overview(
     }
 }
 
-async fn admin_translation_batch_detail(
-    State(state): State<PostgresServerState>,
-    session: Session,
-    Path(batch_id): Path<String>,
-) -> axum::response::Response {
-    use sqlx::Row;
-    if let Err(status) = require_admin(&state, &session).await {
-        return (status, Json(json!({"code":"admin_required"}))).into_response();
-    }
-    let result=async{
-        let batch=sqlx::query_as::<_,crate::translation_admin_types::AdminTranslationBatchRow>("SELECT id,status,trigger_reason,worker_slot::bigint AS worker_slot,request_count::bigint AS request_count,item_count::bigint AS item_count,estimated_input_tokens::bigint AS estimated_input_tokens,error_text,created_at::text AS created_at,started_at::text AS started_at,finished_at::text AS finished_at,updated_at::text AS updated_at FROM public.translation_batches WHERE id=$1").bind(&batch_id).fetch_optional(&state.runtime.pool).await?;
-        let Some(batch)=batch else{return Ok::<_,sqlx::Error>(None)};
-        let rows=sqlx::query("SELECT w.id AS work_item_id,b.entity_id,b.kind,b.variant,CASE WHEN b.result_status IS NOT NULL AND b.result_status!='' THEN b.result_status WHEN w.result_status IS NOT NULL AND w.result_status!='' THEN w.result_status WHEN w.status='queued' OR w.status IS NULL THEN 'queued' ELSE 'running' END AS result_status,w.title_zh,w.summary_md,w.body_md,COALESCE(b.error_text,w.error_text) AS error_text,(SELECT MIN(r.producer_ref) FROM public.translation_requests r WHERE r.work_item_id=w.id) AS producer_ref FROM public.translation_batch_items b JOIN public.translation_work_items w ON w.id=b.work_item_id WHERE b.batch_id=$1 ORDER BY b.item_index,w.id").bind(&batch_id).fetch_all(&state.runtime.pool).await?;
-        let mut summary=crate::translation_admin_types::AdminTranslationBatchResultSummary::default();
-        let mut items=Vec::new();
-        for row in rows{
-            let status:String=row.try_get("result_status")?;match status.as_str(){"ready"=>summary.ready+=1,"error"=>summary.error+=1,"missing"=>summary.missing+=1,"disabled"=>summary.disabled+=1,"queued"=>summary.queued+=1,"running"=>summary.running+=1,_=>{}}
-            let item=crate::translation_types::TranslationResultItem{producer_ref:row.try_get::<Option<String>,_>("producer_ref")?.unwrap_or_else(||"(shared)".to_owned()),entity_id:row.try_get("entity_id")?,kind:row.try_get("kind")?,variant:row.try_get("variant")?,status,title_zh:row.try_get("title_zh")?,summary_md:row.try_get("summary_md")?,body_md:row.try_get("body_md")?,reading:None,error:row.try_get("error_text")?,work_item_id:Some(row.try_get("work_item_id")?),batch_id:Some(batch_id.clone())};
-            items.push(crate::translation_admin_types::admin_translation_result_item(item));
-        }
-        let calls=sqlx::query_as::<_,crate::translation_admin_types::AdminTranslationLinkedLlmCall>("SELECT id,status,source,model,scheduler_wait_ms,duration_ms,created_at::text AS created_at FROM public.llm_calls WHERE parent_translation_batch_id=$1 ORDER BY created_at DESC,id DESC").bind(&batch_id).fetch_all(&state.runtime.pool).await?;
-        Ok(Some(json!({"batch":batch.into_list_item(summary),"items":items,"llm_calls":calls})))
-    }.await;
-    match result {
-        Ok(Some(body)) => Json(body).into_response(),
-        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({"code":"not_found"}))).into_response(),
-        Err(error) => {
-            warn!(%error,"PostgreSQL translation batch detail failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"code":"database_error"})),
-            )
-                .into_response()
-        }
-    }
-}
-
 async fn admin_task_log(
     State(state): State<PostgresServerState>,
     session: Session,
@@ -5205,253 +4625,6 @@ async fn admin_release_freshness(
     }
 }
 
-/// Route a Release detail translation request through global admission.
-///
-/// Ownership rule: this adapter never writes `content_work_items`, never calls
-/// the provider and never publishes a projection. It resolves the canonical
-/// identity from the server-side Release row, hands it to
-/// [`crate::postgres_content::admit_release_detail_translation`], and records
-/// the per-user request row plus its requester link. `content_work_items.status`
-/// is the only terminal status; the row written here is a view of it, which is
-/// why nothing below writes `ready` or `failed` on its own authority.
-///
-/// Returns `None` for every other request kind, so this slice leaves the
-/// existing handling untouched.
-async fn admit_release_detail_request(
-    state: &PostgresServerState,
-    user_id: &str,
-    mode: &str,
-    item: &crate::translations::TranslationRequestItemInput,
-) -> Option<(StatusCode, axum::Json<Value>)> {
-    if item.kind != "release_detail" {
-        return None;
-    }
-    Some(release_detail_request_response(state, user_id, mode, item).await)
-}
-
-async fn release_detail_request_response(
-    state: &PostgresServerState,
-    user_id: &str,
-    mode: &str,
-    item: &crate::translations::TranslationRequestItemInput,
-) -> (StatusCode, axum::Json<Value>) {
-    if !matches!(mode, "async" | "wait" | "stream") {
-        return (
-            StatusCode::BAD_REQUEST,
-            axum::Json(json!({"code": "bad_request", "message": "unsupported translation mode"})),
-        );
-    }
-    let Ok(release_id) = item.entity_id.trim().parse::<i64>() else {
-        return (
-            StatusCode::BAD_REQUEST,
-            axum::Json(
-                json!({"code": "bad_request", "message": "release_id must be an integer string"}),
-            ),
-        );
-    };
-    // Authorization stays a live read; visibility is never inferred from the
-    // requester association the link records.
-    let visible = sqlx::query(
-        "SELECT sr.full_name, \
-                EXISTS(SELECT 1 FROM public.brief_release_memberships m JOIN public.briefs b ON b.id = m.brief_id WHERE b.user_id = $1 AND m.release_id = r.release_id) AS brief_visible \
-         FROM public.repo_releases r \
-         LEFT JOIN public.user_release_visible_repos sr ON sr.user_id = $1 AND sr.repo_id = r.repo_id \
-         WHERE r.release_id = $2",
-    )
-    .bind(user_id)
-    .bind(release_id)
-    .fetch_optional(&state.runtime.pool)
-    .await;
-    match visible {
-        Ok(Some(row))
-            if sqlx::Row::get::<Option<String>, _>(&row, "full_name").is_some()
-                || sqlx::Row::get::<bool, _>(&row, "brief_visible") => {}
-        Ok(_) => {
-            return (
-                StatusCode::NOT_FOUND,
-                axum::Json(json!({"code": "not_found", "message": "release not found"})),
-            );
-        }
-        Err(error) => {
-            warn!(%error, release_id, "release detail translation authorization failed");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(json!({"code": "translation_request_failed"})),
-            );
-        }
-    }
-    let fallback_model = state.ai_model.clone().unwrap_or_default();
-    let producer_ref = item.producer_ref.trim();
-    let producer_ref = if producer_ref.is_empty() {
-        format!("release_detail:{release_id}")
-    } else {
-        producer_ref.to_owned()
-    };
-    let admitted = match crate::postgres_content::admit_release_detail_translation(
-        &state.runtime.pool,
-        release_id,
-        fallback_model.as_str(),
-        producer_ref.as_str(),
-    )
-    .await
-    {
-        Ok(admitted) => admitted,
-        Err(error) => {
-            warn!(%error, release_id, "release detail translation admission failed");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(json!({"code": "translation_enqueue_failed"})),
-            );
-        }
-    };
-    let request_id = local_id::generate_local_id();
-    let now = Utc::now();
-    // The per-user row is the caller-facing adapter. Its status mirrors the
-    // global work status; it is not a second terminal writer, so `title_zh` and
-    // `body_md` stay NULL here and are read from the projection instead.
-    let request_row = sqlx::query(
-        "INSERT INTO public.translation_requests (id, mode, source, request_origin, requested_by, scope_user_id, producer_ref, kind, variant, entity_id, target_lang, max_wait_ms, source_hash, source_blocks_json, target_slots_json, work_item_id, status, result_status, created_at, updated_at) VALUES ($1, $2, 'postgres', 'user', $3, $3, $4, 'release_detail', 'detail', $5, 'zh-CN', $6, $7, $8, $9, NULL, $10, $11, $12, $12)",
-    )
-    .bind(&request_id)
-    .bind(mode)
-    .bind(user_id)
-    .bind(&producer_ref)
-    .bind(release_id.to_string())
-    .bind(item.max_wait_ms.max(0))
-    .bind(&admitted.source_hash)
-    .bind(&admitted.source_blocks_json)
-    .bind(&admitted.target_slots_json)
-    .bind(request_view_status(admitted.status.as_str()))
-    .bind(admitted.status.as_str())
-    .bind(now)
-    .execute(&state.runtime.pool)
-    .await;
-    if let Err(error) = request_row {
-        warn!(%error, release_id, "release detail translation request row failed");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(json!({"code": "translation_enqueue_failed"})),
-        );
-    }
-    if let Err(error) = crate::postgres_content::register_detail_request_link(
-        &state.runtime.pool,
-        &request_id,
-        &admitted.work_item_id,
-        user_id,
-        producer_ref.as_str(),
-        mode,
-        Some(admitted.status.as_str()),
-    )
-    .await
-    {
-        warn!(%error, release_id, "release detail requester link failed");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(json!({"code": "translation_enqueue_failed"})),
-        );
-    }
-    // Delivery semantics: `wait` blocks up to the caller's budget and then
-    // returns the current snapshot; `async`/`stream` return immediately. The
-    // work item stays the terminal writer in every mode.
-    let mut work_status = admitted.status.clone();
-    if mode == "wait" {
-        let deadline = std::time::Instant::now()
-            + Duration::from_millis(
-                u64::try_from(item.max_wait_ms.max(0))
-                    .unwrap_or(0)
-                    .min(60_000),
-            );
-        loop {
-            if matches!(
-                work_status.as_str(),
-                "ready" | "failed" | "cancelled" | "superseded"
-            ) {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            match crate::postgres_content::linked_work(&state.runtime.pool, &request_id, user_id)
-                .await
-            {
-                Some((_, status)) => work_status = status,
-                None => break,
-            }
-        }
-        let _ = crate::postgres_content::sync_linked_request_status(
-            &state.runtime.pool,
-            &request_id,
-            work_status.as_str(),
-        )
-        .await;
-    }
-    let (title_zh, body_md) = crate::postgres_content_overlay::release_detail_text(
-        &state.runtime.pool,
-        release_id,
-        work_status.as_str(),
-    )
-    .await;
-    tracing::debug!(
-        release_id,
-        work_item_id = %admitted.work_item_id,
-        ?admitted.outcome,
-        status = %work_status,
-        "release detail translation request admitted"
-    );
-    (
-        StatusCode::ACCEPTED,
-        axum::Json(release_detail_request_body(
-            &request_id,
-            &admitted.work_item_id,
-            &producer_ref,
-            release_id,
-            work_status.as_str(),
-            title_zh,
-            body_md,
-        )),
-    )
-}
-
-/// Caller-facing body for an admitted Release detail request.
-///
-/// Kept as a pure function so the wire shape is asserted by a test rather than
-/// only by the client that consumes it: `request_id`, `status`, `work_item_id`,
-/// `poll_url` and a single `result` are the pre-existing contract, and the
-/// per-user adapter must not add or drop fields as the global model takes over.
-fn release_detail_request_body(
-    request_id: &str,
-    work_item_id: &str,
-    producer_ref: &str,
-    release_id: i64,
-    work_status: &str,
-    title_zh: Option<String>,
-    body_md: Option<String>,
-) -> Value {
-    json!({
-        "request_id": request_id,
-        "work_item_id": work_item_id,
-        "status": work_status,
-        "poll_url": format!("/api/translate/requests/{request_id}"),
-        "result": {
-            "producer_ref": producer_ref,
-            "entity_id": release_id.to_string(),
-            "kind": "release_detail",
-            "variant": "detail",
-            "status": work_status,
-            "title_zh": title_zh,
-            "summary_md": body_md,
-            "body_md": body_md,
-            "error": Value::Null,
-            "error_code": Value::Null,
-            "error_summary": Value::Null,
-            "error_detail": Value::Null,
-            "work_item_id": work_item_id,
-            "batch_id": Value::Null,
-        },
-    })
-}
-
 /// Map a global work status onto the `translation_requests.status` vocabulary.
 ///
 /// The request row only has `queued`/`running`/`completed`/`failed`; the finer
@@ -5477,17 +4650,25 @@ async fn submit_translation_request(
             axum::Json(json!({"code": "unauthorized"})),
         );
     };
+    let supported_kind = |kind: &str| {
+        matches!(
+            kind.trim(),
+            "release_smart" | "announcement_smart" | "notification_smart"
+        )
+    };
     if request
         .item
         .as_ref()
-        .is_some_and(|item| crate::translation_retirement::is_retired_kind(item.kind.as_str()))
-        || request.items.as_ref().is_some_and(|items| {
-            items
-                .iter()
-                .any(|item| crate::translation_retirement::is_retired_kind(item.kind.as_str()))
-        })
+        .is_some_and(|item| !supported_kind(&item.kind))
+        || request
+            .items
+            .as_ref()
+            .is_some_and(|items| items.iter().any(|item| !supported_kind(&item.kind)))
     {
-        return crate::translation_retirement::retired_json();
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"code": "unsupported_content_kind"})),
+        );
     }
     let Some(mut item) = request
         .item
@@ -5499,20 +4680,6 @@ async fn submit_translation_request(
         );
     };
     item.kind = item.kind.trim().to_owned();
-    if !matches!(
-        item.kind.as_str(),
-        "release_smart" | "announcement_smart" | "notification_smart"
-    ) {
-        return (
-            StatusCode::BAD_REQUEST,
-            axum::Json(json!({"code": "unsupported_content_kind"})),
-        );
-    }
-    if let Some(response) =
-        admit_release_detail_request(&state, &user_id, request.mode.trim(), &item).await
-    {
-        return response;
-    }
     let now = Utc::now();
     let work_item_id = local_id::generate_local_id();
     let request_id = local_id::generate_local_id();
@@ -5655,7 +4822,7 @@ async fn get_translation_request(
         let (title_zh, body_md) = match &row {
             Ok(Some(row)) => match row.5.parse::<i64>() {
                 Ok(release_id) => {
-                    crate::postgres_content_overlay::release_detail_text(
+                    crate::postgres_content_overlay::release_detail_smart_text(
                         &state.runtime.pool,
                         release_id,
                         work_status.as_str(),
@@ -5714,25 +4881,6 @@ async fn retry_translation_request(
             axum::Json(json!({"code": "unauthorized"})),
         );
     };
-    match sqlx::query_scalar::<_, String>(
-        "SELECT kind FROM public.translation_requests WHERE id = $1 AND scope_user_id = $2",
-    )
-    .bind(&request_id)
-    .bind(&user_id)
-    .fetch_optional(&state.runtime.pool)
-    .await
-    {
-        Ok(Some(kind)) if crate::translation_retirement::is_retired_kind(kind.as_str()) => {
-            return crate::translation_retirement::retired_json();
-        }
-        Ok(_) => {}
-        Err(_) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(json!({"code": "translation_retry_failed"})),
-            );
-        }
-    }
     // A request linked to global work is retried through the global work item,
     // never by reopening a `translation.generate` row: that would make this
     // handler a second terminal writer for the same identity. Report the current
@@ -5749,7 +4897,7 @@ async fn retry_translation_request(
         {
             Ok(Some(entity_id)) => match entity_id.parse::<i64>() {
                 Ok(release_id) => {
-                    crate::postgres_content_overlay::release_detail_text(
+                    crate::postgres_content_overlay::release_detail_smart_text(
                         &state.runtime.pool,
                         release_id,
                         work_status.as_str(),
@@ -6551,30 +5699,6 @@ async fn resolve_translation_results(
         )
             .into_response());
     };
-    // Stage-A retirement: a request id that points at a retired translation
-    // kind must not be resolved into a fake ready item.
-    for request_id in request.request_ids.values() {
-        match sqlx::query_scalar::<_, String>(
-            "SELECT kind FROM public.translation_requests WHERE id = $1 AND scope_user_id = $2",
-        )
-        .bind(request_id)
-        .bind(&user_id)
-        .fetch_optional(&state.runtime.pool)
-        .await
-        {
-            Ok(Some(kind)) if crate::translation_retirement::is_retired_kind(kind.as_str()) => {
-                return Ok(crate::translation_retirement::retired_json().into_response());
-            }
-            Ok(_) => {}
-            Err(_) => {
-                return Ok((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    axum::Json(json!({"code": "translation_resolve_failed"})),
-                )
-                    .into_response());
-            }
-        }
-    }
     let overlay = crate::postgres_content_overlay::OverlayState::load(&state.runtime.pool).await;
     let fallback_model = state.ai_model.clone().unwrap_or_default();
     let announcement_sources = crate::postgres_repo_releases::load_announcement_smart_sources(
@@ -6630,7 +5754,7 @@ async fn stream_translation_request(
         {
             Ok(Some(entity_id)) => match entity_id.parse::<i64>() {
                 Ok(release_id) => {
-                    crate::postgres_content_overlay::release_detail_text(
+                    crate::postgres_content_overlay::release_detail_smart_text(
                         &state.runtime.pool,
                         release_id,
                         work_status.as_str(),
@@ -6695,206 +5819,8 @@ async fn shutdown_signal() {
 }
 
 #[cfg(test)]
-mod translation_admission_tests {
-    use super::{
-        base_translation_item, disabled_item, release_detail_request_body, request_view_status,
-        resolve_translation_results_body, smart_insufficient_item, smart_resolution_item,
-    };
-    use serde_json::{Value, json};
-
-    use crate::translations::TranslationRequestItemInput;
-
-    fn smart_request_item(entity_id: &str) -> TranslationRequestItemInput {
-        TranslationRequestItemInput {
-            producer_ref: format!("feed.smart:release:{entity_id}"),
-            kind: "release_smart".to_owned(),
-            variant: "feed_card".to_owned(),
-            entity_id: entity_id.to_owned(),
-            target_lang: "zh-CN".to_owned(),
-            max_wait_ms: 500,
-            source_blocks: Vec::new(),
-            target_slots: vec!["title_zh".to_owned(), "body_md".to_owned()],
-        }
-    }
-
-    fn projection(
-        status: &str,
-        payload: Value,
-    ) -> crate::postgres_content_overlay::ContentProjection {
-        crate::postgres_content_overlay::ContentProjection {
-            status: status.to_owned(),
-            payload,
-        }
-    }
-
-    /// The web client reads `items`; the retired admin-style envelope
-    /// (`resolved`/`status`) makes every feed smart trigger throw on page load.
-    #[test]
-    fn resolve_results_use_the_items_envelope() {
-        let item = smart_request_item("42");
-        let body = resolve_translation_results_body(vec![base_translation_item(&item)]);
-        assert!(body.get("items").is_some());
-        assert!(body.get("resolved").is_none());
-        assert_eq!(
-            body["items"].as_array().map(Vec::len),
-            Some(1),
-            "one request item must produce one result item"
-        );
-    }
-
-    #[test]
-    fn ready_polishing_projection_maps_to_a_ready_feed_item() {
-        let item = smart_request_item("42");
-        let body = smart_resolution_item(
-            &item,
-            Some(&projection(
-                "ready",
-                json!({"title_zh": "项目 v1", "summary_md": "- 新增"}),
-            )),
-            None,
-        );
-        assert_eq!(body["status"], "ready");
-        assert_eq!(body["producer_ref"], "feed.smart:release:42");
-        assert_eq!(body["entity_id"], "42");
-        assert_eq!(body["kind"], "release_smart");
-        assert_eq!(body["title_zh"], "项目 v1");
-        assert_eq!(body["body_md"], "- 新增");
-    }
-
-    #[test]
-    fn queued_polishing_projection_stays_pending() {
-        let body = smart_resolution_item(
-            &smart_request_item("42"),
-            Some(&projection("queued", json!({}))),
-            None,
-        );
-        assert_eq!(body["status"], "queued");
-    }
-
-    #[test]
-    fn failed_polishing_projection_carries_a_classified_error() {
-        let body = smart_resolution_item(
-            &smart_request_item("42"),
-            Some(&projection(
-                "failed",
-                json!({"error_summary": "AI response missing content"}),
-            )),
-            None,
-        );
-        assert_eq!(body["status"], "failed");
-        assert_eq!(body["error_code"], "empty_content");
-        assert_eq!(body["body_md"], Value::Null);
-    }
-
-    #[test]
-    fn insufficient_polishing_answer_is_terminal_without_an_error_code() {
-        let body = smart_insufficient_item(&smart_request_item("42"));
-        assert_eq!(body["status"], "missing");
-        assert_eq!(body["error"], "no_valuable_version_info");
-        assert_eq!(body["error_code"], Value::Null);
-    }
-
-    #[test]
-    fn malformed_item_is_disabled_instead_of_failing_its_chunk() {
-        let body = disabled_item(&smart_request_item("not-an-id"));
-        assert_eq!(body["status"], "disabled");
-        assert_eq!(body["producer_ref"], "feed.smart:release:not-an-id");
-    }
-
-    #[test]
-    fn failed_polishing_work_surfaces_the_structured_failure() {
-        let failure = crate::postgres_content_overlay::PolishingFailureDetail {
-            work_item_id: "work-1".to_owned(),
-            failure_class: Some("rate_limited".to_owned()),
-            error_code: Some("rate_limited".to_owned()),
-            error_summary: Some("上游请求被限流".to_owned()),
-        };
-        let body = smart_resolution_item(
-            &smart_request_item("42"),
-            Some(&projection("failed", json!({}))),
-            Some(&failure),
-        );
-        assert_eq!(body["status"], "failed");
-        assert_eq!(body["error_code"], "rate_limited");
-        assert_eq!(body["error_summary"], "上游请求被限流");
-        assert_eq!(body["error"], "上游请求被限流");
-    }
-
-    #[test]
-    fn ready_polishing_projection_strips_reading_evidence() {
-        let body = smart_resolution_item(
-            &smart_request_item("42"),
-            Some(&projection(
-                "ready",
-                json!({
-                    "title_zh": "项目 v1",
-                    "summary_md": "- 新增",
-                    "reading": {
-                        "version": "v1",
-                        "outcome": "changes",
-                        "title": "项目 v1",
-                        "changes": [{"text": "Added nested virtualization support."}],
-                        "machine_materials": [],
-                        "evidence": [{"kind": "release_text", "reference": "42"}]
-                    }
-                }),
-            )),
-            None,
-        );
-        assert_eq!(body["status"], "ready");
-        assert!(
-            body["reading"].get("evidence").is_none(),
-            "server-side evidence must not reach the browser"
-        );
-    }
-
-    /// The per-user adapter keeps the pre-existing wire shape while the global
-    /// model owns the work: the same top-level keys, one `result`, and the
-    /// caller-facing fields the web client already reads.
-    #[test]
-    fn release_detail_request_keeps_the_existing_wire_shape() {
-        let body = release_detail_request_body(
-            "request-1",
-            "work-1",
-            "release_detail:42",
-            42,
-            "ready",
-            Some("项目 v1".to_owned()),
-            Some("发布说明".to_owned()),
-        );
-        let object = body.as_object().expect("body is an object");
-        let mut keys = object.keys().map(String::as_str).collect::<Vec<_>>();
-        keys.sort_unstable();
-        assert_eq!(
-            keys,
-            ["poll_url", "request_id", "result", "status", "work_item_id"],
-            "the adapter must not change the submission envelope"
-        );
-        assert_eq!(body["status"], "ready");
-        assert_eq!(body["poll_url"], "/api/translate/requests/request-1");
-        let result = body["result"].as_object().expect("result is an object");
-        for field in [
-            "producer_ref",
-            "entity_id",
-            "kind",
-            "variant",
-            "status",
-            "title_zh",
-            "summary_md",
-            "body_md",
-            "error",
-            "error_code",
-            "error_summary",
-            "error_detail",
-            "work_item_id",
-            "batch_id",
-        ] {
-            assert!(result.contains_key(field), "result is missing {field}");
-        }
-        assert_eq!(result["entity_id"], "42");
-        assert_eq!(result["work_item_id"], "work-1");
-        assert_eq!(result["body_md"], "发布说明");
-    }
+mod content_request_tests {
+    use super::request_view_status;
 
     /// The request row's coarse status is a projection of the global status; it
     /// must never claim a terminal state the work item does not have.

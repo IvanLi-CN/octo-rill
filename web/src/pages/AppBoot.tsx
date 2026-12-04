@@ -101,7 +101,7 @@ function DashboardBootHeader(_props: { me: MeResponse }) {
 							className="text-muted-foreground hidden text-sm font-medium leading-snug sm:block"
 							data-dashboard-boot-brand-subtitle
 						>
-							GitHub 动态 · 中文翻译 · 日报与 Inbox
+							GitHub 动态 · 中文润色 · 日报与 Inbox
 						</p>
 					</div>
 				</div>

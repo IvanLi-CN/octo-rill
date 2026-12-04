@@ -72,7 +72,6 @@ struct AdminDashboardSummary {
 
 #[derive(Debug, Serialize)]
 struct AdminDashboardOngoingTaskBreakdown {
-    translations: i64,
     sync: i64,
     briefs: i64,
     operations: i64,
@@ -159,10 +158,6 @@ struct AdminDashboardTrendPoint {
     label: String,
     total_users: i64,
     active_users: i64,
-    translations_total: i64,
-    translations_failed: i64,
-    translations_partial: i64,
-    translations_business_failed: i64,
     sync_total: i64,
     sync_failed: i64,
     sync_partial: i64,
@@ -184,10 +179,6 @@ impl AdminDashboardTrendPoint {
             label: date.get(5..).unwrap_or(date).to_owned(),
             total_users: 0,
             active_users: 0,
-            translations_total: 0,
-            translations_failed: 0,
-            translations_partial: 0,
-            translations_business_failed: 0,
             sync_total: 0,
             sync_failed: 0,
             sync_partial: 0,
@@ -235,12 +226,6 @@ impl AdminDashboardTrendPoint {
         business_failed: i64,
     ) {
         let (total_field, failed_field, partial_field, business_failed_field) = match group {
-            "translation" => (
-                &mut self.translations_total,
-                &mut self.translations_failed,
-                &mut self.translations_partial,
-                &mut self.translations_business_failed,
-            ),
             "sync" => (
                 &mut self.sync_total,
                 &mut self.sync_failed,
@@ -269,10 +254,6 @@ impl AdminDashboardTrendPoint {
 
     /// Realtime status items replace the pre-aggregated rollup for today.
     fn reset_task_groups(&mut self) {
-        self.translations_total = 0;
-        self.translations_failed = 0;
-        self.translations_partial = 0;
-        self.translations_business_failed = 0;
         self.sync_total = 0;
         self.sync_failed = 0;
         self.sync_partial = 0;
@@ -569,10 +550,8 @@ async fn load_today_live_snapshot(
     let queued_tasks = count_live_tasks_by_status(pool, jobs::STATUS_QUEUED).await?;
     let running_tasks = count_live_tasks_by_status(pool, jobs::STATUS_RUNNING).await?;
     let ongoing_by_task = load_ongoing_counts(pool).await?;
-    let ongoing_tasks_total = ongoing_by_task.translations
-        + ongoing_by_task.sync
-        + ongoing_by_task.briefs
-        + ongoing_by_task.operations;
+    let ongoing_tasks_total =
+        ongoing_by_task.sync + ongoing_by_task.briefs + ongoing_by_task.operations;
 
     let specs = admin_job_groups::runtime_task_specs().collect::<Vec<_>>();
     let mut items = Vec::with_capacity(specs.len());
@@ -691,7 +670,6 @@ async fn load_ongoing_counts(pool: &PgPool) -> anyhow::Result<AdminDashboardOngo
     .fetch_all(pool)
     .await?;
     let mut breakdown = AdminDashboardOngoingTaskBreakdown {
-        translations: 0,
         sync: 0,
         briefs: 0,
         operations: 0,
@@ -701,7 +679,6 @@ async fn load_ongoing_counts(pool: &PgPool) -> anyhow::Result<AdminDashboardOngo
             continue;
         };
         match group.key {
-            "translation" => breakdown.translations += total,
             "sync" => breakdown.sync += total,
             "briefs" => breakdown.briefs += total,
             "operations" => breakdown.operations += total,
@@ -842,13 +819,13 @@ mod tests {
         let mut point = AdminDashboardTrendPoint::empty("2026-11-22");
         point.apply_status_item(&status_item(
             admin_job_groups::TASK_TRANSLATION_GENERATE,
-            "translation",
+            "operations",
             3,
             1,
         ));
         point.apply_status_item(&status_item(
-            jobs::TASK_TRANSLATE_RELEASE_BATCH,
-            "translation",
+            crate::postgres_tasks::TASK_POLISH_BACKFILL,
+            "operations",
             2,
             0,
         ));
@@ -858,15 +835,14 @@ mod tests {
             4,
             2,
         ));
-        assert_eq!(point.translations_total, 5);
-        assert_eq!(point.translations_failed, 1);
+        assert_eq!(point.operations_total, 5);
+        assert_eq!(point.operations_failed, 1);
         assert_eq!(point.sync_total, 4);
         assert_eq!(point.sync_failed, 2);
         assert_eq!(point.briefs_total, 0);
-        assert_eq!(point.operations_total, 0);
 
         point.reset_task_groups();
-        assert_eq!(point.translations_total, 0);
+        assert_eq!(point.operations_total, 0);
         assert_eq!(point.sync_total, 0);
     }
 }

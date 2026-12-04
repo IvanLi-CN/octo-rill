@@ -94,12 +94,6 @@ function makeReleaseFeedItem(input: {
 		subject_type: null,
 		html_url: `https://github.com/owner/repo/releases/tag/${input.tag}`,
 		unread: null,
-		translated: {
-			lang: "zh-CN",
-			status: "missing",
-			title: null,
-			summary: null,
-		},
 		smart: {
 			lang: "zh-CN",
 			status: "disabled",
@@ -431,8 +425,8 @@ async function installDashboardBriefMocks(
 						variant: item.variant ?? "feed_card",
 						status: "ready",
 						title_zh: `Release ${entityId}`,
-						summary_md: "Mock translation summary",
-						body_md: `Mock translation body for ${entityId}`,
+						summary_md: "Mock polish summary",
+						body_md: `Mock polish body for ${entityId}`,
 						error: null,
 						error_code: null,
 						error_summary: null,

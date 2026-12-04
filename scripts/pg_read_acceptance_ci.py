@@ -47,9 +47,8 @@ EXPECTED_NOT_RUN = {
 }
 
 # Routes that return a server error because of a defect in `src/`, not because
-# CI cannot exercise them. Empty: the two known decode mismatches (`briefs`
-# timestamptz read as `String`, `translation_batches.item_count` read as `i64`)
-# are fixed in the same change that emptied this map. Any new entry must name
+# CI cannot exercise them. Empty: the known `briefs` timestamptz decode mismatch
+# was fixed in the same change that emptied this map. Any new entry must name
 # the exact mismatch, and it is removed once the route passes.
 EXPECTED_FAILURES = {}
 

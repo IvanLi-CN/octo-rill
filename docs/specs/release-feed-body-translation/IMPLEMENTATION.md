@@ -9,4 +9,4 @@
 - Summary: 已由 release-translation-input-budget-runtime 接替；historical body-limit contract superseded by release-translation-input-budget-runtime LLM-input-budget chunk translation, while Dashboard feed retryable translated errors now auto-rescue once per page session and show a neutral waiting state during the rescue window
 - Spec: [SPEC.md](./SPEC.md)
 - History: [HISTORY.md](./HISTORY.md)
-- Superseded by: [../release-translation-input-budget-runtime/SPEC.md](../release-translation-input-budget-runtime/SPEC.md)
+- Superseded by: [../translation-retirement/SPEC.md](../translation-retirement/SPEC.md)

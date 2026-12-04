@@ -23,8 +23,6 @@ function socialPreviewDataUrl(title: string, accent: string, body: string) {
 type ApiOptions = {
 	releaseId: string;
 	detailTitle: string;
-	translatedTitle: string;
-	translatedSummary: string;
 	feedTimestamp: string;
 	detailPublishedAt: string;
 	briefId: string;
@@ -35,50 +33,31 @@ type ApiOptions = {
 	briefCreatedAt: string;
 	detailBody?: string;
 	withReactionFeed?: boolean;
-	withAutoTranslateFeed?: boolean;
-	withAutoTranslateReactions?: boolean;
+	withReleaseFeed?: boolean;
+	withReleaseFeedReactions?: boolean;
 	aiDisabledFeed?: boolean;
-	autoTranslateFeedCount?: number;
-	autoTranslateInitialReadyIds?: string[];
-	autoTranslateInitialErrorIds?: string[];
-	autoTranslateInitialErrorPayloads?: Record<string, TranslationErrorPayload>;
-	autoTranslateDisabledIds?: string[];
-	autoTranslateResolveStatuses?: Record<string, "ready" | "missing" | "error">;
-	autoTranslateResolveFailureCount?: number;
-	autoTranslateResolveDelayMs?: number;
-	autoTranslateResolveGate?: Promise<void>;
-	autoTranslateAppendPageErrorIds?: string[];
-	autoTranslateAppendCursor?: string | null;
-	smartFeedCount?: number;
+	releaseFeedCount?: number;
+	releaseFeedAppendCursor?: string | null;
 	smartInitialReadyIds?: string[];
 	smartInitialErrorIds?: string[];
 	smartInitialAutoRetryableIds?: string[];
-	smartInitialErrorPayloads?: Record<string, TranslationErrorPayload>;
+	smartInitialErrorPayloads?: Record<string, ContentErrorPayload>;
 	smartResolveStatuses?: Record<string, "ready" | "missing" | "error">;
-	smartResolveErrors?: Record<string, TranslationErrorPayload>;
+	smartResolveErrors?: Record<string, ContentErrorPayload>;
 	smartResolveDelayMs?: number;
 	smartResolveGate?: Promise<void>;
-	releaseDetailPendingPolls?: number;
-	releaseDetailCompletionGate?: Promise<void>;
-	releaseDetailInitialStatus?: "ready" | "missing" | "error";
-	releaseDetailInitialError?: TranslationErrorPayload;
 	releaseDetailSmartInitialStatus?:
 		| "ready"
 		| "missing"
 		| "error"
 		| "insufficient";
-	releaseDetailRequestStatus?: "ready" | "error" | "disabled";
-	releaseDetailRequestError?: TranslationErrorPayload;
 };
 
 type MockApiTracker = {
-	translationResolveRequests: Array<{
+	resolveRequests: Array<{
 		entityIds: string[];
 		kinds: string[];
 	}>;
-	translationBatchEntityIds: string[][];
-	translationSingleEntityIds: string[];
-	translationRequestStatusRequestIds: string[];
 };
 
 type PendingGate = {
@@ -94,7 +73,7 @@ function createPendingGate(): PendingGate {
 	return { wait, release };
 }
 
-type TranslationErrorPayload = {
+type ContentErrorPayload = {
 	error?: string | null;
 	error_code?: string | null;
 	error_summary?: string | null;
@@ -138,44 +117,32 @@ async function expectNoHorizontalOverflow(locator: Locator) {
 	expect(metrics.scrollWidth - metrics.clientWidth).toBeLessThanOrEqual(1);
 }
 
-function makeAutoTranslateReleaseId(index: number) {
+function makeReleaseFeedId(index: number) {
 	return `200${`${index + 1}`.padStart(2, "0")}`;
 }
 
-function makeAutoTranslateFeedItems(
+function makeReleaseFeedItems(
 	count: number,
 	options?: {
 		releaseIds?: string[];
-		initialReadyIds?: string[];
-		initialErrorIds?: string[];
-		initialErrorPayloads?: Record<string, TranslationErrorPayload>;
 		smartInitialReadyIds?: string[];
 		smartInitialErrorIds?: string[];
 		smartInitialAutoRetryableIds?: string[];
-		smartInitialErrorPayloads?: Record<string, TranslationErrorPayload>;
-		autoTranslateDisabledIds?: string[];
+		smartInitialErrorPayloads?: Record<string, ContentErrorPayload>;
 		aiDisabled?: boolean;
 		withReactions?: boolean;
 	},
 ) {
-	const initialReadyIds = new Set(options?.initialReadyIds ?? []);
-	const initialErrorIds = new Set(options?.initialErrorIds ?? []);
 	const smartInitialReadyIds = new Set(options?.smartInitialReadyIds ?? []);
 	const smartInitialErrorIds = new Set(options?.smartInitialErrorIds ?? []);
 	const smartInitialAutoRetryableIds = new Set(
 		options?.smartInitialAutoRetryableIds ?? [],
 	);
-	const autoTranslateDisabledIds = new Set(
-		options?.autoTranslateDisabledIds ?? [],
-	);
 	const aiDisabled = options?.aiDisabled === true;
 	const withReactions = options?.withReactions === true;
 	return Array.from({ length: count }, (_, index) => {
-		const releaseId =
-			options?.releaseIds?.[index] ?? makeAutoTranslateReleaseId(index);
-		const initialReady = initialReadyIds.has(releaseId);
+		const releaseId = options?.releaseIds?.[index] ?? makeReleaseFeedId(index);
 		const smartReady = smartInitialReadyIds.has(releaseId);
-		const readyPayload = makeFeedTranslationPayload(releaseId);
 		const smartPayload = makeFeedSmartPayload(releaseId);
 		return {
 			kind: "release",
@@ -203,47 +170,6 @@ function makeAutoTranslateFeedItems(
 			subject_type: null,
 			html_url: `https://github.com/owner/repo/releases/tag/v${releaseId}`,
 			unread: null,
-			translated: aiDisabled
-				? {
-						lang: "zh-CN",
-						status: "disabled",
-						title: null,
-						summary: null,
-					}
-				: initialReady
-					? {
-							lang: "zh-CN",
-							status: "ready",
-							title: readyPayload.title_zh,
-							summary: readyPayload.summary_md,
-							auto_translate: true,
-						}
-					: initialErrorIds.has(releaseId)
-						? {
-								lang: "zh-CN",
-								status: "error",
-								title: null,
-								summary: null,
-								error_code:
-									options?.initialErrorPayloads?.[releaseId]?.error_code ??
-									null,
-								error_summary:
-									options?.initialErrorPayloads?.[releaseId]?.error_summary ??
-									null,
-								error_detail:
-									options?.initialErrorPayloads?.[releaseId]?.error_detail ??
-									null,
-								auto_translate: false,
-							}
-						: {
-								lang: "zh-CN",
-								status: "missing",
-								title: null,
-								summary: null,
-								...(autoTranslateDisabledIds.has(releaseId)
-									? { auto_translate: false }
-									: {}),
-							},
 			smart: aiDisabled
 				? {
 						lang: "zh-CN",
@@ -307,31 +233,11 @@ function makeAutoTranslateFeedItems(
 	});
 }
 
-function makeFeedTranslationPayload(
-	releaseId: string,
-	status: "ready" | "missing" | "error" = "ready",
-) {
-	return {
-		producer_ref: `feed.auto_translate:release:${releaseId}`,
-		entity_id: releaseId,
-		kind: "release_summary",
-		variant: "feed_body",
-		status,
-		title_zh: status === "ready" ? `发布说明 ${releaseId}` : null,
-		summary_md:
-			status === "ready" ? `这是 release ${releaseId} 的中文摘要。` : null,
-		body_md: null,
-		error: status === "error" ? `translate returned ${status}` : null,
-		work_item_id: `work-feed-${releaseId}`,
-		batch_id: `batch-feed-${releaseId}`,
-	};
-}
-
 function makeFeedSmartPayload(
 	releaseId: string,
 	status: "ready" | "missing" | "error" = "ready",
 	options?: {
-		errorPayload?: TranslationErrorPayload;
+		errorPayload?: ContentErrorPayload;
 	},
 ) {
 	const insufficient = status === "missing";
@@ -364,35 +270,6 @@ function makeFeedSmartPayload(
 	};
 }
 
-function makeReleaseDetailTranslatedPayload(
-	cfg: ApiOptions,
-	status: "ready" | "missing" | "error",
-) {
-	if (status === "ready") {
-		return {
-			lang: "zh-CN",
-			status: "ready" as const,
-			title: cfg.translatedTitle,
-			summary: cfg.translatedSummary,
-			error_code: null,
-			error_summary: null,
-			error_detail: null,
-		};
-	}
-	const errorPayload = cfg.releaseDetailInitialError;
-	return {
-		lang: "zh-CN",
-		status,
-		title: null,
-		summary: null,
-		error_code: status === "error" ? (errorPayload?.error_code ?? null) : null,
-		error_summary:
-			status === "error" ? (errorPayload?.error_summary ?? null) : null,
-		error_detail:
-			status === "error" ? (errorPayload?.error_detail ?? null) : null,
-	};
-}
-
 function makeReleaseDetailSmartPayload(
 	cfg: ApiOptions,
 	status: "ready" | "missing" | "error" | "insufficient",
@@ -420,38 +297,6 @@ function makeReleaseDetailSmartPayload(
 	};
 }
 
-function makeReleaseDetailRequestResult(
-	cfg: ApiOptions,
-	status: "queued" | "running" | "ready" | "error" | "disabled",
-) {
-	const errorPayload = cfg.releaseDetailRequestError;
-	return {
-		producer_ref: `release_detail:${cfg.releaseId}`,
-		entity_id: cfg.releaseId,
-		kind: "release_detail",
-		variant: "detail_card",
-		status,
-		title_zh: status === "ready" ? cfg.translatedTitle : null,
-		summary_md: null,
-		body_md: status === "ready" ? cfg.translatedSummary : null,
-		error:
-			status === "error"
-				? (errorPayload?.error ?? "translate returned error")
-				: null,
-		error_code: status === "error" ? (errorPayload?.error_code ?? null) : null,
-		error_summary:
-			status === "error" ? (errorPayload?.error_summary ?? null) : null,
-		error_detail:
-			status === "error" ? (errorPayload?.error_detail ?? null) : null,
-		work_item_id: "work-detail-1",
-		batch_id: "batch-detail-1",
-	};
-}
-
-function makeFeedRequestId(releaseId: string) {
-	return `req-feed-${releaseId}`;
-}
-
 async function installApiMocks(
 	page: Page,
 	options?: Partial<ApiOptions>,
@@ -459,8 +304,6 @@ async function installApiMocks(
 	const cfg: ApiOptions = {
 		releaseId: "123",
 		detailTitle: "Release 123",
-		translatedTitle: "发布说明 123",
-		translatedSummary: "这是 release 123 的中文详情摘要。",
 		feedTimestamp: "2026-02-22T11:22:33Z",
 		detailPublishedAt: "2026-02-22T11:22:33Z",
 		briefId: "brief-2026-02-23",
@@ -469,23 +312,14 @@ async function installApiMocks(
 		briefWindowEnd: "2026-02-23T00:00:00Z",
 		briefMarkdown: `[repo/v1.2.3](${buildCanonicalReleaseHref("owner", "repo", "v1.2.3")})`,
 		briefCreatedAt: "2026-02-23T08:00:00Z",
-		releaseDetailPendingPolls: 0,
-		releaseDetailInitialStatus: "missing",
-		releaseDetailRequestStatus: "ready",
-		autoTranslateFeedCount: 18,
+		releaseFeedCount: 18,
 		...options,
 	};
-	const translationRequestPolls = new Map<string, number>();
-	let autoTranslateResolveFailureCount =
-		cfg.autoTranslateResolveFailureCount ?? 0;
 	let reactionTokenConfigured = false;
 	let reactionTokenMasked: string | null = null;
 	let reactionTokenCheckedAt: string | null = null;
 	const tracker: MockApiTracker = {
-		translationResolveRequests: [],
-		translationBatchEntityIds: [],
-		translationSingleEntityIds: [],
-		translationRequestStatusRequestIds: [],
+		resolveRequests: [],
 	};
 
 	await page.route("**/api/**", async (route) => {
@@ -534,12 +368,6 @@ async function installApiMocks(
 							subject_type: null,
 							html_url: "https://github.com/owner/repo/releases/tag/v1.2.3",
 							unread: null,
-							translated: {
-								lang: "zh-CN",
-								status: "ready",
-								title: cfg.translatedTitle,
-								summary: cfg.translatedSummary,
-							},
 							smart: {
 								lang: "zh-CN",
 								status: "ready",
@@ -568,36 +396,29 @@ async function installApiMocks(
 							},
 						},
 					]
-				: cfg.withAutoTranslateFeed
-					? cursor && cfg.autoTranslateAppendCursor === cursor
-						? makeAutoTranslateFeedItems(1, {
-								releaseIds: cfg.autoTranslateAppendPageErrorIds,
-								initialErrorIds: cfg.autoTranslateAppendPageErrorIds,
-								initialErrorPayloads: cfg.autoTranslateInitialErrorPayloads,
+				: cfg.withReleaseFeed
+					? cursor && cfg.releaseFeedAppendCursor === cursor
+						? makeReleaseFeedItems(1, {
 								smartInitialErrorIds: cfg.smartInitialErrorIds,
 								smartInitialAutoRetryableIds: cfg.smartInitialAutoRetryableIds,
 								smartInitialErrorPayloads: cfg.smartInitialErrorPayloads,
-								withReactions: cfg.withAutoTranslateReactions,
+								withReactions: cfg.withReleaseFeedReactions,
 							})
-						: makeAutoTranslateFeedItems(cfg.autoTranslateFeedCount ?? 18, {
-								initialReadyIds: cfg.autoTranslateInitialReadyIds,
-								initialErrorIds: cfg.autoTranslateInitialErrorIds,
-								initialErrorPayloads: cfg.autoTranslateInitialErrorPayloads,
+						: makeReleaseFeedItems(cfg.releaseFeedCount ?? 18, {
 								smartInitialReadyIds: cfg.smartInitialReadyIds,
 								smartInitialErrorIds: cfg.smartInitialErrorIds,
 								smartInitialAutoRetryableIds: cfg.smartInitialAutoRetryableIds,
 								smartInitialErrorPayloads: cfg.smartInitialErrorPayloads,
-								autoTranslateDisabledIds: cfg.autoTranslateDisabledIds,
 								aiDisabled: cfg.aiDisabledFeed,
-								withReactions: cfg.withAutoTranslateReactions,
+								withReactions: cfg.withReleaseFeedReactions,
 							})
 					: [];
 			const nextCursor =
-				cfg.withAutoTranslateFeed &&
+				cfg.withReleaseFeed &&
 				!cursor &&
-				cfg.autoTranslateAppendCursor &&
+				cfg.releaseFeedAppendCursor &&
 				items.length > 0
-					? cfg.autoTranslateAppendCursor
+					? cfg.releaseFeedAppendCursor
 					: null;
 			return json(route, { items, next_cursor: nextCursor });
 		}
@@ -722,10 +543,6 @@ async function installApiMocks(
 				published_at: cfg.detailPublishedAt,
 				is_prerelease: 0,
 				is_draft: 0,
-				translated: makeReleaseDetailTranslatedPayload(
-					cfg,
-					cfg.releaseDetailInitialStatus ?? "missing",
-				),
 				smart: makeReleaseDetailSmartPayload(
 					cfg,
 					cfg.releaseDetailSmartInitialStatus ?? "insufficient",
@@ -766,10 +583,6 @@ async function installApiMocks(
 					published_at: cfg.detailPublishedAt,
 					is_prerelease: 0,
 					is_draft: 0,
-					translated: makeReleaseDetailTranslatedPayload(
-						cfg,
-						cfg.releaseDetailInitialStatus ?? "missing",
-					),
 					smart: makeReleaseDetailSmartPayload(
 						cfg,
 						cfg.releaseDetailSmartInitialStatus ?? "insufficient",
@@ -785,15 +598,7 @@ async function installApiMocks(
 			const items = body.items ?? [];
 			const entityIds = items.map((item) => item.entity_id ?? "");
 			const kinds = items.map((item) => item.kind ?? "");
-			tracker.translationResolveRequests.push({ entityIds, kinds });
-			if (autoTranslateResolveFailureCount > 0) {
-				autoTranslateResolveFailureCount -= 1;
-				return json(
-					route,
-					{ error: { message: "transient translate results failure" } },
-					503,
-				);
-			}
+			tracker.resolveRequests.push({ entityIds, kinds });
 			if (
 				cfg.smartResolveGate &&
 				items.some((item) => item.kind === "release_smart")
@@ -807,225 +612,15 @@ async function installApiMocks(
 					setTimeout(resolve, cfg.smartResolveDelayMs),
 				);
 			}
-			if (
-				cfg.autoTranslateResolveGate &&
-				items.some((item) => item.kind === "release_summary")
-			) {
-				await cfg.autoTranslateResolveGate;
-			} else if (
-				cfg.autoTranslateResolveDelayMs &&
-				items.some((item) => item.kind === "release_summary")
-			) {
-				await new Promise((resolve) =>
-					setTimeout(resolve, cfg.autoTranslateResolveDelayMs),
-				);
-			}
 			return json(route, {
-				items: items.map((item) => {
-					const entityId = item.entity_id ?? "";
-					if (item.kind === "release_smart") {
-						return makeFeedSmartPayload(
-							entityId,
-							cfg.smartResolveStatuses?.[entityId] ?? "ready",
-							{
-								errorPayload: cfg.smartResolveErrors?.[entityId],
-							},
-						);
-					}
-					return makeFeedTranslationPayload(
-						entityId,
-						cfg.autoTranslateResolveStatuses?.[entityId] ?? "ready",
-					);
-				}),
-			});
-		}
-
-		if (req.method() === "POST" && pathname === "/api/translate/requests") {
-			const body = req.postDataJSON() as {
-				mode?: string;
-				item?: {
-					producer_ref?: string;
-					entity_id?: string;
-					kind?: string;
-					variant?: string;
-				};
-				items?: Array<{
-					producer_ref?: string;
-					entity_id?: string;
-					kind?: string;
-					variant?: string;
-				}>;
-			};
-			if (body.mode === "wait") {
-				const item = body.item;
-				if (!item || item.entity_id !== cfg.releaseId) {
-					return json(
-						route,
-						{ error: { message: "unexpected translation request" } },
-						400,
-					);
-				}
-				const requestId = `req-${item.kind ?? "translation"}-1`;
-				const isPendingReleaseDetail =
-					item.kind === "release_detail" && cfg.releaseDetailPendingPolls > 0;
-				return json(route, {
-					request_id: requestId,
-					status: isPendingReleaseDetail ? "running" : "completed",
-					result: {
-						...(item.kind === "release_detail"
-							? makeReleaseDetailRequestResult(
-									cfg,
-									isPendingReleaseDetail
-										? "running"
-										: (cfg.releaseDetailRequestStatus ?? "ready"),
-								)
-							: item.kind === "release_smart"
-								? {
-										...makeFeedSmartPayload(cfg.releaseId),
-										status: isPendingReleaseDetail ? "running" : "ready",
-										title_zh: isPendingReleaseDetail
-											? null
-											: `润色 ${cfg.releaseId}`,
-										body_md: isPendingReleaseDetail
-											? null
-											: `- 润色 ${cfg.releaseId} 的版本变化。\n- 方便主人快速读懂 release。`,
-									}
-								: {
-										producer_ref:
-											item.producer_ref ??
-											`feed.auto_translate:release:${cfg.releaseId}`,
-										entity_id: cfg.releaseId,
-										kind: item.kind ?? "release_summary",
-										variant: item.variant ?? "feed_body",
-										status: isPendingReleaseDetail ? "running" : "ready",
-										title_zh: isPendingReleaseDetail
-											? null
-											: cfg.translatedTitle,
-										summary_md: isPendingReleaseDetail
-											? null
-											: cfg.translatedSummary,
-										body_md: null,
-										error: null,
-										error_code: null,
-										error_summary: null,
-										error_detail: null,
-										work_item_id: "work-feed-1",
-										batch_id: "batch-feed-1",
-									}),
-					},
-				});
-			}
-			if (body.mode === "async" && Array.isArray(body.items)) {
-				const entityIds = body.items.map((item) => item.entity_id ?? "");
-				tracker.translationBatchEntityIds.push(entityIds);
-				return json(route, {
-					requests: body.items.map((item) => ({
-						request_id: makeFeedRequestId(item.entity_id ?? ""),
-						status: "queued",
-						producer_ref:
-							item.producer_ref ??
-							(item.kind === "release_smart"
-								? `feed.smart:release:${item.entity_id ?? ""}`
-								: `feed.auto_translate:release:${item.entity_id ?? ""}`),
-						entity_id: item.entity_id ?? "",
-						kind: item.kind ?? "release_summary",
-						variant:
-							item.variant ??
-							(item.kind === "release_smart" ? "feed_card" : "feed_body"),
-					})),
-				});
-			}
-			if (body.mode === "async" && body.item) {
-				const entityId = body.item.entity_id ?? "";
-				tracker.translationSingleEntityIds.push(entityId);
-				return json(route, {
-					request_id: makeFeedRequestId(entityId),
-					status: "queued",
-					result:
-						body.item.kind === "release_detail"
-							? {
-									producer_ref: `release_detail:${entityId}`,
-									entity_id: entityId,
-									kind: "release_detail",
-									variant: "detail_card",
-									status: "queued",
-									title_zh: null,
-									summary_md: null,
-									body_md: null,
-									error: null,
-									work_item_id: "work-detail-1",
-									batch_id: "batch-detail-1",
-								}
-							: body.item.kind === "release_smart"
-								? {
-										...makeFeedSmartPayload(entityId),
-										status: "queued",
-										title_zh: null,
-										body_md: null,
-									}
-								: {
-										...makeFeedTranslationPayload(entityId),
-										status: "queued",
-										title_zh: null,
-										summary_md: null,
-									},
-				});
-			}
-			return json(
-				route,
-				{ error: { message: "unsupported translation mode" } },
-				400,
-			);
-		}
-
-		if (
-			req.method() === "GET" &&
-			pathname.startsWith("/api/translate/requests/")
-		) {
-			const requestId = pathname.split("/").at(-1);
-			if (!requestId) {
-				return json(route, { error: { message: "missing request id" } }, 400);
-			}
-			tracker.translationRequestStatusRequestIds.push(requestId);
-			const polls = translationRequestPolls.get(requestId) ?? 0;
-			translationRequestPolls.set(requestId, polls + 1);
-			const isPendingReleaseDetail =
-				requestId === "req-release_detail-1" &&
-				polls < cfg.releaseDetailPendingPolls;
-			if (
-				requestId === "req-release_detail-1" &&
-				!isPendingReleaseDetail &&
-				cfg.releaseDetailCompletionGate
-			) {
-				await cfg.releaseDetailCompletionGate;
-			}
-			if (requestId.startsWith("req-feed-")) {
-				const releaseId = requestId.replace("req-feed-", "");
-				return json(route, {
-					request_id: requestId,
-					status: "completed",
-					result: makeFeedTranslationPayload(releaseId),
-				});
-			}
-			if (requestId.startsWith("req-smart-")) {
-				const releaseId = requestId.replace("req-smart-", "");
-				return json(route, {
-					request_id: requestId,
-					status: "completed",
-					result: makeFeedSmartPayload(
-						releaseId,
-						cfg.smartResolveStatuses?.[releaseId] ?? "ready",
+				items: items.map((item) =>
+					makeFeedSmartPayload(
+						item.entity_id ?? "",
+						cfg.smartResolveStatuses?.[item.entity_id ?? ""] ?? "ready",
+						{
+							errorPayload: cfg.smartResolveErrors?.[item.entity_id ?? ""],
+						},
 					),
-				});
-			}
-			return json(route, {
-				request_id: requestId,
-				status: isPendingReleaseDetail ? "running" : "completed",
-				result: makeReleaseDetailRequestResult(
-					cfg,
-					isPendingReleaseDetail
-						? "running"
-						: (cfg.releaseDetailRequestStatus ?? "ready"),
 				),
 			});
 		}
@@ -1102,29 +697,6 @@ test("release detail opened from a brief deep link restores the same brief on cl
 	).toHaveAttribute("aria-pressed", "true");
 });
 
-test.fixme("detail translate button updates card content", async ({ page }) => {
-	await installApiMocks(page);
-
-	await page.goto("/?tab=briefs&release=123");
-	await expect(page.getByText(/Cannot read properties/i)).toHaveCount(0);
-
-	await expect(
-		page.getByRole("heading", { name: "Release 123" }),
-	).toBeVisible();
-	await page.getByRole("tab", { name: "翻译" }).click();
-	await expect(
-		page.getByRole("heading", { name: "发布说明 123" }),
-	).toBeVisible();
-	await expect(
-		page.getByText("这是 release 123 的中文详情摘要。", { exact: true }),
-	).toBeVisible();
-
-	await page.getByRole("tab", { name: "原文" }).click();
-	await expect(
-		page.getByRole("heading", { name: "Release 123" }),
-	).toBeVisible();
-});
-
 test("detail dialog defaults to smart when smart content is ready", async ({
 	page,
 }) => {
@@ -1199,12 +771,6 @@ test("shared markdown compacts raw GitHub links and keeps long links wrapped", a
 			`  - 文件行号锚点保持可读：${rawFileLineUrl}`,
 			`  - 长文档链接继续保留原文并允许换行：${rawDocsUrl}`,
 		].join("\n"),
-		translatedSummary: [
-			`- 原始 commit autolink 会压缩成短 SHA：${rawCommitUrl}`,
-			`- 文件行号锚点应保持可读：${rawFileLineUrl}`,
-			`- 编码 compare ref 应显示为版本范围：${rawEncodedCompareUrl}`,
-			`- 长状态页链接继续保留原文并允许换行：${rawStatusUrl}`,
-		].join("\n"),
 		detailBody: [
 			`- 原始 commit autolink 会压缩成短 SHA：${rawCommitUrl}`,
 			`- 文件行号锚点应保持可读：${rawFileLineUrl}`,
@@ -1259,155 +825,6 @@ test("shared markdown compacts raw GitHub links and keeps long links wrapped", a
 	await expectNoHorizontalOverflow(
 		detailDialog.locator('[data-markdown-root="true"]').first(),
 	);
-});
-
-test.fixme("detail translate keeps polling an in-flight request until the result is ready", async ({
-	page,
-}) => {
-	const translationCompletionGate = createPendingGate();
-	const tracker = await installApiMocks(page, {
-		releaseDetailPendingPolls: 2,
-		releaseDetailCompletionGate: translationCompletionGate.wait,
-		releaseDetailSmartInitialStatus: "ready",
-	});
-
-	await page.goto("/?tab=briefs&release=123");
-	await expect(page.getByText(/Cannot read properties/i)).toHaveCount(0);
-
-	const detailDialog = page.getByRole("dialog", { name: "Release 详情" });
-	await expect(detailDialog).toBeVisible({ timeout: 15_000 });
-	await expect(detailDialog.getByRole("tab", { name: "翻译" })).toBeEnabled({
-		timeout: 15_000,
-	});
-	await detailDialog.getByRole("tab", { name: "翻译" }).click();
-	await expect(
-		detailDialog.getByRole("tab", { name: "翻译中…", selected: true }),
-	).toBeVisible();
-	await expect(
-		detailDialog.getByRole("heading", { name: "Release 123" }),
-	).toBeVisible();
-	await expect
-		.poll(
-			() =>
-				tracker.translationRequestStatusRequestIds.filter(
-					(requestId) => requestId === "req-release_detail-1",
-				).length,
-		)
-		.toBeGreaterThanOrEqual(3);
-	await expect(
-		detailDialog.getByRole("heading", { name: "发布说明 123" }),
-	).toHaveCount(0);
-	translationCompletionGate.release();
-	await expect(
-		detailDialog.getByRole("heading", { name: "发布说明 123" }),
-	).toBeVisible();
-	await expect(
-		detailDialog.getByText("这是 release 123 的中文详情摘要。", {
-			exact: true,
-		}),
-	).toBeVisible();
-	await expect(page.getByText("translation wait timeout")).toHaveCount(0);
-});
-
-test.fixme("detail translate failure keeps the last ready translation visible and falls back to toast", async ({
-	page,
-}) => {
-	await installApiMocks(page, {
-		releaseDetailInitialStatus: "ready",
-		releaseDetailRequestStatus: "error",
-		releaseDetailRequestError: {
-			error: "release detail translation failed to preserve markdown structure",
-			error_code: "markdown_structure_mismatch",
-			error_summary: "Markdown 结构校验失败",
-			error_detail:
-				"release detail translation failed to preserve markdown structure",
-		},
-	});
-
-	await page.goto("/?tab=briefs&release=123");
-	const detailDialog = page.getByRole("dialog", { name: "Release 详情" });
-	await expect(detailDialog).toBeVisible({ timeout: 15_000 });
-	const translationTab = detailDialog.getByRole("tab", { name: "翻译" });
-	await expect(translationTab).toBeEnabled({ timeout: 15_000 });
-	await translationTab.click();
-	await expect(
-		detailDialog.getByRole("heading", { name: "发布说明 123" }),
-	).toBeVisible();
-	await expect(
-		detailDialog.getByText("这是 release 123 的中文详情摘要。", {
-			exact: true,
-		}),
-	).toBeVisible();
-
-	await translationTab.click();
-
-	await expect(
-		detailDialog.getByRole("heading", { name: "发布说明 123" }),
-	).toBeVisible();
-	await expect(
-		detailDialog.getByText("这是 release 123 的中文详情摘要。", {
-			exact: true,
-		}),
-	).toBeVisible();
-	await expect(detailDialog.getByRole("tab", { name: "原文" })).toBeVisible();
-	await expect(
-		detailDialog.getByRole("button", { name: "查看原文" }),
-	).toHaveCount(0);
-	await expect(page.getByText("翻译失败", { exact: true })).toBeVisible();
-	await expect(
-		page.getByText("Markdown 结构校验失败", { exact: true }),
-	).toBeVisible();
-});
-
-test.fixme("detail retry failure stays visible after switching to the original text", async ({
-	page,
-}) => {
-	await installApiMocks(page, {
-		releaseDetailInitialStatus: "error",
-		releaseDetailSmartInitialStatus: "ready",
-		releaseDetailInitialError: {
-			error: "release detail translation failed to preserve markdown structure",
-			error_code: "markdown_structure_mismatch",
-			error_summary: "Markdown 结构校验失败",
-			error_detail:
-				"release detail translation failed to preserve markdown structure",
-		},
-		releaseDetailRequestStatus: "error",
-		releaseDetailRequestError: {
-			error: "release detail translation failed to preserve markdown structure",
-			error_code: "markdown_structure_mismatch",
-			error_summary: "Markdown 结构校验失败",
-			error_detail:
-				"release detail translation failed to preserve markdown structure",
-		},
-	});
-
-	await page.goto("/?tab=briefs&release=123");
-	const detailDialog = page.getByRole("dialog", { name: "Release 详情" });
-	await expect(detailDialog.getByRole("tab", { name: "翻译" })).toBeEnabled({
-		timeout: 15_000,
-	});
-	await detailDialog.getByRole("tab", { name: "翻译" }).click();
-	await expect(
-		detailDialog.getByText("翻译失败", { exact: true }),
-	).toBeVisible();
-	await expect(
-		detailDialog.getByRole("button", { name: "重试翻译" }),
-	).toBeEnabled();
-
-	await detailDialog.getByRole("button", { name: "查看原文" }).click();
-	await expect(
-		detailDialog.getByRole("heading", { name: "Release 123" }),
-	).toBeVisible();
-	await expect(detailDialog.getByText("fix A", { exact: true })).toBeVisible();
-
-	await detailDialog.getByRole("tab", { name: "翻译" }).click();
-	await expect(
-		detailDialog.getByText("翻译失败", { exact: true }),
-	).toBeVisible();
-	await expect(
-		detailDialog.getByText("Markdown 结构校验失败", { exact: true }),
-	).toBeVisible();
 });
 
 test("reaction fallback lets users configure PAT inline from the dialog", async ({
@@ -1589,8 +1006,8 @@ test("feed smart lane auto generates for visible cards by default", async ({
 	page,
 }) => {
 	const tracker = await installApiMocks(page, {
-		withAutoTranslateFeed: true,
-		autoTranslateFeedCount: 12,
+		withReleaseFeed: true,
+		releaseFeedCount: 12,
 	});
 
 	await page.goto("/?tab=releases");
@@ -1601,17 +1018,17 @@ test("feed smart lane auto generates for visible cards by default", async ({
 	await expect
 		.poll(
 			() =>
-				tracker.translationResolveRequests.filter((request) =>
+				tracker.resolveRequests.filter((request) =>
 					request.kinds.every((kind) => kind === "release_smart"),
 				).length,
 		)
 		.toBeGreaterThan(0);
 
 	expect(
-		tracker.translationResolveRequests.some(
+		tracker.resolveRequests.some(
 			(request) =>
 				request.kinds.every((kind) => kind === "release_smart") &&
-				request.entityIds.includes(makeAutoTranslateReleaseId(0)),
+				request.entityIds.includes(makeReleaseFeedId(0)),
 		),
 	).toBe(true);
 	await expect(page.getByRole("heading", { name: "润色 20001" })).toBeVisible();
@@ -1625,11 +1042,10 @@ test("feed smart lane auto generates for visible cards by default", async ({
 test("feed page default selector switches current cards and persists after reload", async ({
 	page,
 }) => {
-	const releaseId = makeAutoTranslateReleaseId(0);
+	const releaseId = makeReleaseFeedId(0);
 	await installApiMocks(page, {
-		withAutoTranslateFeed: true,
-		autoTranslateFeedCount: 1,
-		autoTranslateInitialReadyIds: [releaseId],
+		withReleaseFeed: true,
+		releaseFeedCount: 1,
 		smartInitialReadyIds: [releaseId],
 	});
 
@@ -1649,74 +1065,12 @@ test("feed page default selector switches current cards and persists after reloa
 	).toBeVisible();
 });
 
-test.fixme("feed persisted translated page default replays on-demand translation after reload", async ({
-	page,
-}) => {
-	const releaseId = makeAutoTranslateReleaseId(0);
-	const tracker = await installApiMocks(page, {
-		withAutoTranslateFeed: true,
-		autoTranslateFeedCount: 1,
-		autoTranslateDisabledIds: [releaseId],
-		smartInitialReadyIds: [releaseId],
-	});
-
-	await page.addInitScript(() => {
-		window.localStorage.setItem(
-			"octo-rill.dashboard.releaseDefaultLane",
-			"translated",
-		);
-	});
-
-	await page.goto("/?tab=releases");
-	await expect
-		.poll(() =>
-			tracker.translationResolveRequests.some(
-				(request) =>
-					request.kinds.every((kind) => kind === "release_summary") &&
-					request.entityIds.includes(releaseId),
-			),
-		)
-		.toBe(true);
-	await expect(
-		page.getByRole("heading", { name: `发布说明 ${releaseId}` }),
-	).toBeVisible();
-});
-
-test.fixme("feed page default selector triggers on-demand translation for manual lanes", async ({
-	page,
-}) => {
-	const releaseId = makeAutoTranslateReleaseId(0);
-	const tracker = await installApiMocks(page, {
-		withAutoTranslateFeed: true,
-		autoTranslateFeedCount: 1,
-		autoTranslateDisabledIds: [releaseId],
-		smartInitialReadyIds: [releaseId],
-	});
-
-	await page.goto("/?tab=releases");
-	await expect(
-		page.getByRole("heading", { name: `润色 ${releaseId}` }),
-	).toBeVisible();
-
-	await page.getByRole("button", { name: "翻译" }).click();
-	await expect(
-		page.getByRole("heading", { name: `发布说明 ${releaseId}` }),
-	).toBeVisible();
-	expect(
-		tracker.translationResolveRequests.some(
-			(request) =>
-				request.kinds.every((kind) => kind === "release_summary") &&
-				request.entityIds.includes(releaseId),
-		),
-	).toBe(true);
-});
-
 test("feed page default selector shows original when AI lanes are unavailable", async ({
 	page,
 }) => {
 	await installApiMocks(page, {
-		withAutoTranslateFeed: true,
-		autoTranslateFeedCount: 1,
+		withReleaseFeed: true,
+		releaseFeedCount: 1,
 		aiDisabledFeed: true,
 	});
 
@@ -1745,17 +1099,16 @@ test("feed page default selector shows original when AI lanes are unavailable", 
 test("feed page default prefetch stays idle outside release tabs", async ({
 	page,
 }) => {
-	const releaseId = makeAutoTranslateReleaseId(0);
+	const releaseId = makeReleaseFeedId(0);
 	const tracker = await installApiMocks(page, {
-		withAutoTranslateFeed: true,
-		autoTranslateFeedCount: 1,
-		autoTranslateDisabledIds: [releaseId],
+		withReleaseFeed: true,
+		releaseFeedCount: 1,
 	});
 
 	await page.addInitScript(() => {
 		window.localStorage.setItem(
 			"octo-rill.dashboard.releaseDefaultLane",
-			"translated",
+			"smart",
 		);
 	});
 
@@ -1766,7 +1119,7 @@ test("feed page default prefetch stays idle outside release tabs", async ({
 	);
 	await page.waitForTimeout(500);
 	expect(
-		tracker.translationResolveRequests.some((request) =>
+		tracker.resolveRequests.some((request) =>
 			request.entityIds.includes(releaseId),
 		),
 	).toBe(false);
@@ -1775,10 +1128,10 @@ test("feed page default prefetch stays idle outside release tabs", async ({
 test("feed smart loading keeps original body visible while the smart option pulses", async ({
 	page,
 }) => {
-	const releaseId = makeAutoTranslateReleaseId(0);
+	const releaseId = makeReleaseFeedId(0);
 	await installApiMocks(page, {
-		withAutoTranslateFeed: true,
-		autoTranslateFeedCount: 1,
+		withReleaseFeed: true,
+		releaseFeedCount: 1,
 	});
 	let releaseSmartResults: (() => void) | null = null;
 	const releaseSmartResultsReady = new Promise<void>((resolve) => {
@@ -1811,51 +1164,14 @@ test("feed smart loading keeps original body visible while the smart option puls
 	).toBeVisible();
 });
 
-test.fixme("feed translated tab triggers on-demand translation when data was not preheated", async ({
-	page,
-}) => {
-	const releaseId = makeAutoTranslateReleaseId(0);
-	const tracker = await installApiMocks(page, {
-		withAutoTranslateFeed: true,
-		autoTranslateFeedCount: 6,
-		autoTranslateDisabledIds: [releaseId],
-		smartInitialReadyIds: [releaseId],
-	});
-
-	await page.goto("/?tab=releases");
-	await expect(page.getByRole("tab", { name: "发布" })).toHaveAttribute(
-		"aria-selected",
-		"true",
-	);
-	await expect(
-		page.getByRole("heading", { name: `润色 ${releaseId}` }),
-	).toBeVisible();
-
-	await page.getByRole("tab", { name: "翻译" }).first().click();
-	await expect(
-		page.getByRole("heading", { name: `发布说明 ${releaseId}` }),
-	).toBeVisible();
-	await expect(
-		page.getByText(`这是 release ${releaseId} 的中文摘要。`, { exact: true }),
-	).toBeVisible();
-	expect(
-		tracker.translationResolveRequests.some(
-			(request) =>
-				request.kinds.every((kind) => kind === "release_summary") &&
-				request.entityIds.includes(releaseId),
-		),
-	).toBe(true);
-});
-
 test("mobile release cards hide per-card lane tabs and keep GitHub as a top-right icon link", async ({
 	page,
 }) => {
 	await page.setViewportSize({ width: 390, height: 844 });
-	const releaseId = makeAutoTranslateReleaseId(0);
+	const releaseId = makeReleaseFeedId(0);
 	await installApiMocks(page, {
-		withAutoTranslateFeed: true,
-		autoTranslateFeedCount: 1,
-		autoTranslateInitialReadyIds: [releaseId],
+		withReleaseFeed: true,
+		releaseFeedCount: 1,
 		smartInitialReadyIds: [releaseId],
 	});
 
@@ -1870,7 +1186,6 @@ test("mobile release cards hide per-card lane tabs and keep GitHub as a top-righ
 	await expect(
 		releaseCard.getByRole("heading", { name: `润色 ${releaseId}` }),
 	).toBeVisible();
-	await expect(releaseCard.getByRole("tab", { name: "翻译" })).toHaveCount(0);
 	await expect(releaseCard.getByRole("button", { name: "GitHub" })).toHaveCount(
 		0,
 	);
@@ -1892,12 +1207,11 @@ test("mobile release cards hide per-card lane tabs and keep GitHub as a top-righ
 test("feed smart insufficient result collapses the card to version-only mode", async ({
 	page,
 }) => {
-	const releaseId = makeAutoTranslateReleaseId(0);
+	const releaseId = makeReleaseFeedId(0);
 	const tracker = await installApiMocks(page, {
-		withAutoTranslateFeed: true,
-		withAutoTranslateReactions: true,
-		autoTranslateFeedCount: 1,
-		autoTranslateDisabledIds: [releaseId],
+		withReleaseFeed: true,
+		withReleaseFeedReactions: true,
+		releaseFeedCount: 1,
 		smartResolveStatuses: {
 			[releaseId]: "missing",
 		},
@@ -1910,7 +1224,7 @@ test("feed smart insufficient result collapses the card to version-only mode", a
 	);
 	await expect
 		.poll(() =>
-			tracker.translationResolveRequests.some(
+			tracker.resolveRequests.some(
 				(request) =>
 					request.kinds.every((kind) => kind === "release_smart") &&
 					request.entityIds.includes(releaseId),
@@ -1938,10 +1252,10 @@ test("feed smart insufficient result collapses the card to version-only mode", a
 test("feed smart localized retryable error shows neutral auto-retry waiting state instead of terminal error", async ({
 	page,
 }) => {
-	const releaseId = makeAutoTranslateReleaseId(0);
+	const releaseId = makeReleaseFeedId(0);
 	const tracker = await installApiMocks(page, {
-		withAutoTranslateFeed: true,
-		autoTranslateFeedCount: 1,
+		withReleaseFeed: true,
+		releaseFeedCount: 1,
 		smartResolveStatuses: {
 			[releaseId]: "error",
 		},
@@ -1963,7 +1277,7 @@ test("feed smart localized retryable error shows neutral auto-retry waiting stat
 	);
 	await expect
 		.poll(() =>
-			tracker.translationResolveRequests.some(
+			tracker.resolveRequests.some(
 				(request) =>
 					request.kinds.every((kind) => kind === "release_smart") &&
 					request.entityIds.includes(releaseId),
@@ -1990,10 +1304,10 @@ test("feed smart localized retryable error shows neutral auto-retry waiting stat
 test("feed smart upstream rejected error auto retries on page load", async ({
 	page,
 }) => {
-	const releaseId = makeAutoTranslateReleaseId(0);
+	const releaseId = makeReleaseFeedId(0);
 	const tracker = await installApiMocks(page, {
-		withAutoTranslateFeed: true,
-		autoTranslateFeedCount: 1,
+		withReleaseFeed: true,
+		releaseFeedCount: 1,
 		smartInitialErrorIds: [releaseId],
 		smartInitialErrorPayloads: {
 			[releaseId]: {
@@ -2014,7 +1328,7 @@ test("feed smart upstream rejected error auto retries on page load", async ({
 	);
 	await expect
 		.poll(() =>
-			tracker.translationResolveRequests.some(
+			tracker.resolveRequests.some(
 				(request) =>
 					request.kinds.every((kind) => kind === "release_smart") &&
 					request.entityIds.includes(releaseId),
@@ -2029,10 +1343,10 @@ test("feed smart upstream rejected error auto retries on page load", async ({
 test("feed smart response body decode error auto retries on page load", async ({
 	page,
 }) => {
-	const releaseId = makeAutoTranslateReleaseId(0);
+	const releaseId = makeReleaseFeedId(0);
 	const tracker = await installApiMocks(page, {
-		withAutoTranslateFeed: true,
-		autoTranslateFeedCount: 1,
+		withReleaseFeed: true,
+		releaseFeedCount: 1,
 		smartInitialErrorIds: [releaseId],
 		smartInitialErrorPayloads: {
 			[releaseId]: {
@@ -2050,7 +1364,7 @@ test("feed smart response body decode error auto retries on page load", async ({
 	await page.goto("/?tab=releases");
 	await expect
 		.poll(() =>
-			tracker.translationResolveRequests.some(
+			tracker.resolveRequests.some(
 				(request) =>
 					request.kinds.every((kind) => kind === "release_smart") &&
 					request.entityIds.includes(releaseId),
@@ -2067,103 +1381,13 @@ test("feed smart response body decode error auto retries on page load", async ({
 	await expect(page.getByRole("button", { name: "重试润色" })).toHaveCount(0);
 });
 
-test.fixme("feed translated upstream rejected error auto retries on page load", async ({
-	page,
-}) => {
-	const releaseId = makeAutoTranslateReleaseId(0);
-	const tracker = await installApiMocks(page, {
-		withAutoTranslateFeed: true,
-		autoTranslateFeedCount: 1,
-		autoTranslateInitialErrorIds: [releaseId],
-		autoTranslateInitialErrorPayloads: {
-			[releaseId]: {
-				error_code: "upstream_rejected",
-				error_summary: "上游模型拒绝请求",
-				error_detail: "AI returned 403 Forbidden: Chat upstream returned 403",
-			},
-		},
-		autoTranslateResolveStatuses: {
-			[releaseId]: "ready",
-		},
-	});
-
-	await page.goto("/?tab=releases");
-	await expect
-		.poll(() =>
-			tracker.translationResolveRequests.some(
-				(request) =>
-					request.kinds.every((kind) => kind === "release_summary") &&
-					request.entityIds.includes(releaseId),
-			),
-		)
-		.toBe(true);
-	await expect(page.getByText("翻译失败", { exact: true })).toHaveCount(0);
-	const releaseCard = page
-		.locator('[data-feed-item-key="release:20001"]')
-		.first();
-	await releaseCard.locator('[data-feed-lane-trigger="translated"]').click();
-	await expect(
-		page.getByRole("heading", { name: `发布说明 ${releaseId}` }),
-	).toBeVisible();
-});
-
-test.fixme("feed translated response body decode error auto retries on page load", async ({
-	page,
-}) => {
-	const releaseId = makeAutoTranslateReleaseId(0);
-	const autoTranslateResolveGate = createPendingGate();
-	const tracker = await installApiMocks(page, {
-		withAutoTranslateFeed: true,
-		autoTranslateFeedCount: 1,
-		autoTranslateInitialErrorIds: [releaseId],
-		autoTranslateInitialErrorPayloads: {
-			[releaseId]: {
-				error_code: "response_body_decode",
-				error_summary: "翻译失败",
-				error_detail: "error decoding response body",
-			},
-		},
-		autoTranslateResolveStatuses: {
-			[releaseId]: "ready",
-		},
-		autoTranslateResolveGate: autoTranslateResolveGate.wait,
-	});
-
-	await page.goto("/?tab=releases");
-	await expect
-		.poll(() =>
-			tracker.translationResolveRequests.some(
-				(request) =>
-					request.kinds.every((kind) => kind === "release_summary") &&
-					request.entityIds.includes(releaseId),
-			),
-		)
-		.toBe(true);
-	const releaseCard = page
-		.locator('[data-feed-item-key="release:20001"]')
-		.first();
-	await releaseCard.locator('[data-feed-lane-trigger="translated"]').click();
-	await expect(page.getByText("翻译结果准备中", { exact: true })).toBeVisible();
-	await expect(
-		page.getByText("刚发现这条结果还没准备好，正在自动重试，请稍候。", {
-			exact: true,
-		}),
-	).toBeVisible();
-	await expect(page.getByText("翻译失败", { exact: true })).toHaveCount(0);
-	await expect(page.getByRole("button", { name: "重试翻译" })).toHaveCount(0);
-	autoTranslateResolveGate.release();
-	await expect(
-		releaseCard.getByRole("heading", { name: `发布说明 ${releaseId}` }),
-	).toBeVisible();
-});
-
 test("feed smart non-retryable upstream error stays on the error panel", async ({
 	page,
 }) => {
-	const releaseId = makeAutoTranslateReleaseId(0);
+	const releaseId = makeReleaseFeedId(0);
 	const tracker = await installApiMocks(page, {
-		withAutoTranslateFeed: true,
-		autoTranslateFeedCount: 1,
+		withReleaseFeed: true,
+		releaseFeedCount: 1,
 		smartInitialErrorIds: [releaseId],
 		smartInitialErrorPayloads: {
 			[releaseId]: {
@@ -2185,7 +1409,7 @@ test("feed smart non-retryable upstream error stays on the error panel", async (
 	);
 	await page.waitForTimeout(750);
 	expect(
-		tracker.translationResolveRequests.some(
+		tracker.resolveRequests.some(
 			(request) =>
 				request.kinds.every((kind) => kind === "release_smart") &&
 				request.entityIds.includes(releaseId),
@@ -2196,10 +1420,10 @@ test("feed smart non-retryable upstream error stays on the error panel", async (
 test("feed auto retry falls back to the existing error panel after one failed automatic rescue", async ({
 	page,
 }) => {
-	const releaseId = makeAutoTranslateReleaseId(0);
+	const releaseId = makeReleaseFeedId(0);
 	await installApiMocks(page, {
-		withAutoTranslateFeed: true,
-		autoTranslateFeedCount: 1,
+		withReleaseFeed: true,
+		releaseFeedCount: 1,
 		smartInitialErrorIds: [releaseId],
 		smartInitialErrorPayloads: {
 			[releaseId]: {
@@ -2230,10 +1454,10 @@ test("feed auto retry falls back to the existing error panel after one failed au
 test("feed smart trigger failures coalesce and locate the card", async ({
 	page,
 }) => {
-	const releaseId = makeAutoTranslateReleaseId(0);
+	const releaseId = makeReleaseFeedId(0);
 	const tracker = await installApiMocks(page, {
-		withAutoTranslateFeed: true,
-		autoTranslateFeedCount: 1,
+		withReleaseFeed: true,
+		releaseFeedCount: 1,
 		smartInitialErrorIds: [releaseId],
 		smartInitialAutoRetryableIds: [releaseId],
 		smartInitialErrorPayloads: {
@@ -2271,7 +1495,7 @@ test("feed smart trigger failures coalesce and locate the card", async ({
 	await expect
 		.poll(
 			() =>
-				tracker.translationResolveRequests.filter((request) =>
+				tracker.resolveRequests.filter((request) =>
 					request.kinds.every((kind) => kind === "release_smart"),
 				).length,
 		)
@@ -2280,7 +1504,7 @@ test("feed smart trigger failures coalesce and locate the card", async ({
 	await expect
 		.poll(
 			() =>
-				tracker.translationResolveRequests.filter((request) =>
+				tracker.resolveRequests.filter((request) =>
 					request.kinds.every((kind) => kind === "release_smart"),
 				).length,
 		)
@@ -2296,7 +1520,7 @@ test("feed smart trigger failures coalesce and locate the card", async ({
 	await expect
 		.poll(
 			() =>
-				tracker.translationResolveRequests.filter((request) =>
+				tracker.resolveRequests.filter((request) =>
 					request.kinds.every((kind) => kind === "release_smart"),
 				).length,
 		)
@@ -2313,56 +1537,13 @@ test("feed smart trigger failures coalesce and locate the card", async ({
 		.toBe(`release:${releaseId}`);
 });
 
-test.fixme("feed load more auto retries newly appended translated failures once", async ({
-	page,
-}) => {
-	const releaseId = makeAutoTranslateReleaseId(1);
-	const tracker = await installApiMocks(page, {
-		withAutoTranslateFeed: true,
-		autoTranslateFeedCount: 1,
-		autoTranslateAppendCursor: "page-2",
-		autoTranslateAppendPageErrorIds: [releaseId],
-		autoTranslateInitialErrorPayloads: {
-			[releaseId]: {
-				error_code: "upstream_rejected",
-				error_summary: "上游模型拒绝请求",
-				error_detail: "AI returned 403 Forbidden: Chat upstream returned 403",
-			},
-		},
-		autoTranslateResolveStatuses: {
-			[releaseId]: "ready",
-		},
-	});
-
-	await page.goto("/?tab=releases");
-	await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-	await expect
-		.poll(
-			() =>
-				tracker.translationResolveRequests.filter(
-					(request) =>
-						request.kinds.every((kind) => kind === "release_summary") &&
-						request.entityIds.includes(releaseId),
-				).length,
-		)
-		.toBeGreaterThanOrEqual(1);
-	const releaseCard = page
-		.locator('[data-feed-item-key="release:20002"]')
-		.first();
-	await expect(releaseCard).toBeVisible();
-	await releaseCard.locator('[data-feed-lane-trigger="translated"]').click();
-	await expect(
-		page.getByRole("heading", { name: `发布说明 ${releaseId}` }).first(),
-	).toBeVisible();
-});
-
 test("feed smart retry treats insufficient result as a successful collapse", async ({
 	page,
 }) => {
-	const releaseId = makeAutoTranslateReleaseId(0);
+	const releaseId = makeReleaseFeedId(0);
 	await installApiMocks(page, {
-		withAutoTranslateFeed: true,
-		autoTranslateFeedCount: 1,
+		withReleaseFeed: true,
+		releaseFeedCount: 1,
 		smartInitialErrorIds: [releaseId],
 		smartResolveStatuses: {
 			[releaseId]: "missing",
@@ -2389,10 +1570,10 @@ test("feed smart retry treats insufficient result as a successful collapse", asy
 test("feed smart retry button spins and disables while request is in flight", async ({
 	page,
 }) => {
-	const releaseId = makeAutoTranslateReleaseId(0);
+	const releaseId = makeReleaseFeedId(0);
 	const tracker = await installApiMocks(page, {
-		withAutoTranslateFeed: true,
-		autoTranslateFeedCount: 1,
+		withReleaseFeed: true,
+		releaseFeedCount: 1,
 		smartInitialErrorIds: [releaseId],
 		smartInitialErrorPayloads: {
 			[releaseId]: {
@@ -2418,7 +1599,7 @@ test("feed smart retry button spins and disables while request is in flight", as
 	await expect
 		.poll(
 			() =>
-				tracker.translationResolveRequests.filter(
+				tracker.resolveRequests.filter(
 					(request) =>
 						request.kinds.includes("release_smart") &&
 						request.entityIds.includes(releaseId),

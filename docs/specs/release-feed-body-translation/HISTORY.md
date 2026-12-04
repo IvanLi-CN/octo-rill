@@ -5,7 +5,7 @@
 - Lifecycle: superseded
 - Created: 2026-04-03
 - Last: 2026-04-13
-- Superseded by: [../release-translation-input-budget-runtime/SPEC.md](../release-translation-input-budget-runtime/SPEC.md)
+- Superseded by: [../translation-retirement/SPEC.md](../translation-retirement/SPEC.md)
 
 ## 历史摘要
 

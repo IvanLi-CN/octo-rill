@@ -34,14 +34,48 @@ use crate::{
 use crate::{
     content_source_identity::{
         announcement_detail_source_hash, announcement_discussion_key,
-        announcement_feed_translation_source_hash, announcement_translation_metadata_text,
-        parse_announcement_discussion_key, parse_discussion_number_from_github_url,
-        release_detail_source_hash, release_feed_translation_source_hash,
+        announcement_translation_metadata_text, parse_announcement_discussion_key,
+        parse_discussion_number_from_github_url, release_detail_source_hash,
     },
     markdown::markdown_structure_preserved,
     release_content::{RELEASE_FEED_BODY_MAX_CHARS, release_feed_body},
     translation_error::SMART_NO_VALUABLE_VERSION_INFO,
 };
+
+/// Legacy SQLite mirror of the retired feed-translation identity hash.
+///
+/// The PostgreSQL runtime no longer produces translation feed payloads; this
+/// dead import/regression tier keeps its historical fixtures reproducible.
+fn release_feed_translation_source_hash(
+    repo_full_name: &str,
+    title: &str,
+    body: Option<&str>,
+) -> String {
+    crate::content_source_identity::sha256_hex(&format!(
+        "v=5\nkind=release\nrepo={}\ntitle={}\nbody={}\n",
+        repo_full_name.trim(),
+        title.trim(),
+        body.unwrap_or("").trim(),
+    ))
+}
+
+/// Legacy SQLite mirror of the retired announcement feed-translation hash.
+fn announcement_feed_translation_source_hash(
+    repo_full_name: &str,
+    discussion_number: Option<i64>,
+    title: &str,
+    body: Option<&str>,
+) -> String {
+    crate::content_source_identity::sha256_hex(&format!(
+        "v=1\nkind=announcement\nrepo={}\ndiscussion_number={}\ntitle={}\nbody={}\n",
+        repo_full_name.trim().to_ascii_lowercase(),
+        discussion_number
+            .map(|value| value.to_string())
+            .unwrap_or_default(),
+        title.trim(),
+        body.unwrap_or("").trim(),
+    ))
+}
 use crate::{
     error::ApiError,
     passkeys::{

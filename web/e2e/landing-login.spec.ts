@@ -145,13 +145,13 @@ test("landing page shows concise login copy for unauthenticated users", async ({
 	).toBeVisible();
 	await expect(
 		page.getByText(
-			"登录后可在同一页面查看发布更新、获星与关注动态，并使用日报与通知入口；发布内容支持中文翻译与要点整理。",
+			"登录后可在同一页面查看发布更新、获星与关注动态，并使用日报与通知入口；发布内容支持中文润色与要点整理。",
 		),
 	).toBeVisible();
 	await expect(page.getByText("发布更新", { exact: true })).toBeVisible();
 	await expect(page.getByText("社交动态", { exact: true })).toBeVisible();
 	await expect(page.getByText("日报通知", { exact: true })).toBeVisible();
-	await expect(page.getByText("查看发布译文与要点")).toBeVisible();
+	await expect(page.getByText("查看发布润色与要点")).toBeVisible();
 	await expect(page.getByText("查看获星与关注变化")).toBeVisible();
 	await expect(page.getByText(TECH_HINT_PATTERN)).toHaveCount(0);
 	await expect(page.getByText(LEGACY_COPY_PATTERN)).toHaveCount(0);

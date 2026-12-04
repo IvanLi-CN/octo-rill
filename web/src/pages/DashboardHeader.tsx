@@ -931,7 +931,7 @@ export function DashboardHeader({
 							)}
 							data-dashboard-brand-subtitle
 						>
-							GitHub 动态 · 中文翻译 · 日报与 Inbox
+							GitHub 动态 · 中文润色 · 日报与 Inbox
 						</p>
 					</div>
 				</InternalLink>

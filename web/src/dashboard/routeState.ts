@@ -18,7 +18,7 @@ export type DashboardDiscussionLocator = {
 	number: string;
 };
 
-export type DashboardDetailLane = "original" | "translated" | "smart";
+export type DashboardDetailLane = "original" | "smart";
 
 export type DashboardScope =
 	| {
@@ -134,9 +134,7 @@ function normalizeBriefId(value: string | null | undefined) {
 function normalizeDetailLane(
 	value: string | null | undefined,
 ): DashboardDetailLane | null {
-	return value === "original" || value === "translated" || value === "smart"
-		? value
-		: null;
+	return value === "original" || value === "smart" ? value : null;
 }
 
 function normalizeRepoFullName(value: string | null | undefined) {

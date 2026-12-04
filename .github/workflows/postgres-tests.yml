@@ -150,6 +150,10 @@ jobs:
       - name: Run PostgreSQL seed suites
         run: bash scripts/pg_seed_suite.sh
 
+      - name: Run translation retirement fixture
+        run: |
+          DATABASE_URL="$PG_ADMIN_URL" python3 scripts/pg_translation_retirement_test.py
+
       # Read-path acceptance: every GET route in `src/postgres_server.rs` is
       # probed against a seeded disposable database. The runner owns the whole
       # lifecycle (database, schema bootstrap, fixture, service, probe) and

@@ -34,12 +34,6 @@ function release(
 		html_url: `https://github.com/IvanLi-CN/dockrev/releases/tag/${id}`,
 		unread: null,
 		actor: null,
-		translated: {
-			lang: "zh-CN",
-			status: "disabled",
-			title: null,
-			summary: null,
-		},
 		smart: {
 			lang: "zh-CN",
 			status: "disabled",
@@ -191,8 +185,6 @@ function FeedGroupedListPreview(props: {
 					loadingInitial={false}
 					loadingMore={false}
 					hasMore={false}
-					translationInFlightKeys={new Set()}
-					translationAutoRetryingKeys={new Set()}
 					smartInFlightKeys={new Set()}
 					smartAutoRetryingKeys={new Set()}
 					registerItemRef={() => () => {}}
@@ -202,7 +194,6 @@ function FeedGroupedListPreview(props: {
 					onGenerateBriefForDate={onGenerateBriefForDate}
 					initialBriefErrorSummariesByDate={initialBriefErrorSummariesByDate}
 					onSelectLane={() => {}}
-					onTranslateNow={() => {}}
 					onSmartNow={() => {}}
 					reactionBusyKeys={new Set()}
 					reactionErrorByKey={{}}
@@ -309,8 +300,6 @@ function FeedGroupedListContinuationPreview(props: {
 					loadingInitial={false}
 					loadingMore={paginationLoading}
 					hasMore={Boolean(nextCursor)}
-					translationInFlightKeys={new Set()}
-					translationAutoRetryingKeys={new Set()}
 					smartInFlightKeys={new Set()}
 					smartAutoRetryingKeys={new Set()}
 					registerItemRef={() => () => {}}
@@ -318,7 +307,6 @@ function FeedGroupedListContinuationPreview(props: {
 					onLoadMore={loadMore}
 					onRetryInitial={() => {}}
 					onSelectLane={() => {}}
-					onTranslateNow={() => {}}
 					onSmartNow={() => {}}
 					reactionBusyKeys={new Set()}
 					reactionErrorByKey={{}}

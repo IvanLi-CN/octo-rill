@@ -8,7 +8,6 @@ import type {
 	FeedResponse,
 	ReleaseReactions,
 	SmartItem,
-	TranslatedItem,
 } from "@/feed/types";
 import { isLaneCapableFeedItem, isReleaseFeedItem } from "@/feed/types";
 import {
@@ -42,10 +41,7 @@ function itemContentChanged(previous: FeedItem, next: FeedItem) {
 	if (previous.kind !== next.kind || previous.id !== next.id) return true;
 	const comparable = (item: FeedItem) => {
 		const base = { ...item } as Record<string, unknown>;
-		const lanes = isLaneCapableFeedItem(item)
-			? { translated: item.translated, smart: item.smart }
-			: null;
-		delete base.translated;
+		const lanes = isLaneCapableFeedItem(item) ? { smart: item.smart } : null;
 		delete base.smart;
 		return { base, lanes };
 	};
@@ -582,17 +578,6 @@ export function useDashboardReadableSections(options?: {
 		);
 	}, []);
 
-	const applyTranslation = useCallback(
-		(target: Pick<FeedItem, "kind" | "id">, translated: TranslatedItem) => {
-			const key = itemKey(target);
-			applyToItems((item) =>
-				itemKey(item) === key && isLaneCapableFeedItem(item)
-					? { ...item, translated }
-					: item,
-			);
-		},
-		[applyToItems],
-	);
 	const applySmart = useCallback(
 		(target: Pick<FeedItem, "kind" | "id">, smart: SmartItem) => {
 			const key = itemKey(target);
@@ -646,7 +631,6 @@ export function useDashboardReadableSections(options?: {
 		loadMore,
 		retry,
 		loadSectionItems,
-		applyTranslation,
 		applySmart,
 		applyReactions,
 	};

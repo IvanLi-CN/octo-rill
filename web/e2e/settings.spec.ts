@@ -117,7 +117,6 @@ function buildReactionReadyFeedItem(id: string) {
 		subject_type: null,
 		html_url: `https://github.com/owner/repo/releases/tag/v${id}`,
 		unread: null,
-		translated: null,
 		smart: null,
 		reactions: {
 			counts: {

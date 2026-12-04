@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Seed an isolated PostgreSQL database and verify stage-A translation retirement.
+"""Seed an isolated PostgreSQL database and verify the smart-only content request API.
 
-Covers `410` for legacy translation endpoints and retired kinds, rejection of
-unknown content kinds, and a `release_smart` request that runs through the
-polishing executor and persists a terminal request result.
+Covers rejection of unsupported kinds (single and batch) and a `release_smart`
+request that runs through the polishing executor and persists a terminal request result.
 """
 import argparse
 import base64
@@ -287,21 +286,19 @@ def main():
                 except urllib.error.HTTPError as error:
                     return error.code, json.load(error)
 
-            # ----- Stage A: retired translation surface -----
             start_server(True, tmp)
 
-            retired_calls = [
-                ('/api/translate/release', {'release_id': '1'}),
-                ('/api/translate/releases/batch', {'release_ids': ['1', '2']}),
-                ('/api/translate/release/detail', {'release_id': '1'}),
-                ('/api/translate/release/detail/batch', {'release_ids': ['1']}),
-                ('/api/translate/notification', {'thread_id': 't1'}),
-                ('/api/translate/notifications/batch', {'thread_ids': ['t1']}),
-                ('/api/translate/releases/batch/stream', {'release_ids': ['1']}),
-            ]
-            for path, payload in retired_calls:
-                code, body = post_json(path, payload)
-                assert code == 410 and body.get('code') == 'translation_retired', (path, code, body)
+            for retired in (
+                '/api/translate/releases/batch',
+                '/api/translate/releases/batch/stream',
+                '/api/translate/release/detail/batch',
+                '/api/translate/notifications/batch',
+                '/translate/release/stream',
+                '/translate/releases/batch',
+                '/translate/releases/batch/stream',
+            ):
+                status, _, _ = post(retired, {}, user='seed-user')
+                assert status == 404, (retired, status)
 
             code, body = post_json('/api/translate/requests', {
                 'mode': 'async',
@@ -316,7 +313,7 @@ def main():
                     'target_slots': ['title_zh'],
                 },
             })
-            assert code == 410 and body.get('code') == 'translation_retired', (code, body)
+            assert code == 400 and body.get('code') == 'unsupported_content_kind', (code, body)
 
             code, body = post_json('/api/translate/requests', {
                 'mode': 'async',
@@ -330,6 +327,33 @@ def main():
                     'source_blocks': [{'slot': 'title', 'text': 'Release One'}],
                     'target_slots': ['title_zh'],
                 },
+            })
+            assert code == 400 and body.get('code') == 'unsupported_content_kind', (code, body)
+
+            code, body = post_json('/api/translate/requests', {
+                'mode': 'async',
+                'items': [
+                    {
+                        'producer_ref': 'test.retired',
+                        'kind': 'release_detail',
+                        'variant': 'feed_card',
+                        'entity_id': '1',
+                        'target_lang': 'zh-CN',
+                        'max_wait_ms': 500,
+                        'source_blocks': [{'slot': 'title', 'text': 'Release One'}],
+                        'target_slots': ['title_zh'],
+                    },
+                    {
+                        'producer_ref': 'test.smart',
+                        'kind': 'release_smart',
+                        'variant': 'feed_card',
+                        'entity_id': '1',
+                        'target_lang': 'zh-CN',
+                        'max_wait_ms': 500,
+                        'source_blocks': [{'slot': 'title', 'text': 'Release One'}],
+                        'target_slots': ['title_zh'],
+                    },
+                ],
             })
             assert code == 400 and body.get('code') == 'unsupported_content_kind', (code, body)
 
@@ -367,9 +391,8 @@ def main():
             assert request_row == 'release_smart:completed', request_row
 
             print(json.dumps({
-                'retired_endpoints_410': 'pass',
-                'retired_kind_410': 'pass',
                 'unknown_kind_400': 'pass',
+                'batch_retired_kind_400': 'pass',
                 'smart_polish_task': 'pass',
             }))
     finally:

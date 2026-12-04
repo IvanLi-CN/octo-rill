@@ -150,8 +150,6 @@ function formatResultType(type: SearchResultType) {
 
 function formatLane(lane: SearchLane) {
 	switch (lane) {
-		case "translated":
-			return "翻译命中";
 		case "smart":
 			return "润色命中";
 		default:

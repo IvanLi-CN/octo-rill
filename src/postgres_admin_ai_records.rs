@@ -47,11 +47,13 @@ impl CollectionRecordKind {
         }
     }
 
-    fn task_kinds(self) -> Option<(&'static str, &'static str)> {
+    /// Smart polishing work items keep using the historical `translation_*`
+    /// tables; only those rows are read, never the retired translation lane.
+    fn polish_kind(self) -> Option<&'static str> {
         match self {
-            Self::Release => Some(("release_detail", "release_smart")),
-            Self::Announcement => Some(("announcement_detail", "announcement_smart")),
-            Self::Notification => Some(("notification", "notification_smart")),
+            Self::Release => Some("release_smart"),
+            Self::Announcement => Some("announcement_smart"),
+            Self::Notification => Some("notification_smart"),
             Self::Brief => None,
         }
     }
@@ -63,7 +65,6 @@ pub struct AdminCollectionRecordListQuery {
     pub before: Option<String>,
     pub attempt_min: Option<i64>,
     pub attempt_max: Option<i64>,
-    pub translation_status: Option<String>,
     pub polish_status: Option<String>,
     pub page: Option<i64>,
     pub page_size: Option<i64>,
@@ -103,7 +104,6 @@ pub struct AdminCollectionRecordItem {
     pub occurred_at: Option<String>,
     pub detected_at: Option<String>,
     pub generated_at: Option<String>,
-    pub translation: Option<AdminCollectionTaskSummary>,
     pub polish: AdminCollectionTaskSummary,
 }
 
@@ -121,7 +121,6 @@ pub struct AdminCollectionActivityCell {
     pub title: String,
     pub repository: Option<String>,
     pub source_time: String,
-    pub translation_status: Option<String>,
     pub polish_status: String,
     pub composite_status: String,
 }
@@ -159,7 +158,6 @@ struct AdminCollectionActivityRow {
     title: String,
     repository: Option<String>,
     source_time: String,
-    translation_status: Option<String>,
     polish_status: String,
 }
 
@@ -227,7 +225,6 @@ struct SourceRecordRow {
 #[derive(Debug, sqlx::FromRow, Deserialize)]
 struct TaskRow {
     id: String,
-    kind: String,
     status: String,
     result_status: Option<String>,
     attempt_count: i64,
@@ -579,7 +576,6 @@ struct CollectionListKey {
     from: Option<String>,
     before: Option<String>,
     attempts: AttemptCountRange,
-    translation_filter: Vec<String>,
     polish_filter: Vec<String>,
     page: i64,
     page_size: i64,
@@ -629,16 +625,13 @@ fn pagination(query: &AdminCollectionRecordListQuery) -> Result<(i64, i64, i64),
 fn source_record_item(
     kind: CollectionRecordKind,
     row: SourceRecordRow,
-    task_summaries: &HashMap<String, TaskSummaries>,
+    task_summaries: &HashMap<String, AdminCollectionTaskSummary>,
     brief_summaries: &HashMap<String, AdminCollectionTaskSummary>,
 ) -> AdminCollectionRecordItem {
     let tasks = task_summaries
         .get(&row.id)
         .cloned()
-        .unwrap_or_else(|| TaskSummaries {
-            translation: not_recorded_summary(),
-            polish: not_recorded_summary(),
-        });
+        .unwrap_or_else(not_recorded_summary);
     AdminCollectionRecordItem {
         id: row.id.clone(),
         kind: match kind {
@@ -653,22 +646,15 @@ fn source_record_item(
         occurred_at: row.occurred_at,
         detected_at: row.detected_at,
         generated_at: row.generated_at,
-        translation: (kind != CollectionRecordKind::Brief).then_some(tasks.translation),
         polish: if kind == CollectionRecordKind::Brief {
             brief_summaries
                 .get(&row.id)
                 .cloned()
                 .unwrap_or_else(not_recorded_summary)
         } else {
-            tasks.polish
+            tasks
         },
     }
-}
-
-#[derive(Clone)]
-struct TaskSummaries {
-    translation: AdminCollectionTaskSummary,
-    polish: AdminCollectionTaskSummary,
 }
 
 fn not_recorded_summary() -> AdminCollectionTaskSummary {
@@ -697,7 +683,6 @@ fn legacy_evidence_summary(evidence: AdminContentProcessingEvidence) -> AdminCol
 
 #[derive(Debug, sqlx::FromRow, Deserialize)]
 struct GlobalTaskRow {
-    pipeline: String,
     source_hash: String,
     status: String,
     attempt_count: i64,
@@ -715,7 +700,6 @@ struct GlobalTaskRow {
 struct GlobalAttemptRow {
     event_id: String,
     work_item_id: String,
-    pipeline: String,
     attempt_no: i64,
     trigger: String,
     event_type: String,
@@ -767,8 +751,8 @@ async fn load_global_task_rows_in_connection(
         }
     }
     query.push(")");
-    query.push(" AND ((w.pipeline = 'translation' AND w.variant IN ('detail', 'summary', 'shared')) OR (w.pipeline = 'polishing' AND w.variant = 'smart'))");
-    query.push(" ORDER BY w.created_at DESC, CASE w.status WHEN 'queued' THEN 0 WHEN 'running' THEN 1 WHEN 'deferred_provider' THEN 2 WHEN 'blocked_config' THEN 3 WHEN 'failed' THEN 4 WHEN 'ready' THEN 5 WHEN 'superseded' THEN 9 ELSE 6 END, CASE WHEN w.pipeline = 'translation' AND w.variant = 'detail' THEN 0 ELSE 1 END, w.updated_at DESC, w.id DESC");
+    query.push(" AND w.pipeline = 'polishing' AND w.variant = 'smart'");
+    query.push(" ORDER BY w.created_at DESC, CASE w.status WHEN 'queued' THEN 0 WHEN 'running' THEN 1 WHEN 'deferred_provider' THEN 2 WHEN 'blocked_config' THEN 3 WHEN 'failed' THEN 4 WHEN 'ready' THEN 5 WHEN 'superseded' THEN 9 ELSE 6 END, w.updated_at DESC, w.id DESC");
     let rows = match query
         .build_query_as::<GlobalTaskRow>()
         .fetch_all(&mut *connection)
@@ -887,7 +871,7 @@ async fn load_legacy_observations_in_connection(
     connection: &mut SqliteConnection,
     kind: CollectionRecordKind,
     entity_ids: &[String],
-) -> Result<HashMap<(String, String), AdminContentProcessingEvidence>, ApiError> {
+) -> Result<HashMap<String, AdminContentProcessingEvidence>, ApiError> {
     if entity_ids.is_empty() || kind == CollectionRecordKind::Brief {
         return Ok(HashMap::new());
     }
@@ -903,10 +887,10 @@ async fn load_legacy_observations_in_connection(
         }
     }
     query.push(")");
+    query.push(" AND pipeline = 'polishing'");
     #[derive(Debug, sqlx::FromRow, Deserialize)]
     struct LegacyObservationRow {
         canonical_resource_id: Option<String>,
-        pipeline: Option<String>,
         classification: String,
         legacy_table: String,
         legacy_primary_key: String,
@@ -923,11 +907,9 @@ async fn load_legacy_observations_in_connection(
         Err(error) => return Err(ApiError::internal(error)),
     };
     let mut paired_history = HashSet::new();
-    let mut source_by_key = HashMap::<(String, String, String), HashSet<String>>::new();
+    let mut source_by_key = HashMap::<(String, String), HashSet<String>>::new();
     for row in &rows {
-        let (Some(entity_id), Some(pipeline)) =
-            (row.canonical_resource_id.clone(), row.pipeline.clone())
-        else {
+        let Some(entity_id) = row.canonical_resource_id.clone() else {
             continue;
         };
         let Some(source_hash) =
@@ -942,7 +924,7 @@ async fn load_legacy_observations_in_connection(
         else {
             continue;
         };
-        let key = (entity_id, pipeline, source_hash);
+        let key = (entity_id, source_hash);
         source_by_key
             .entry(key)
             .or_default()
@@ -956,10 +938,9 @@ async fn load_legacy_observations_in_connection(
 
     let mut observations = HashMap::new();
     for row in rows {
-        let (Some(entity_id), Some(pipeline)) = (row.canonical_resource_id, row.pipeline) else {
+        let Some(entity_id) = row.canonical_resource_id else {
             continue;
         };
-        let key = (entity_id.clone(), pipeline.clone());
         let source_hash = serde_json::from_str::<serde_json::Value>(&row.observation_basis_json)
             .ok()
             .and_then(|basis| {
@@ -969,11 +950,7 @@ async fn load_legacy_observations_in_connection(
                     .map(ToOwned::to_owned)
             });
         if let Some(source_hash) = source_hash.as_deref()
-            && paired_history.contains(&(
-                entity_id.clone(),
-                pipeline.clone(),
-                source_hash.to_owned(),
-            ))
+            && paired_history.contains(&(entity_id.clone(), source_hash.to_owned()))
         {
             continue;
         }
@@ -987,7 +964,7 @@ async fn load_legacy_observations_in_connection(
             ..Default::default()
         };
         observations
-            .entry(key)
+            .entry(entity_id)
             .and_modify(|existing: &mut AdminContentProcessingEvidence| {
                 if existing.status != "legacy_conflict" && candidate.status == "legacy_conflict" {
                     *existing = candidate.clone();
@@ -1076,7 +1053,7 @@ async fn load_task_summaries(
     kind: CollectionRecordKind,
     entity_ids: &[String],
     coverage: &HashMap<(String, String), String>,
-) -> Result<HashMap<String, TaskSummaries>, ApiError> {
+) -> Result<HashMap<String, AdminCollectionTaskSummary>, ApiError> {
     let mut connection = state.pool.acquire().await.map_err(ApiError::internal)?;
     load_task_summaries_in_connection(&mut connection, kind, entity_ids, coverage).await
 }
@@ -1086,22 +1063,18 @@ async fn load_task_summaries_in_connection(
     kind: CollectionRecordKind,
     entity_ids: &[String],
     coverage: &HashMap<(String, String), String>,
-) -> Result<HashMap<String, TaskSummaries>, ApiError> {
-    let Some((translation_kind, polish_kind)) = kind.task_kinds() else {
+) -> Result<HashMap<String, AdminCollectionTaskSummary>, ApiError> {
+    let Some(polish_kind) = kind.polish_kind() else {
         return Ok(HashMap::new());
     };
     if entity_ids.is_empty() {
         return Ok(HashMap::new());
     }
     let mut query = PgReadBuilder::new(
-        "SELECT w.id, w.kind, w.status, w.result_status, w.attempt_count, w.started_at, w.finished_at, w.updated_at, (SELECT MAX(e.created_at) FROM public.translation_attempt_events e WHERE e.work_item_id = w.id) AS last_attempt_at, w.entity_id FROM public.translation_work_items w WHERE w.kind IN (",
+        "SELECT w.id, w.kind, w.status, w.result_status, w.attempt_count, w.started_at, w.finished_at, w.updated_at, (SELECT MAX(e.created_at) FROM public.translation_attempt_events e WHERE e.work_item_id = w.id) AS last_attempt_at, w.entity_id FROM public.translation_work_items w WHERE w.kind = ",
     );
-    {
-        let mut separated = query.separated(", ");
-        separated.push_bind(translation_kind);
-        separated.push_bind(polish_kind);
-    }
-    query.push(") AND w.entity_id IN (");
+    query.push_bind(polish_kind);
+    query.push(" AND w.entity_id IN (");
     {
         let mut separated = query.separated(", ");
         for id in entity_ids {
@@ -1116,55 +1089,29 @@ async fn load_task_summaries_in_connection(
         .map_err(ApiError::internal)?;
     let global_rows = load_global_task_rows_in_connection(connection, kind, entity_ids).await?;
     let global_by_key = global_rows.iter().fold(HashMap::new(), |mut by_key, row| {
-        let pipeline = if row.pipeline == "polishing" {
-            "polish"
-        } else {
-            "translation"
-        };
         by_key
-            .entry((row.canonical_resource_id.clone(), pipeline.to_owned()))
+            .entry(row.canonical_resource_id.clone())
             .or_insert_with(Vec::new)
             .push(row);
         by_key
     });
     let legacy_observations =
         load_legacy_observations_in_connection(connection, kind, entity_ids).await?;
-    let mut grouped = HashMap::<String, (Vec<TaskRow>, Vec<TaskRow>)>::new();
+    let mut grouped = HashMap::<String, Vec<TaskRow>>::new();
     for row in rows {
-        let entry = grouped.entry(row.entity_id).or_default();
-        if row.task.kind == translation_kind {
-            entry.0.push(row.task);
-        } else {
-            entry.1.push(row.task);
-        }
+        grouped.entry(row.entity_id).or_default().push(row.task);
     }
     Ok(entity_ids
         .iter()
         .map(|id| {
-            let (translation, polish) = grouped.remove(id).unwrap_or_default();
-            let translation_summary = resolve_lane_summary(
-                global_by_key
-                    .get(&(id.clone(), "translation".to_owned()))
-                    .map(Vec::as_slice),
-                legacy_observations.get(&(id.clone(), "translation".to_owned())),
-                &translation,
-                &coverage_origin(coverage, id, "translation"),
-            );
-            let polish_summary = resolve_lane_summary(
-                global_by_key
-                    .get(&(id.clone(), "polish".to_owned()))
-                    .map(Vec::as_slice),
-                legacy_observations.get(&(id.clone(), "polish".to_owned())),
+            let polish = grouped.remove(id).unwrap_or_default();
+            let summary = resolve_lane_summary(
+                global_by_key.get(id).map(Vec::as_slice),
+                legacy_observations.get(id),
                 &polish,
                 &coverage_origin(coverage, id, "polish"),
             );
-            (
-                id.clone(),
-                TaskSummaries {
-                    translation: translation_summary,
-                    polish: polish_summary,
-                },
-            )
+            (id.clone(), summary)
         })
         .collect())
 }
@@ -1308,12 +1255,12 @@ fn sql_global_status(
     sql_display_status(&raw, &origin)
 }
 
-fn notification_kind_sql(kind: CollectionRecordKind) -> (&'static str, &'static str) {
+fn polish_kind_sql(kind: CollectionRecordKind) -> &'static str {
     match kind {
-        CollectionRecordKind::Release => ("release_detail", "release_smart"),
-        CollectionRecordKind::Announcement => ("announcement_detail", "announcement_smart"),
-        CollectionRecordKind::Notification => ("notification", "notification_smart"),
-        CollectionRecordKind::Brief => ("", ""),
+        CollectionRecordKind::Release => "release_smart",
+        CollectionRecordKind::Announcement => "announcement_smart",
+        CollectionRecordKind::Notification => "notification_smart",
+        CollectionRecordKind::Brief => "",
     }
 }
 
@@ -1596,8 +1543,8 @@ fn global_work_candidates_ctes(
                 JOIN public.content_work_items w ON w.id = m.work_item_id
                 WHERE w.canonical_resource_type = '{resource_type}'
                   AND w.canonical_resource_id = s.id
-                  AND ((w.pipeline = 'translation' AND w.variant IN ('detail', 'summary', 'shared'))
-                    OR (w.pipeline = 'polishing' AND w.variant = 'smart'))
+                  AND w.pipeline = 'polishing'
+                  AND w.variant = 'smart'
             ),
             canonical_identity_work AS MATERIALIZED (
                 SELECT * FROM ranked_identity_members WHERE member_rank = 1
@@ -1605,8 +1552,7 @@ fn global_work_candidates_ctes(
             ranked_global_work AS MATERIALIZED (
                 SELECT *,
                     ROW_NUMBER() OVER (
-                        PARTITION BY canonical_resource_id,
-                            CASE WHEN pipeline = 'polishing' THEN 'polish' ELSE 'translation' END
+                        PARTITION BY canonical_resource_id
                         ORDER BY created_at DESC,
                             CASE status
                                 WHEN 'queued' THEN 0
@@ -1618,7 +1564,6 @@ fn global_work_candidates_ctes(
                                 WHEN 'superseded' THEN 9
                                 ELSE 6
                             END,
-                            CASE WHEN pipeline = 'translation' AND variant = 'detail' THEN 0 ELSE 1 END,
                             updated_at DESC, id DESC
                     ) AS global_rank
                 FROM canonical_identity_work
@@ -1634,8 +1579,8 @@ fn global_work_candidates_ctes(
                 CROSS JOIN public.content_work_items w
                 WHERE w.canonical_resource_type = '{resource_type}'
                   AND w.canonical_resource_id = s.id
-                  AND ((w.pipeline = 'translation' AND w.variant IN ('detail', 'summary', 'shared'))
-                    OR (w.pipeline = 'polishing' AND w.variant = 'smart'))
+                  AND w.pipeline = 'polishing'
+                  AND w.variant = 'smart'
             )"
         )
     }
@@ -1671,7 +1616,6 @@ fn activity_query_sql(
                 status_projection AS (
                     SELECT
                         s.*,
-                        NULL AS translation_status,
                     CASE
                         WHEN b.raw_status IS NULL THEN ",
         );
@@ -1689,44 +1633,41 @@ fn activity_query_sql(
             )",
         );
     } else {
-        let (translation_kind, polish_kind) = notification_kind_sql(kind);
+        let polish_kind = polish_kind_sql(kind);
         let resource_type = collection_record_kind_label(kind);
         sql.push_str(&format!(
             ", legacy_task_rows AS MATERIALIZED (
                 SELECT
                     w.entity_id,
-                    CASE WHEN w.kind = '{polish_kind}' THEN 'polish' ELSE 'translation' END AS pipeline,
                     COALESCE(w.result_status, w.status) AS raw_status,
                     ROW_NUMBER() OVER (
-                        PARTITION BY w.entity_id,
-                            CASE WHEN w.kind = '{polish_kind}' THEN 'polish' ELSE 'translation' END
+                        PARTITION BY w.entity_id
                         ORDER BY w.updated_at DESC, w.id DESC
                     ) AS row_rank
                 FROM public.translation_work_items w
                 JOIN bounded_source_records s ON s.id = w.entity_id
-                WHERE w.kind IN ('{translation_kind}', '{polish_kind}')
+                WHERE w.kind = '{polish_kind}'
             ),
             legacy_latest AS (
-                SELECT entity_id, pipeline, raw_status
+                SELECT entity_id, raw_status
                 FROM legacy_task_rows
                 WHERE row_rank = 1
             ),
             legacy_observation_rows AS MATERIALIZED (
                 SELECT
                     o.canonical_resource_id AS entity_id,
-                    CASE WHEN o.pipeline = 'polishing' THEN 'polish' ELSE 'translation' END AS pipeline,
                     o.legacy_table,
                     (o.observation_basis_json::jsonb ->> 'source_hash') AS source_hash,
                     o.classification
                 FROM content_legacy_observations o
                 JOIN bounded_source_records s ON s.id = o.canonical_resource_id
                 WHERE o.canonical_resource_type = '{resource_type}'
+                  AND o.pipeline = 'polishing'
                   AND (o.observation_basis_json::jsonb ->> 'source_hash') IS NOT NULL
             ),
             legacy_observations AS (
                 SELECT
                     r.entity_id,
-                    r.pipeline,
                     CASE WHEN MAX(CASE WHEN r.classification = 'legacy_conflict' THEN 1 ELSE 0 END) = 1
                         THEN 'legacy_conflict' ELSE 'legacy_cached' END AS raw_status
                 FROM legacy_observation_rows r
@@ -1734,17 +1675,16 @@ fn activity_query_sql(
                     SELECT 1
                     FROM legacy_observation_rows paired
                     WHERE paired.entity_id = r.entity_id
-                      AND paired.pipeline = r.pipeline
                       AND paired.source_hash = r.source_hash
                       AND paired.legacy_table <> r.legacy_table
                 )
-                GROUP BY r.entity_id, r.pipeline
+                GROUP BY r.entity_id
             ),
             coverage AS MATERIALIZED (
-                SELECT c.record_id AS entity_id, c.pipeline, c.status_origin
+                SELECT c.record_id AS entity_id, c.status_origin
                 FROM admin_collection_processing_coverage c
                 JOIN bounded_source_records s ON s.id = c.record_id
-                WHERE c.record_kind = '{resource_type}'
+                WHERE c.record_kind = '{resource_type}' AND c.pipeline = 'polish'
             )"
         ));
 
@@ -1758,11 +1698,9 @@ fn activity_query_sql(
                 ", {global_work_candidates}, global_task_rows AS MATERIALIZED (
                     SELECT
                         w.canonical_resource_id AS entity_id,
-                        CASE WHEN w.pipeline = 'polishing' THEN 'polish' ELSE 'translation' END AS pipeline,
                         w.status AS raw_status,
                         ROW_NUMBER() OVER (
-                            PARTITION BY w.canonical_resource_id,
-                                CASE WHEN w.pipeline = 'polishing' THEN 'polish' ELSE 'translation' END
+                            PARTITION BY w.canonical_resource_id
                             ORDER BY
                                 w.created_at DESC,
                                 CASE w.status
@@ -1775,39 +1713,27 @@ fn activity_query_sql(
                                     WHEN 'superseded' THEN 9
                                     ELSE 6
                                 END,
-                                CASE WHEN w.pipeline = 'translation' AND w.variant = 'detail' THEN 0 ELSE 1 END,
                                 w.updated_at DESC,
                                 w.id DESC
                         ) AS row_rank
                     FROM global_work_candidates w
                 ),
                 global_latest AS (
-                    SELECT entity_id, pipeline, raw_status
+                    SELECT entity_id, raw_status
                     FROM global_task_rows
                     WHERE row_rank = 1
                 ),
                 status_projection AS (
                     SELECT
                         s.*,
-                        {translation_status} AS translation_status,
                         {polish_status} AS polish_status
                     FROM bounded_source_records s
-                    LEFT JOIN global_latest gt ON gt.entity_id = s.id AND gt.pipeline = 'translation'
-                    LEFT JOIN global_latest gp ON gp.entity_id = s.id AND gp.pipeline = 'polish'
-                    LEFT JOIN legacy_latest lt ON lt.entity_id = s.id AND lt.pipeline = 'translation'
-                    LEFT JOIN legacy_latest lp ON lp.entity_id = s.id AND lp.pipeline = 'polish'
-                    LEFT JOIN legacy_observations ot ON ot.entity_id = s.id AND ot.pipeline = 'translation'
-                    LEFT JOIN legacy_observations op ON op.entity_id = s.id AND op.pipeline = 'polish'
-                    LEFT JOIN coverage ct ON ct.entity_id = s.id AND ct.pipeline = 'translation'
-                    LEFT JOIN coverage cp ON cp.entity_id = s.id AND cp.pipeline = 'polish'
+                    LEFT JOIN global_latest gp ON gp.entity_id = s.id
+                    LEFT JOIN legacy_latest lp ON lp.entity_id = s.id
+                    LEFT JOIN legacy_observations op ON op.entity_id = s.id
+                    LEFT JOIN coverage cp ON cp.entity_id = s.id
                 )",
                 global_work_candidates = global_work_candidates,
-                translation_status = sql_global_status(
-                    "gt.raw_status",
-                    "ot.raw_status",
-                    "lt.raw_status",
-                    "ct.status_origin",
-                ),
                 polish_status = sql_global_status(
                     "gp.raw_status",
                     "op.raw_status",
@@ -1820,33 +1746,21 @@ fn activity_query_sql(
                 ", status_projection AS (
                     SELECT
                         s.*,
-                        {translation_status} AS translation_status,
                         {polish_status} AS polish_status
                     FROM bounded_source_records s
-                    LEFT JOIN legacy_latest lt ON lt.entity_id = s.id AND lt.pipeline = 'translation'
-                    LEFT JOIN legacy_latest lp ON lp.entity_id = s.id AND lp.pipeline = 'polish'
-                    LEFT JOIN legacy_observations ot ON ot.entity_id = s.id AND ot.pipeline = 'translation'
-                    LEFT JOIN legacy_observations op ON op.entity_id = s.id AND op.pipeline = 'polish'
-                    LEFT JOIN coverage ct ON ct.entity_id = s.id AND ct.pipeline = 'translation'
-                    LEFT JOIN coverage cp ON cp.entity_id = s.id AND cp.pipeline = 'polish'
+                    LEFT JOIN legacy_latest lp ON lp.entity_id = s.id
+                    LEFT JOIN legacy_observations op ON op.entity_id = s.id
+                    LEFT JOIN coverage cp ON cp.entity_id = s.id
                 )",
-                translation_status = sql_legacy_status(
-                    "lt.raw_status",
-                    "ot.raw_status",
-                    "ct.status_origin",
-                ),
-                polish_status = sql_legacy_status(
-                    "lp.raw_status",
-                    "op.raw_status",
-                    "cp.status_origin",
-                ),
+                polish_status =
+                    sql_legacy_status("lp.raw_status", "op.raw_status", "cp.status_origin",),
             ));
         }
     }
 
     sql.push_str(&format!(
         " SELECT id, title, repository, source_time,
-                 translation_status, polish_status
+                 polish_status
           FROM status_projection
           ORDER BY {source_time_sort} DESC, source_time DESC, id DESC",
         source_time_sort = pg_instant("source_time"),
@@ -1879,25 +1793,12 @@ async fn load_activity_rows(
     .map_err(ApiError::internal)
 }
 
-fn composite_activity_status(translation: Option<&str>, polish: &str) -> &'static str {
-    let lanes = [translation, Some(polish)];
-    if lanes
-        .into_iter()
-        .flatten()
-        .any(|status| matches!(status, "failed" | "deferred_provider" | "blocked_config"))
-    {
+fn composite_activity_status(polish: &str) -> &'static str {
+    if matches!(polish, "failed" | "deferred_provider" | "blocked_config") {
         "exception"
-    } else if lanes
-        .into_iter()
-        .flatten()
-        .any(|status| matches!(status, "queued" | "running"))
-    {
+    } else if matches!(polish, "queued" | "running") {
         "processing"
-    } else if lanes
-        .into_iter()
-        .flatten()
-        .all(|status| matches!(status, "succeeded" | "not_applicable"))
-    {
+    } else if matches!(polish, "succeeded" | "not_applicable") {
         "completed"
     } else {
         "neutral"
@@ -1961,8 +1862,7 @@ fn build_activity_response(
         if age >= buckets.len() {
             continue;
         }
-        let composite_status =
-            composite_activity_status(row.translation_status.as_deref(), &row.polish_status);
+        let composite_status = composite_activity_status(&row.polish_status);
         summary.content_count += 1;
         match composite_status {
             "completed" => summary.completed_count += 1,
@@ -1975,7 +1875,6 @@ fn build_activity_response(
             title: row.title,
             repository: row.repository,
             source_time: activity_timestamp(source_time),
-            translation_status: row.translation_status,
             polish_status: row.polish_status,
             composite_status: composite_status.to_owned(),
         });
@@ -1999,7 +1898,6 @@ fn collection_query_sql(
     from: Option<&str>,
     before: Option<&str>,
     attempts: AttemptCountRange,
-    translation_filter: Option<&[String]>,
     polish_filter: Option<&[String]>,
     page: Option<(i64, i64)>,
 ) -> (String, Vec<CollectionQueryBind>) {
@@ -2033,7 +1931,6 @@ fn collection_query_sql(
             status_projection AS (
                 SELECT
                     s.*,
-                    NULL AS translation_status,
                     CASE
                         WHEN b.raw_status IS NOT NULL THEN b.raw_status
                         WHEN bc.status_origin = 'never_started' THEN 'not_started'
@@ -2054,52 +1951,49 @@ fn collection_query_sql(
             )",
         );
     } else {
-        let (translation_kind, polish_kind) = notification_kind_sql(kind);
+        let polish_kind = polish_kind_sql(kind);
         let resource_type = collection_record_kind_label(kind);
         let legacy_task_rows = format!(
             "legacy_task_rows AS (
                 SELECT
                     w.entity_id,
-                    CASE WHEN w.kind = '{polish_kind}' THEN 'polish' ELSE 'translation' END AS pipeline,
                     COALESCE(w.result_status, w.status) AS raw_status,
                     w.attempt_count,
                     w.updated_at,
                     w.id,
                     ROW_NUMBER() OVER (
-                        PARTITION BY w.entity_id,
-                            CASE WHEN w.kind = '{polish_kind}' THEN 'polish' ELSE 'translation' END
+                        PARTITION BY w.entity_id
                         ORDER BY w.updated_at DESC, w.id DESC
                     ) AS row_rank
                 FROM public.translation_work_items w
                 JOIN source_records s ON s.id = w.entity_id
-                WHERE w.kind IN ('{translation_kind}', '{polish_kind}')
+                WHERE w.kind = '{polish_kind}'
             ),
             legacy_latest AS (
-                SELECT entity_id, pipeline, raw_status, attempt_count
+                SELECT entity_id, raw_status, attempt_count
                 FROM legacy_task_rows
                 WHERE row_rank = 1
             ),
             legacy_attempts AS (
-                SELECT entity_id, pipeline, MAX(attempt_count) AS attempt_count
+                SELECT entity_id, MAX(attempt_count) AS attempt_count
                 FROM legacy_task_rows
-                GROUP BY entity_id, pipeline
+                GROUP BY entity_id
             ),
             legacy_observation_rows AS (
                 SELECT
                     canonical_resource_id AS entity_id,
-                    CASE WHEN pipeline = 'polishing' THEN 'polish' ELSE 'translation' END AS pipeline,
                     legacy_table,
                     (observation_basis_json::jsonb ->> 'source_hash') AS source_hash,
                     classification
                 FROM public.content_legacy_observations
                 JOIN source_records s ON s.id = canonical_resource_id
                 WHERE canonical_resource_type = '{resource_type}'
+                  AND pipeline = 'polishing'
                   AND (observation_basis_json::jsonb ->> 'source_hash') IS NOT NULL
             ),
             legacy_observations AS (
                 SELECT
                     entity_id,
-                    pipeline,
                     CASE WHEN MAX(CASE WHEN classification = 'legacy_conflict' THEN 1 ELSE 0 END) = 1
                         THEN 'legacy_conflict' ELSE 'legacy_cached' END AS raw_status
                 FROM legacy_observation_rows r
@@ -2107,17 +2001,16 @@ fn collection_query_sql(
                     SELECT 1
                     FROM legacy_observation_rows paired
                     WHERE paired.entity_id = r.entity_id
-                      AND paired.pipeline = r.pipeline
                       AND paired.source_hash = r.source_hash
                       AND paired.legacy_table <> r.legacy_table
                 )
-                GROUP BY entity_id, pipeline
+                GROUP BY entity_id
             ),
             coverage AS (
-                SELECT record_id AS entity_id, pipeline, status_origin
+                SELECT record_id AS entity_id, status_origin
                 FROM public.admin_collection_processing_coverage
                 JOIN source_records s ON s.id = record_id
-                WHERE record_kind = '{resource_type}'
+                WHERE record_kind = '{resource_type}' AND pipeline = 'polish'
             )"
         );
         sql.push_str(", ");
@@ -2135,12 +2028,10 @@ fn collection_query_sql(
                 global_task_rows AS (
                     SELECT
                         w.canonical_resource_id AS entity_id,
-                        CASE WHEN w.pipeline = 'polishing' THEN 'polish' ELSE 'translation' END AS pipeline,
                         w.status AS raw_status,
                         w.attempt_count,
                         ROW_NUMBER() OVER (
-                            PARTITION BY w.canonical_resource_id,
-                                CASE WHEN w.pipeline = 'polishing' THEN 'polish' ELSE 'translation' END
+                            PARTITION BY w.canonical_resource_id
                             ORDER BY
                                 w.created_at DESC,
                                 CASE w.status
@@ -2153,68 +2044,44 @@ fn collection_query_sql(
                                     WHEN 'superseded' THEN 9
                                     ELSE 6
                                 END,
-                                CASE WHEN w.pipeline = 'translation' AND w.variant = 'detail' THEN 0 ELSE 1 END,
                                 w.updated_at DESC,
                                 w.id DESC
                         ) AS row_rank
                 FROM global_work_candidates w
                 ),
                 global_latest AS (
-                    SELECT entity_id, pipeline, raw_status, attempt_count
+                    SELECT entity_id, raw_status, attempt_count
                     FROM global_task_rows
                     WHERE row_rank = 1
                 ),
                 global_attempts AS (
                     SELECT
                         w.canonical_resource_id AS entity_id,
-                        CASE WHEN w.pipeline = 'polishing' THEN 'polish' ELSE 'translation' END AS pipeline,
                         MAX(w.attempt_count) AS attempt_count
                     FROM global_work_candidates w
-                    GROUP BY w.canonical_resource_id,
-                        CASE WHEN w.pipeline = 'polishing' THEN 'polish' ELSE 'translation' END
+                    GROUP BY w.canonical_resource_id
                 ),
                 status_projection AS (
                     SELECT
                         s.*,
-                        {translation_status} AS translation_status,
                         {polish_status} AS polish_status,
-                        GREATEST(
-                            CASE WHEN gt.entity_id IS NOT NULL
-                                THEN COALESCE(gat.attempt_count, 0)
-                                ELSE COALESCE(lat.attempt_count, 0)
-                            END,
-                            CASE WHEN gp.entity_id IS NOT NULL
-                                THEN COALESCE(gap.attempt_count, 0)
-                                ELSE COALESCE(lap.attempt_count, 0)
-                            END
-                        ) AS attempt_count,
+                        CASE WHEN gp.entity_id IS NOT NULL
+                            THEN COALESCE(gap.attempt_count, 0)
+                            ELSE COALESCE(lap.attempt_count, 0)
+                        END AS attempt_count,
                         CASE
-                            WHEN (gt.entity_id IS NOT NULL OR lt.entity_id IS NOT NULL OR ct.status_origin = 'never_started')
-                             AND ot.entity_id IS NULL
-                             AND (gp.entity_id IS NOT NULL OR lp.entity_id IS NOT NULL OR cp.status_origin = 'never_started')
+                            WHEN (gp.entity_id IS NOT NULL OR lp.entity_id IS NOT NULL OR cp.status_origin = 'never_started')
                              AND op.entity_id IS NULL
                             THEN 1 ELSE 0
                         END AS attempt_count_known
                     FROM source_records s
-                    LEFT JOIN global_latest gt ON gt.entity_id = s.id AND gt.pipeline = 'translation'
-                    LEFT JOIN global_latest gp ON gp.entity_id = s.id AND gp.pipeline = 'polish'
-                    LEFT JOIN legacy_latest lt ON lt.entity_id = s.id AND lt.pipeline = 'translation'
-                    LEFT JOIN legacy_latest lp ON lp.entity_id = s.id AND lp.pipeline = 'polish'
-                    LEFT JOIN legacy_observations ot ON ot.entity_id = s.id AND ot.pipeline = 'translation'
-                    LEFT JOIN legacy_observations op ON op.entity_id = s.id AND op.pipeline = 'polish'
-                    LEFT JOIN coverage ct ON ct.entity_id = s.id AND ct.pipeline = 'translation'
-                    LEFT JOIN coverage cp ON cp.entity_id = s.id AND cp.pipeline = 'polish'
-                    LEFT JOIN global_attempts gat ON gat.entity_id = s.id AND gat.pipeline = 'translation'
-                    LEFT JOIN global_attempts gap ON gap.entity_id = s.id AND gap.pipeline = 'polish'
-                    LEFT JOIN legacy_attempts lat ON lat.entity_id = s.id AND lat.pipeline = 'translation'
-                    LEFT JOIN legacy_attempts lap ON lap.entity_id = s.id AND lap.pipeline = 'polish'
+                    LEFT JOIN global_latest gp ON gp.entity_id = s.id
+                    LEFT JOIN legacy_latest lp ON lp.entity_id = s.id
+                    LEFT JOIN legacy_observations op ON op.entity_id = s.id
+                    LEFT JOIN coverage cp ON cp.entity_id = s.id
+                    LEFT JOIN global_attempts gap ON gap.entity_id = s.id
+                    LEFT JOIN legacy_attempts lap ON lap.entity_id = s.id
                 )",
-            );
-            let translation_status = sql_global_status(
-                "gt.raw_status",
-                "ot.raw_status",
-                "lt.raw_status",
-                "ct.status_origin",
             );
             let polish_status = sql_global_status(
                 "gp.raw_status",
@@ -2223,11 +2090,8 @@ fn collection_query_sql(
                 "cp.status_origin",
             );
             sql = sql.replace("{resource_type}", resource_type);
-            sql = sql.replacen("{translation_status}", &translation_status, 1);
             sql = sql.replacen("{polish_status}", &polish_status, 1);
         } else {
-            let translation_status =
-                sql_legacy_status("lt.raw_status", "ot.raw_status", "ct.status_origin");
             let polish_status =
                 sql_legacy_status("lp.raw_status", "op.raw_status", "cp.status_origin");
             sql.push_str(&format!(
@@ -2235,23 +2099,17 @@ fn collection_query_sql(
                 status_projection AS (
                     SELECT
                         s.*,
-                        {translation_status} AS translation_status,
                         {polish_status} AS polish_status,
-                        GREATEST(COALESCE(lat.attempt_count, 0), COALESCE(lap.attempt_count, 0)) AS attempt_count,
+                        COALESCE(lap.attempt_count, 0) AS attempt_count,
                         CASE
-                            WHEN ((lt.entity_id IS NOT NULL AND ot.entity_id IS NULL) OR ct.status_origin = 'never_started')
-                             AND ((lp.entity_id IS NOT NULL AND op.entity_id IS NULL) OR cp.status_origin = 'never_started')
+                            WHEN ((lp.entity_id IS NOT NULL AND op.entity_id IS NULL) OR cp.status_origin = 'never_started')
                             THEN 1 ELSE 0
                         END AS attempt_count_known
                     FROM source_records s
-                    LEFT JOIN legacy_latest lt ON lt.entity_id = s.id AND lt.pipeline = 'translation'
-                    LEFT JOIN legacy_latest lp ON lp.entity_id = s.id AND lp.pipeline = 'polish'
-                    LEFT JOIN legacy_observations ot ON ot.entity_id = s.id AND ot.pipeline = 'translation'
-                    LEFT JOIN legacy_observations op ON op.entity_id = s.id AND op.pipeline = 'polish'
-                    LEFT JOIN coverage ct ON ct.entity_id = s.id AND ct.pipeline = 'translation'
-                    LEFT JOIN coverage cp ON cp.entity_id = s.id AND cp.pipeline = 'polish'
-                    LEFT JOIN legacy_attempts lat ON lat.entity_id = s.id AND lat.pipeline = 'translation'
-                    LEFT JOIN legacy_attempts lap ON lap.entity_id = s.id AND lap.pipeline = 'polish'
+                    LEFT JOIN legacy_latest lp ON lp.entity_id = s.id
+                    LEFT JOIN legacy_observations op ON op.entity_id = s.id
+                    LEFT JOIN coverage cp ON cp.entity_id = s.id
+                    LEFT JOIN legacy_attempts lap ON lap.entity_id = s.id
                 )"
             ));
         }
@@ -2272,20 +2130,6 @@ fn collection_query_sql(
             sql_placeholder(&binds)
         ));
         binds.push(CollectionQueryBind::Integer(max));
-    }
-    if kind != CollectionRecordKind::Brief
-        && let Some(values) = translation_filter
-        && !values.is_empty()
-    {
-        sql.push_str(" AND translation_status IN (");
-        for (index, value) in values.iter().enumerate() {
-            if index > 0 {
-                sql.push_str(", ");
-            }
-            sql.push_str(&sql_placeholder(&binds));
-            binds.push(CollectionQueryBind::Text(value.clone()));
-        }
-        sql.push(')');
     }
     if let Some(values) = polish_filter
         && !values.is_empty()
@@ -2364,7 +2208,6 @@ async fn list_collection_page_in_connection(
     from: Option<&str>,
     before: Option<&str>,
     attempts: AttemptCountRange,
-    translation_filter: Option<&[String]>,
     polish_filter: Option<&[String]>,
     page_size: i64,
     offset: i64,
@@ -2381,7 +2224,6 @@ async fn list_collection_page_in_connection(
         from,
         before,
         attempts,
-        translation_filter,
         polish_filter,
         Some((page_size, offset)),
     );
@@ -2401,7 +2243,6 @@ async fn list_collection_page_in_connection(
             from,
             before,
             attempts,
-            translation_filter,
             polish_filter,
             None,
         );
@@ -2544,7 +2385,6 @@ pub async fn admin_list_collection_records(
     let kind = CollectionRecordKind::parse(record_kind.as_str())?;
     let (page, page_size, offset) = pagination(&query)?;
     let attempts = parse_attempt_count_range(&query)?;
-    let translation_filter = parse_status_filter(query.translation_status, "translation_status")?;
     let polish_filter = parse_status_filter(query.polish_status, "polish_status")?;
     let from = parse_timestamp(query.from, "from")?;
     let before = parse_timestamp(query.before, "before")?;
@@ -2562,7 +2402,6 @@ pub async fn admin_list_collection_records(
         from: key_from,
         before: key_before,
         attempts,
-        translation_filter: translation_filter.clone().unwrap_or_default(),
         polish_filter: polish_filter.clone().unwrap_or_default(),
         page,
         page_size,
@@ -2581,7 +2420,6 @@ pub async fn admin_list_collection_records(
             Some(&from),
             Some(&before),
             attempts,
-            translation_filter.as_deref(),
             polish_filter.as_deref(),
             page_size,
             offset,
@@ -2690,14 +2528,13 @@ async fn load_record_tasks(
     kind: CollectionRecordKind,
     entity_id: &str,
 ) -> Result<Vec<TaskRow>, ApiError> {
-    let Some((translation_kind, polish_kind)) = kind.task_kinds() else {
+    let Some(polish_kind) = kind.polish_kind() else {
         return Ok(Vec::new());
     };
     pg_query_as::< TaskRow>(
-        "SELECT w.id, w.kind, w.status, w.result_status, w.attempt_count, w.started_at, w.finished_at, w.updated_at, (SELECT MAX(e.created_at) FROM public.translation_attempt_events e WHERE e.work_item_id = w.id) AS last_attempt_at FROM public.translation_work_items w WHERE w.entity_id = $1 AND w.kind IN ($2, $3)",
+        "SELECT w.id, w.kind, w.status, w.result_status, w.attempt_count, w.started_at, w.finished_at, w.updated_at, (SELECT MAX(e.created_at) FROM public.translation_attempt_events e WHERE e.work_item_id = w.id) AS last_attempt_at FROM public.translation_work_items w WHERE w.entity_id = $1 AND w.kind = $2",
     )
     .bind(entity_id)
-    .bind(translation_kind)
     .bind(polish_kind)
     .fetch_all(&state.pool)
     .await
@@ -2711,10 +2548,6 @@ async fn load_task_attempts(
     if tasks.is_empty() {
         return Ok(Vec::new());
     }
-    let kinds = tasks
-        .iter()
-        .map(|task| (task.id.clone(), task.kind.clone()))
-        .collect::<HashMap<_, _>>();
     let mut query = PgReadBuilder::new(
         "SELECT work_item_id, attempt_no, trigger, event_type, result_status, error_code, error_summary, failure_class, processing_stage, provider_status, output_contract_status, retry_disposition, retry_eligible, next_retry_at, llm_call_ids_json, created_at FROM public.translation_attempt_events WHERE work_item_id IN (",
     );
@@ -2792,14 +2625,7 @@ async fn load_task_attempts(
     for event in events {
         let key = (event.work_item_id.clone(), event.attempt_no);
         let item = grouped.entry(key).or_insert_with(|| AttemptBuild {
-            pipeline: if kinds
-                .get(&event.work_item_id)
-                .is_some_and(|kind| kind.ends_with("_smart"))
-            {
-                "polish".to_owned()
-            } else {
-                "translation".to_owned()
-            },
+            pipeline: "polish".to_owned(),
             attempt_no: event.attempt_no,
             trigger: event.trigger.clone(),
             status: "queued".to_owned(),
@@ -2975,11 +2801,7 @@ async fn load_global_attempts(
             .entry(key)
             .or_insert_with(|| AdminCollectionAttempt {
                 id: format!("{}:{}", row.work_item_id, row.attempt_no),
-                pipeline: if row.pipeline == "polishing" {
-                    "polish".to_owned()
-                } else {
-                    "translation".to_owned()
-                },
+                pipeline: "polish".to_owned(),
                 attempt_no: row.attempt_no,
                 trigger: row.trigger.clone(),
                 status: "queued".to_owned(),
@@ -3059,7 +2881,6 @@ async fn load_global_attempts(
 /// its `canonical_resource_id IN (...)` predicate after `$1` (the record kind).
 const GLOBAL_TASK_ROWS_SQL: &str = "
 SELECT
-    w.pipeline,
     w.source_hash,
     w.status,
     w.attempt_count,
@@ -3113,22 +2934,19 @@ canonical_identity_work AS (SELECT * FROM ranked_members WHERE member_rank = 1),
 ranked_global_work AS (
     SELECT *,
         ROW_NUMBER() OVER (
-            PARTITION BY canonical_resource_id,
-                CASE WHEN pipeline = 'polishing' THEN 'polish' ELSE 'translation' END
+            PARTITION BY canonical_resource_id
             ORDER BY created_at DESC,
                 CASE status
                     WHEN 'queued' THEN 0 WHEN 'running' THEN 1
                     WHEN 'deferred_provider' THEN 2 WHEN 'blocked_config' THEN 3
                     WHEN 'failed' THEN 4 WHEN 'ready' THEN 5
                     WHEN 'superseded' THEN 9 ELSE 6 END,
-                CASE WHEN pipeline = 'translation' AND variant = 'detail' THEN 0 ELSE 1 END,
                 updated_at DESC, id DESC
         ) AS global_rank
     FROM canonical_identity_work
 ),
 canonical_work AS (SELECT * FROM ranked_global_work WHERE global_rank = 1)
 SELECT
-    w.pipeline,
     i.source_hash,
     w.status,
     w.attempt_count,
@@ -3164,8 +2982,8 @@ FROM public.content_attempt_events e
 JOIN public.content_work_items w ON w.id = e.work_item_id
 WHERE w.canonical_resource_type = $1
   AND w.canonical_resource_id = $2
-  AND ((w.pipeline = 'translation' AND w.variant IN ('detail', 'summary', 'shared'))
-    OR (w.pipeline = 'polishing' AND w.variant = 'smart'))
+  AND w.pipeline = 'polishing'
+  AND w.variant = 'smart'
 ORDER BY e.created_at ASC, e.id ASC";
 
 const GLOBAL_CANONICAL_ATTEMPT_ROWS_SQL: &str = "
@@ -3184,22 +3002,20 @@ WITH ranked_members AS (
     JOIN public.content_work_items w ON w.id = m.work_item_id
     WHERE w.canonical_resource_type = $1
       AND w.canonical_resource_id = $2
-      AND ((w.pipeline = 'translation' AND w.variant IN ('detail', 'summary', 'shared'))
-        OR (w.pipeline = 'polishing' AND w.variant = 'smart'))
+      AND w.pipeline = 'polishing'
+      AND w.variant = 'smart'
 ),
 canonical_identity_work AS (SELECT * FROM ranked_members WHERE member_rank = 1),
 ranked_global_work AS (
     SELECT *,
         ROW_NUMBER() OVER (
-            PARTITION BY canonical_resource_id,
-                CASE WHEN pipeline = 'polishing' THEN 'polish' ELSE 'translation' END
+            PARTITION BY canonical_resource_id
             ORDER BY created_at DESC,
                 CASE status
                     WHEN 'queued' THEN 0 WHEN 'running' THEN 1
                     WHEN 'deferred_provider' THEN 2 WHEN 'blocked_config' THEN 3
                     WHEN 'failed' THEN 4 WHEN 'ready' THEN 5
                     WHEN 'superseded' THEN 9 ELSE 6 END,
-                CASE WHEN pipeline = 'translation' AND variant = 'detail' THEN 0 ELSE 1 END,
                 updated_at DESC, id DESC
         ) AS global_rank
     FROM canonical_identity_work
@@ -3374,26 +3190,18 @@ fn build_brief_attempts(
 
 fn select_attempt_history(
     global_mode: bool,
-    summaries: &TaskSummaries,
+    polish_summary: &AdminCollectionTaskSummary,
     global_attempts: Vec<AdminCollectionAttempt>,
     legacy_attempts: Vec<AdminCollectionAttempt>,
 ) -> Vec<AdminCollectionAttempt> {
     if !global_mode {
         return legacy_attempts;
     }
-    let has_global_work = |pipeline: &str| match pipeline {
-        "translation" => summaries.translation.global_work.is_some(),
-        "polish" => summaries.polish.global_work.is_some(),
-        _ => false,
-    };
+    let has_global_work = polish_summary.global_work.is_some();
     let mut attempts = global_attempts
         .into_iter()
-        .filter(|attempt| has_global_work(&attempt.pipeline))
-        .chain(
-            legacy_attempts
-                .into_iter()
-                .filter(|attempt| !has_global_work(&attempt.pipeline)),
-        )
+        .filter(|_| has_global_work)
+        .chain(legacy_attempts.into_iter().filter(|_| !has_global_work))
         .collect::<Vec<_>>();
     attempts.sort_by(|left, right| {
         compare_attempt_timestamps(
@@ -3440,14 +3248,16 @@ pub async fn admin_get_collection_record_detail(
         };
         let legacy_tasks = load_record_tasks(state.as_ref(), kind, &record.id).await?;
         let legacy_attempts = load_task_attempts(state.as_ref(), &legacy_tasks).await?;
-        let summaries = task_summaries
+        let polish_summary = task_summaries
             .get(&record.id)
             .cloned()
-            .unwrap_or_else(|| TaskSummaries {
-                translation: not_recorded_summary(),
-                polish: not_recorded_summary(),
-            });
-        select_attempt_history(global_mode, &summaries, global_attempts, legacy_attempts)
+            .unwrap_or_else(not_recorded_summary);
+        select_attempt_history(
+            global_mode,
+            &polish_summary,
+            global_attempts,
+            legacy_attempts,
+        )
     };
     Ok(Json(AdminCollectionRecordDetail { record, attempts }))
 }
@@ -3661,7 +3471,6 @@ mod tests {
     ) -> TaskRow {
         TaskRow {
             id: format!("{kind}-row"),
-            kind: kind.to_owned(),
             status: status.to_owned(),
             result_status: result_status.map(ToOwned::to_owned),
             attempt_count,
@@ -3674,7 +3483,7 @@ mod tests {
 
     #[test]
     fn legacy_rows_without_observation_report_real_status_and_attempts() {
-        let rows = vec![task_row("release_detail", "completed", Some("ready"), 3)];
+        let rows = vec![task_row("release_smart", "completed", Some("ready"), 3)];
         let summary = resolve_lane_summary(None, None, &rows, "historical_unknown");
         assert_eq!(summary.status, "ready");
         assert_eq!(summary.display_status, "succeeded");
@@ -3686,19 +3495,19 @@ mod tests {
 
     #[test]
     fn running_legacy_rows_stay_processing_without_synthesizing_conflict() {
-        let rows = vec![task_row("announcement_detail", "running", None, 1)];
+        let rows = vec![task_row("announcement_smart", "running", None, 1)];
         let summary = resolve_lane_summary(None, None, &rows, "historical_unknown");
         assert_eq!(summary.display_status, "running");
         assert_eq!(summary.attempt_count, 1);
         assert_eq!(
-            composite_activity_status(Some(&summary.display_status), "not_started"),
+            composite_activity_status(&summary.display_status),
             "processing"
         );
     }
 
     #[test]
     fn recorded_conflict_observation_wins_over_legacy_rows() {
-        let rows = vec![task_row("release_detail", "completed", Some("ready"), 2)];
+        let rows = vec![task_row("release_smart", "completed", Some("ready"), 2)];
         let evidence = AdminContentProcessingEvidence {
             status: "legacy_conflict".to_owned(),
             status_origin: "legacy_evidence".to_owned(),
@@ -3723,7 +3532,6 @@ mod tests {
     #[test]
     fn global_work_still_takes_precedence_over_legacy_rows() {
         let global = GlobalTaskRow {
-            pipeline: "translation".to_owned(),
             source_hash: "global-hash".to_owned(),
             status: "ready".to_owned(),
             attempt_count: 1,
@@ -3736,7 +3544,7 @@ mod tests {
             projection_source_hash: Some("global-hash".to_owned()),
             projection_updated_at: Some("2026-11-25T00:01:00Z".to_owned()),
         };
-        let rows = vec![task_row("release_detail", "failed", None, 5)];
+        let rows = vec![task_row("release_smart", "failed", None, 5)];
         let global_rows = [&global];
         let summary = resolve_lane_summary(Some(&global_rows), None, &rows, "historical_unknown");
         assert_eq!(summary.status_origin, "global_work");
@@ -3746,11 +3554,11 @@ mod tests {
 
     #[test]
     fn legacy_completed_lane_composites_to_completed_activity() {
-        let rows = vec![task_row("release_detail", "completed", Some("ready"), 4)];
+        let rows = vec![task_row("release_smart", "completed", Some("ready"), 4)];
         let summary = resolve_lane_summary(None, None, &rows, "never_started");
         assert_eq!(summary.display_status, "succeeded");
         assert_eq!(
-            composite_activity_status(Some(&summary.display_status), "not_applicable"),
+            composite_activity_status(&summary.display_status),
             "completed"
         );
     }
@@ -3842,216 +3650,10 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
-    async fn global_mode_reports_legacy_rows_instead_of_synthesizing_conflict() {
-        let (admin, pool, database) = isolated_pool("admin_read_f1").await;
-        let result = async {
-            sqlx::query(
-                "UPDATE public.content_processing_control SET mode = 'global' WHERE id = 1",
-            )
-            .execute(&pool)
-            .await
-            .expect("switch to global mode");
-            seed_release(&pool, 101, "2026-11-25T02:00:00Z").await;
-            seed_legacy_work_row(
-                &pool,
-                LegacyWorkRow {
-                    id: "legacy-completed",
-                    entity_id: "101",
-                    kind: "release_detail",
-                    variant: "detail",
-                    status: "completed",
-                    result_status: Some("ready"),
-                    attempt_count: 2,
-                    updated_at: "2026-11-25T02:05:00Z",
-                },
-            )
-            .await;
-            seed_legacy_work_row(
-                &pool,
-                LegacyWorkRow {
-                    id: "legacy-smart",
-                    entity_id: "101",
-                    kind: "release_smart",
-                    variant: "smart",
-                    status: "completed",
-                    result_status: Some("ready"),
-                    attempt_count: 1,
-                    updated_at: "2026-11-25T02:06:00Z",
-                },
-            )
-            .await;
-
-            let mut connection = pool.acquire().await.expect("acquire connection");
-            let ids = vec!["101".to_owned()];
-            let coverage = load_processing_coverage_in_connection(
-                &mut connection,
-                CollectionRecordKind::Release,
-                &ids,
-            )
-            .await
-            .expect("load coverage");
-            let summaries = load_task_summaries_in_connection(
-                &mut connection,
-                CollectionRecordKind::Release,
-                &ids,
-                &coverage,
-            )
-            .await
-            .expect("load summaries");
-            let summary = &summaries
-                .get("101")
-                .expect("summary for release")
-                .translation;
-            assert_eq!(summary.status, "ready", "real terminal status is reported");
-            assert_eq!(summary.display_status, "succeeded");
-            assert_ne!(summary.status, "legacy_conflict");
-            assert_eq!(summary.attempt_count, 2, "real attempt count is reported");
-            assert!(summary.legacy_evidence.is_none());
-
-            let (total, rows) = list_collection_page_in_connection(
-                &mut connection,
-                CollectionRecordKind::Release,
-                true,
-                Some("2026-11-25T00:00:00Z"),
-                Some("2026-11-25T03:00:00Z"),
-                AttemptCountRange { min: 0, max: None },
-                None,
-                None,
-                20,
-                0,
-            )
-            .await
-            .expect("list page");
-            assert_eq!(total, 1);
-            assert_eq!(rows[0].id, "101");
-
-            let (filtered_total, filtered_rows) = list_collection_page_in_connection(
-                &mut connection,
-                CollectionRecordKind::Release,
-                true,
-                Some("2026-11-25T00:00:00Z"),
-                Some("2026-11-25T03:00:00Z"),
-                AttemptCountRange {
-                    min: 2,
-                    max: Some(2),
-                },
-                None,
-                None,
-                20,
-                0,
-            )
-            .await
-            .expect("attempt-filtered page");
-            assert_eq!(
-                filtered_total, 1,
-                "the real legacy attempt count is filterable in global mode"
-            );
-            assert_eq!(filtered_rows[0].id, "101");
-
-            let activity_sql = activity_query_sql(CollectionRecordKind::Release, true, false);
-            let activity = pg_query_as::<AdminCollectionActivityRow>(&activity_sql)
-                .bind("2026-11-24T15:00:00Z")
-                .bind("2026-11-25T03:00:00Z")
-                .fetch_all(&mut *connection)
-                .await
-                .expect("activity rows");
-            assert_eq!(activity.len(), 1);
-            assert_eq!(activity[0].translation_status.as_deref(), Some("succeeded"));
-            assert!(activity[0].translation_status.as_deref() != Some("legacy_conflict"));
-            assert_eq!(
-                composite_activity_status(
-                    activity[0].translation_status.as_deref(),
-                    &activity[0].polish_status
-                ),
-                "completed",
-                "completed translation lane composites to completed"
-            );
-        }
-        .await;
-        drop_isolated(admin, pool, database).await;
-        result
-    }
-
-    #[tokio::test]
-    #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
-    async fn recorded_conflict_observation_still_reports_legacy_conflict() {
-        let (admin, pool, database) = isolated_pool("admin_read_f1_conflict").await;
-        let result = async {
-            sqlx::query("UPDATE public.content_processing_control SET mode = 'global' WHERE id = 1")
-                .execute(&pool)
-                .await
-                .expect("switch to global mode");
-            seed_release(&pool, 202, "2026-11-25T02:00:00Z").await;
-            seed_legacy_work_row(
-                &pool,
-                LegacyWorkRow {
-                    id: "legacy-conflicted",
-                    entity_id: "202",
-                    kind: "release_detail",
-                    variant: "detail",
-                    status: "completed",
-                    result_status: Some("ready"),
-                    attempt_count: 3,
-                    updated_at: "2026-11-25T02:05:00Z",
-                },
-            )
-            .await;
-            sqlx::query(
-                "INSERT INTO public.content_legacy_observations(id, legacy_table, legacy_primary_key, legacy_source_hash, canonical_resource_type, canonical_resource_id, pipeline, classification, observation_basis_json, observed_at) VALUES ('observation-1', 'translation_work_items', 'legacy-conflicted', 'hash-1', 'release', '202', 'translation', 'legacy_conflict', '{\"source_hash\":\"hash-1\"}', '2026-11-25T02:06:00Z')",
-            )
-            .execute(&pool)
-            .await
-            .expect("seed conflict observation");
-
-            let mut connection = pool.acquire().await.expect("acquire connection");
-            let ids = vec!["202".to_owned()];
-            let coverage = load_processing_coverage_in_connection(&mut connection, CollectionRecordKind::Release, &ids)
-                .await
-                .expect("load coverage");
-            let summaries =
-                load_task_summaries_in_connection(&mut connection, CollectionRecordKind::Release, &ids, &coverage)
-                    .await
-                    .expect("load summaries");
-            let summary = &summaries.get("202").expect("summary for release").translation;
-            assert_eq!(summary.status, "legacy_conflict");
-            assert_eq!(summary.display_status, "legacy_conflict");
-            assert_eq!(summary.status_origin, "legacy_evidence");
-            assert_eq!(summary.attempt_count, 3, "recorded legacy rows keep their real attempt count");
-
-            let activity_sql = activity_query_sql(CollectionRecordKind::Release, true, false);
-            let activity = pg_query_as::<AdminCollectionActivityRow>(&activity_sql)
-                .bind("2026-11-24T15:00:00Z")
-                .bind("2026-11-25T03:00:00Z")
-                .fetch_all(&mut *connection)
-                .await
-                .expect("activity rows");
-            assert_eq!(activity.len(), 1);
-            assert_eq!(activity[0].translation_status.as_deref(), Some("legacy_conflict"));
-        }
-        .await;
-        drop_isolated(admin, pool, database).await;
-        result
-    }
-    #[tokio::test]
-    #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
     async fn admin_list_and_activity_keep_statuses_and_instant_order() {
         let (admin, pool, database) = isolated_pool("admin_native_sql").await;
         let result = async {
             seed_release(&pool, 301, "2026-11-25T02:00:00Z").await;
-            seed_legacy_work_row(
-                &pool,
-                LegacyWorkRow {
-                    id: "legacy-301-detail",
-                    entity_id: "301",
-                    kind: "release_detail",
-                    variant: "detail",
-                    status: "completed",
-                    result_status: Some("ready"),
-                    attempt_count: 2,
-                    updated_at: "2026-11-25T02:05:00Z",
-                },
-            )
-            .await;
             seed_legacy_work_row(
                 &pool,
                 LegacyWorkRow {
@@ -4090,7 +3692,6 @@ mod tests {
                 Some("2026-11-26T00:00:00Z"),
                 AttemptCountRange { min: 0, max: None },
                 None,
-                None,
                 20,
                 0,
             )
@@ -4120,18 +3721,9 @@ mod tests {
             .await
             .expect("load summaries");
             let summary = &summaries.get("301").expect("summary for release").clone();
-            assert_eq!(summary.translation.status, "ready");
-            assert_eq!(summary.translation.display_status, "succeeded");
-            assert_eq!(summary.translation.attempt_count, 2);
-            assert_eq!(summary.polish.status, "failed");
-            assert_eq!(summary.polish.display_status, "failed");
-            assert_eq!(
-                composite_activity_status(
-                    Some(&summary.translation.display_status),
-                    &summary.polish.display_status
-                ),
-                "exception"
-            );
+            assert_eq!(summary.status, "failed");
+            assert_eq!(summary.display_status, "failed");
+            assert_eq!(composite_activity_status(&summary.display_status), "exception");
 
             let (failed_total, failed_rows) = list_collection_page_in_connection(
                 &mut connection,
@@ -4140,7 +3732,6 @@ mod tests {
                 Some("2026-11-24T00:00:00Z"),
                 Some("2026-11-26T00:00:00Z"),
                 AttemptCountRange { min: 0, max: None },
-                None,
                 Some(&["failed".to_owned()]),
                 20,
                 0,
@@ -4162,19 +3753,14 @@ mod tests {
                 vec!["301", "302"],
                 "activity rows keep instant descending order"
             );
-            assert_eq!(activity[0].translation_status.as_deref(), Some("succeeded"));
             assert_eq!(activity[0].polish_status, "failed");
             assert_eq!(
-                composite_activity_status(activity[0].translation_status.as_deref(), &activity[0].polish_status),
+                composite_activity_status(&activity[0].polish_status),
                 "exception"
             );
-            // Release 302 has no work rows and no coverage row, so both lanes
-            // keep the recorded "no evidence" status rather than "not_started"
-            // (which only a `never_started` coverage row may produce).
-            assert_eq!(
-                activity[1].translation_status.as_deref(),
-                Some("historical_unknown")
-            );
+            // Release 302 has no work rows and no coverage row, so the polish
+            // lane keeps the recorded "no evidence" status rather than
+            // "not_started" (which only a `never_started` coverage row may produce).
             assert_eq!(activity[1].polish_status, "historical_unknown");
         }
         .await;

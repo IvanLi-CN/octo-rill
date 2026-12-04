@@ -1,28 +1,14 @@
-import {
-	ArrowUpRight,
-	FileText,
-	Languages,
-	RefreshCcw,
-	Sparkles,
-	X,
-} from "lucide-react";
+import { ArrowUpRight, FileText, RefreshCcw, Sparkles, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
 	type ReleaseDetailResponse,
-	type TranslationRequestResponse,
-	ApiError,
 	apiGetReleaseDetail,
 	apiGetReleaseDetailByRepoTag,
 	apiResolveTranslationResults,
-	apiGetTranslationRequest,
-	apiRetryTranslationRequest,
-	apiTranslateReleaseDetail,
 	isPendingTranslationResultStatus,
 	mapTranslationResultToReleaseDetailSmart,
-	mapTranslationResultToReleaseDetailTranslated,
 } from "@/api";
-import { useAppToast } from "@/components/feedback/AppToast";
 import { ErrorStatePanel } from "@/components/feedback/ErrorStatePanel";
 import { Markdown } from "@/components/Markdown";
 import { RepoIdentity } from "@/components/repo/RepoIdentity";
@@ -50,7 +36,6 @@ import {
 
 const REQUEST_STATUS_POLL_INTERVAL_MS = 600;
 const REQUEST_STATUS_POLL_WINDOW_MS = 20_000;
-const REQUEST_NOT_FOUND_ERROR_CODE = "not_found";
 const SMART_RESOLVE_MAX_WAIT_MS = 5_000;
 const RELEASE_FEED_BODY_MAX_CHARS = 3_000;
 
@@ -116,7 +101,7 @@ type ReleaseDetailUiError = {
 	detail?: string | null;
 };
 
-type ReleaseDetailLane = "original" | "translated" | "smart";
+type ReleaseDetailLane = "original" | "smart";
 
 const RELEASE_DETAIL_LANES: Array<{
 	lane: ReleaseDetailLane;
@@ -131,13 +116,6 @@ function sleep(ms: number) {
 	return new Promise((resolve) => {
 		window.setTimeout(resolve, ms);
 	});
-}
-
-function isMissingTranslationRequestError(error: unknown) {
-	return (
-		error instanceof ApiError &&
-		(error.status === 404 || error.code === REQUEST_NOT_FOUND_ERROR_CODE)
-	);
 }
 
 function toUiError(
@@ -167,21 +145,6 @@ function toUnknownUiError(
 	};
 }
 
-function hasReadyTranslatedContent(
-	translated: ReleaseDetailResponse["translated"] | null | undefined,
-) {
-	if (translated?.status !== "ready") {
-		return false;
-	}
-	return Boolean(translated.title?.trim() || translated.summary?.trim());
-}
-
-function hasTranslatedProjection(
-	translated: ReleaseDetailResponse["translated"] | null | undefined,
-) {
-	return Boolean(translated?.title?.trim() || translated?.summary?.trim());
-}
-
 function hasSmartProjection(
 	smart: ReleaseDetailResponse["smart"] | null | undefined,
 ) {
@@ -206,20 +169,6 @@ function shouldResolveSmart(
 	);
 }
 
-function pendingStatusMessage(
-	status:
-		| NonNullable<ReleaseDetailResponse["translated"]>["status"]
-		| undefined,
-) {
-	return status === "blocked_config"
-		? "等待模型配置恢复，恢复后会自动继续"
-		: status === "deferred_provider"
-			? "翻译已提交，供应商暂缓处理。"
-			: status === "running"
-				? "翻译正在后台处理中。"
-				: "翻译已排队，正在后台处理中。";
-}
-
 function pendingPolishStatusMessage(
 	status: NonNullable<ReleaseDetailResponse["smart"]>["status"] | undefined,
 ) {
@@ -242,11 +191,7 @@ function isPendingDetailStatus(status: string | undefined) {
 }
 
 function shouldFallbackToOriginal(
-	projection:
-		| ReleaseDetailResponse["translated"]
-		| ReleaseDetailResponse["smart"]
-		| null
-		| undefined,
+	projection: ReleaseDetailResponse["smart"] | null | undefined,
 ) {
 	if (!projection || projection.status === "missing") {
 		return false;
@@ -359,7 +304,6 @@ export function ReleaseDetailCard(props: {
 	onResolvedDetail?: (detail: ReleaseDetailResponse) => void;
 }) {
 	const { target, onClose, onResolvedDetail } = props;
-	const { pushErrorToast } = useAppToast();
 	const normalizedTarget = useMemo(
 		() => normalizeReleaseTarget(target),
 		[target],
@@ -369,11 +313,8 @@ export function ReleaseDetailCard(props: {
 		[normalizedTarget],
 	);
 	const [loading, setLoading] = useState(false);
-	const [translating, setTranslating] = useState(false);
 	const [smartResolving, setSmartResolving] = useState(false);
 	const [loadError, setLoadError] = useState<ReleaseDetailUiError | null>(null);
-	const [translateError, setTranslateError] =
-		useState<ReleaseDetailUiError | null>(null);
 	const [smartError, setSmartError] = useState<ReleaseDetailUiError | null>(
 		null,
 	);
@@ -381,14 +322,9 @@ export function ReleaseDetailCard(props: {
 	const initialLane = normalizedTarget?.lane ?? null;
 	const [detail, setDetail] = useState<ReleaseDetailResponse | null>(null);
 	const [detailTargetKey, setDetailTargetKey] = useState<string | null>(null);
-	const translateRequestSeqRef = useRef(0);
 	const smartRequestSeqRef = useRef(0);
 	const loadRequestSeqRef = useRef(0);
 	const smartAutoAttemptedKeyRef = useRef<string | null>(null);
-	const pendingTranslationRequestRef = useRef<{
-		releaseId: string;
-		requestId: string;
-	} | null>(null);
 
 	const loadDetail = useCallback(
 		(
@@ -397,10 +333,8 @@ export function ReleaseDetailCard(props: {
 		) => {
 			const requestSeq = loadRequestSeqRef.current + 1;
 			loadRequestSeqRef.current = requestSeq;
-			pendingTranslationRequestRef.current = null;
 			setLoading(true);
 			setLoadError(null);
-			setTranslateError(null);
 			setSmartError(null);
 			if (options?.resetDisplay !== false) {
 				setSelectedLane(
@@ -412,13 +346,6 @@ export function ReleaseDetailCard(props: {
 			void fetchReleaseDetail(targetRelease)
 				.then((response) => {
 					if (loadRequestSeqRef.current !== requestSeq) return;
-					const requestId = response.translated?.request_id;
-					if (requestId) {
-						pendingTranslationRequestRef.current = {
-							releaseId: response.release_id,
-							requestId,
-						};
-					}
 					setDetail(response);
 					setDetailTargetKey(releaseTargetKey(targetRelease));
 					onResolvedDetail?.(response);
@@ -440,17 +367,13 @@ export function ReleaseDetailCard(props: {
 	);
 
 	useEffect(() => {
-		translateRequestSeqRef.current += 1;
 		smartRequestSeqRef.current += 1;
 		smartAutoAttemptedKeyRef.current = null;
-		setTranslating(false);
 		setSmartResolving(false);
 		if (!normalizedTarget || !activeTargetKey) {
-			pendingTranslationRequestRef.current = null;
 			setDetail(null);
 			setDetailTargetKey(null);
 			setLoadError(null);
-			setTranslateError(null);
 			setSmartError(null);
 			return;
 		}
@@ -465,18 +388,6 @@ export function ReleaseDetailCard(props: {
 		return detail;
 	}, [activeTargetKey, detail, detailTargetKey]);
 
-	const detailTranslationError = useMemo(() => {
-		if (activeDetail?.translated?.status !== "error") {
-			return null;
-		}
-		return toUiError(activeDetail.translated, "这次翻译没有成功完成。");
-	}, [activeDetail]);
-
-	const activeTranslationError =
-		selectedLane === "translated"
-			? (translateError ?? detailTranslationError)
-			: null;
-
 	const detailSmartError = useMemo(() => {
 		if (activeDetail?.smart?.status !== "error") {
 			return null;
@@ -486,142 +397,10 @@ export function ReleaseDetailCard(props: {
 
 	const activeSmartError =
 		selectedLane === "smart" ? (smartError ?? detailSmartError) : null;
-	const activeTranslationPending =
-		selectedLane === "translated" &&
-		activeDetail?.translated != null &&
-		isPendingDetailStatus(activeDetail.translated.status);
 	const activeSmartPending =
 		selectedLane === "smart" &&
 		activeDetail?.smart != null &&
 		isPendingDetailStatus(activeDetail.smart.status);
-
-	const onTranslate = useCallback(
-		(options?: { retry?: boolean }) => {
-			if (!activeDetail || translating) return;
-			const requestSeq = translateRequestSeqRef.current + 1;
-			translateRequestSeqRef.current = requestSeq;
-			const requestReleaseId = activeDetail.release_id;
-			const preserveReadyTranslation = hasReadyTranslatedContent(
-				activeDetail.translated,
-			);
-			setTranslating(true);
-			setTranslateError(null);
-			void (async () => {
-				let requestId =
-					pendingTranslationRequestRef.current?.releaseId === requestReleaseId
-						? pendingTranslationRequestRef.current.requestId
-						: null;
-				let response: TranslationRequestResponse | null = null;
-				for (let attempt = 0; attempt < 2; attempt += 1) {
-					try {
-						response =
-							options?.retry && requestId
-								? await apiRetryTranslationRequest(requestId)
-								: requestId
-									? await apiGetTranslationRequest(requestId)
-									: await apiTranslateReleaseDetail(activeDetail);
-						pendingTranslationRequestRef.current = {
-							releaseId: requestReleaseId,
-							requestId: response.request_id,
-						};
-						const deadline = Date.now() + REQUEST_STATUS_POLL_WINDOW_MS;
-						while (isPendingTranslationResultStatus(response.result.status)) {
-							pendingTranslationRequestRef.current = {
-								releaseId: requestReleaseId,
-								requestId: response.request_id,
-							};
-							const pendingTranslated =
-								mapTranslationResultToReleaseDetailTranslated(response.result);
-							if (pendingTranslated) {
-								setDetail((prev) => {
-									if (!prev || prev.release_id !== requestReleaseId)
-										return prev;
-									const translated =
-										preserveReadyTranslation &&
-										prev.translated?.status === "ready"
-											? {
-													...prev.translated,
-													status: pendingTranslated.status,
-													error_code: pendingTranslated.error_code,
-													error_summary: pendingTranslated.error_summary,
-													error_detail: pendingTranslated.error_detail,
-												}
-											: pendingTranslated;
-									return { ...prev, translated };
-								});
-								setTranslateError(null);
-							}
-							if (Date.now() >= deadline) {
-								return;
-							}
-							if (translateRequestSeqRef.current !== requestSeq) return;
-							await sleep(REQUEST_STATUS_POLL_INTERVAL_MS);
-							if (translateRequestSeqRef.current !== requestSeq) return;
-							response = await apiGetTranslationRequest(response.request_id);
-						}
-						break;
-					} catch (error) {
-						if (!isMissingTranslationRequestError(error) || attempt === 1) {
-							throw error;
-						}
-						pendingTranslationRequestRef.current = null;
-						requestId = null;
-					}
-				}
-				if (!response) {
-					throw new Error("translation request could not be recovered");
-				}
-				if (translateRequestSeqRef.current !== requestSeq) return;
-				const translated = mapTranslationResultToReleaseDetailTranslated(
-					response.result,
-				);
-				if (!translated) {
-					throw new Error(resolveErrorSummary(response.result, "翻译失败"));
-				}
-				if (preserveReadyTranslation && translated.status !== "ready") {
-					const failure =
-						translated.status === "disabled"
-							? toUiError(response.result, "AI 未配置，暂时无法重新翻译。")
-							: toUiError(response.result, "翻译失败，请稍后重试。");
-					pushErrorToast(
-						translated.status === "disabled" ? "翻译不可用" : "翻译失败",
-						failure.summary,
-						{ detail: failure.detail },
-					);
-					return;
-				}
-				setDetail((prev) => {
-					if (!prev) return prev;
-					if (prev.release_id !== requestReleaseId) return prev;
-					return { ...prev, translated };
-				});
-				setTranslateError(
-					translated.status === "error"
-						? toUiError(translated, "这次翻译没有成功完成。")
-						: null,
-				);
-				if (translated.status === "ready") {
-					setSelectedLane("smart");
-				}
-			})()
-				.catch((error) => {
-					if (translateRequestSeqRef.current !== requestSeq) return;
-					if (preserveReadyTranslation) {
-						const failure = toUnknownUiError(error, "翻译失败，请稍后重试。");
-						pushErrorToast("翻译失败", failure.summary, {
-							detail: failure.detail,
-						});
-						return;
-					}
-					setTranslateError(toUnknownUiError(error, "翻译失败，请稍后重试。"));
-				})
-				.finally(() => {
-					if (translateRequestSeqRef.current !== requestSeq) return;
-					setTranslating(false);
-				});
-		},
-		[activeDetail, pushErrorToast, translating],
-	);
 
 	const onResolveSmart = useCallback(
 		(options?: { selectLane?: boolean; retryOnError?: boolean }) => {
@@ -718,12 +497,6 @@ export function ReleaseDetailCard(props: {
 		) {
 			setSelectedLane("original");
 		}
-		if (
-			selectedLane === "translated" &&
-			shouldFallbackToOriginal(activeDetail.translated)
-		) {
-			setSelectedLane("original");
-		}
 	}, [activeDetail, selectedLane]);
 
 	const display = useMemo(() => {
@@ -732,22 +505,14 @@ export function ReleaseDetailCard(props: {
 			activeDetail.name?.trim() && activeDetail.name.trim().length > 0
 				? activeDetail.name
 				: activeDetail.tag_name;
-		const translatedTitle = hasTranslatedProjection(activeDetail.translated)
-			? activeDetail.translated?.title
-			: null;
 		const smartTitle = hasSmartProjection(activeDetail.smart)
 			? activeDetail.smart?.title
 			: null;
 		const title =
-			selectedLane === "translated"
-				? translatedTitle?.trim() || originalTitle
-				: selectedLane === "smart"
-					? smartTitle?.trim() || originalTitle
-					: originalTitle;
+			selectedLane === "smart"
+				? smartTitle?.trim() || originalTitle
+				: originalTitle;
 
-		const translatedBody = hasTranslatedProjection(activeDetail.translated)
-			? activeDetail.translated?.summary
-			: null;
 		const smartBody = hasSmartProjection(activeDetail.smart)
 			? activeDetail.smart?.summary
 			: null;
@@ -757,15 +522,11 @@ export function ReleaseDetailCard(props: {
 				: null;
 		const originalBody = activeDetail.body?.trim() ? activeDetail.body : null;
 		const body =
-			selectedLane === "translated"
-				? translatedBody?.trim()
-					? translatedBody
+			selectedLane === "smart"
+				? smartBody?.trim()
+					? smartBody
 					: originalBody
-				: selectedLane === "smart"
-					? smartBody?.trim()
-						? smartBody
-						: originalBody
-					: originalBody;
+				: originalBody;
 
 		return { title, body, reading };
 	}, [activeDetail, selectedLane]);
@@ -808,16 +569,11 @@ export function ReleaseDetailCard(props: {
 								{RELEASE_DETAIL_LANES.map((option) => {
 									const isSelected = selectedLane === option.lane;
 									const isBusy =
-										(option.lane === "translated" &&
-											(translating || activeTranslationPending)) ||
-										(option.lane === "smart" &&
-											(smartResolving || activeSmartPending));
-									const wasSelected = selectedLane === option.lane;
+										option.lane === "smart" &&
+										(smartResolving || activeSmartPending);
 									const isDisabled =
 										loading ||
 										!activeDetail ||
-										(option.lane === "translated" &&
-											activeDetail.translated?.status === "disabled") ||
 										(option.lane === "smart" &&
 											activeDetail.smart?.status === "disabled");
 									const Icon = isBusy ? RefreshCcw : option.icon;
@@ -837,14 +593,6 @@ export function ReleaseDetailCard(props: {
 											)}
 											onClick={() => {
 												setSelectedLane(option.lane);
-												if (
-													option.lane === "translated" &&
-													(wasSelected ||
-														activeDetail?.translated?.status !== "ready") &&
-													activeDetail?.translated?.status !== "disabled"
-												) {
-													onTranslate();
-												}
 												if (
 													option.lane === "smart" &&
 													activeDetail &&
@@ -922,53 +670,7 @@ export function ReleaseDetailCard(props: {
 							正在加载 release 详情…
 						</p>
 					) : activeDetail ? (
-						activeTranslationError ? (
-							<ErrorStatePanel
-								title="翻译失败"
-								summary={activeTranslationError.summary}
-								detail={activeTranslationError.detail}
-								actions={
-									<div className="flex flex-wrap gap-2">
-										<Button
-											variant="outline"
-											size="sm"
-											className="font-mono text-xs"
-											onClick={() => onTranslate({ retry: true })}
-											disabled={translating}
-										>
-											<RefreshCcw className="size-4" />
-											{translating ? "翻译中…" : "重试翻译"}
-										</Button>
-										<Button
-											variant="ghost"
-											size="sm"
-											className="font-mono text-xs"
-											onClick={() => setSelectedLane("original")}
-										>
-											<Languages className="size-4" />
-											查看原文
-										</Button>
-										{activeDetail.html_url ? (
-											<Button
-												asChild
-												variant="outline"
-												size="sm"
-												className="font-mono text-xs"
-											>
-												<a
-													href={activeDetail.html_url}
-													target="_blank"
-													rel="noreferrer"
-												>
-													<ArrowUpRight className="size-4" />
-													GitHub
-												</a>
-											</Button>
-										) : null}
-									</div>
-								}
-							/>
-						) : activeSmartError ? (
+						activeSmartError ? (
 							<ErrorStatePanel
 								title="润色失败"
 								summary={activeSmartError.summary}
@@ -1023,11 +725,6 @@ export function ReleaseDetailCard(props: {
 							/>
 						) : display ? (
 							<div className="space-y-3">
-								{activeTranslationPending ? (
-									<p role="status" className="text-sm text-muted-foreground">
-										{pendingStatusMessage(activeDetail?.translated?.status)}
-									</p>
-								) : null}
 								{activeSmartPending ? (
 									<p role="status" className="text-sm text-muted-foreground">
 										{pendingPolishStatusMessage(activeDetail?.smart?.status)}

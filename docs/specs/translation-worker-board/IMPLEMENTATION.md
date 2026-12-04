@@ -2,7 +2,7 @@
 
 ## 当前状态
 
-- Lifecycle: active
+- Lifecycle: superseded
 - Implementation: 已交付
 - Created: 2026-03-09
 - Last: 2026-03-27
@@ -12,10 +12,9 @@
 
 ## 当前实现说明
 
-- 统一翻译调度器、管理员翻译调度 tab、请求/批次详情抽屉与 LLM 详情链路已经存在。
-- 固定 `3 general + 1 user_dedicated` worker runtime、`request_origin`、`worker_slot` 与 `request_count` 已落地。
-- `translation_batches` 现在额外持有运行期 lease 元数据；worker 在执行时持续心跳，启动恢复与周期 sweep 会把过期批次级联关闭到 request/work item/linked llm call 终态。
-- 管理页工作者板、队列/历史 tabs 与详情跳转链路已能反映上述真实运行态。
+- 阶段 B 已删除管理员翻译调度 tab、worker board、队列/历史视图、请求/批次详情抽屉与翻译专属运行时设置。
+- 共享内容 worker、lease 恢复与 LLM 审计基础设施继续服务润色；本主题的翻译专属 UI/runtime 不再存在。
+- 历史实现与截图仅作为历史记录保留，不代表当前可访问能力。
 
 ## 计划资产（Plan assets）
 

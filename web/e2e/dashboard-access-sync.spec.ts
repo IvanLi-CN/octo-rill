@@ -44,7 +44,6 @@ function buildReleaseFeedItem(
 		subject_type: null,
 		html_url: `https://github.com/owner/repo/releases/tag/v${id}`,
 		unread: null,
-		translated: null,
 		smart: null,
 		reactions: null,
 		...overrides,
@@ -80,7 +79,6 @@ function buildSocialFeedItem(
 					? "https://github.com/linus"
 					: "https://github.com/yyx990803",
 		},
-		translated: null,
 		smart: null,
 		reactions: null,
 	};
@@ -258,7 +256,6 @@ test("dashboard keeps sync as a single header action for admins", async ({
 						subject_type: null,
 						html_url: "https://github.com/owner/repo/releases/tag/v20001",
 						unread: null,
-						translated: null,
 						smart: null,
 						reactions: null,
 					},
@@ -314,7 +311,7 @@ test("dashboard keeps sync as a single header action for admins", async ({
 		page.getByRole("heading", { level: 1, name: "OctoRill" }),
 	).toBeVisible();
 	await expect(
-		page.getByText("GitHub 动态 · 中文翻译 · 日报与 Inbox"),
+		page.getByText("GitHub 动态 · 中文润色 · 日报与 Inbox"),
 	).toBeVisible();
 	await expect(page.getByText(/Logged in as\s+octo-admin/)).toHaveCount(0);
 	await expect(page.getByText(/Loaded\s+\d+/)).toHaveCount(0);
@@ -378,9 +375,6 @@ test("dashboard keeps sync as a single header action for admins", async ({
 	await expect(
 		secondaryControls.getByRole("button", { name: "原文" }),
 	).toBeVisible();
-	await expect(
-		secondaryControls.getByRole("button", { name: "翻译" }),
-	).toHaveCount(0);
 	await expect(
 		secondaryControls.getByRole("button", { name: "润色" }),
 	).toBeVisible();
@@ -452,7 +446,6 @@ test("dashboard keeps header utilities inline on tablet widths", async ({
 						subject_type: null,
 						html_url: "https://github.com/owner/repo/releases/tag/v20001",
 						unread: null,
-						translated: null,
 						smart: null,
 						reactions: null,
 					},
@@ -597,12 +590,6 @@ test.describe("mobile dashboard shell", () => {
 							title: "v2.63.0",
 							body: "- tighten release rollout path\n- reduce regression risk",
 							html_url: "https://github.com/owner/repo/releases/tag/v2.63.0",
-							translated: {
-								lang: "zh-CN",
-								status: "ready",
-								title: "v2.63.0（稳定版）",
-								summary: "- 收紧发布链路\n- 降低回归风险",
-							},
 							smart: {
 								lang: "zh-CN",
 								status: "ready",
@@ -1973,7 +1960,6 @@ test("dashboard refreshes cached and fresh feed data across access sync stages",
 								subject_type: null,
 								html_url: "https://github.com/owner/repo/releases/tag/v1.2.3",
 								unread: null,
-								translated: null,
 								reactions: null,
 							},
 						]
@@ -3023,7 +3009,6 @@ test("dashboard keeps Inbox free of a local sync action", async ({ page }) => {
 							subject_type: null,
 							html_url: "https://github.com/owner/repo/releases/tag/v1.2.3",
 							unread: null,
-							translated: null,
 							reactions: null,
 						},
 					],
@@ -3249,7 +3234,6 @@ test("dashboard keeps inbox sync reachable when inbox is empty", async ({
 						subject_type: null,
 						html_url: "https://github.com/owner/repo/releases/tag/v1.2.3",
 						unread: null,
-						translated: null,
 						reactions: null,
 					},
 				],

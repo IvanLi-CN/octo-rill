@@ -97,9 +97,9 @@ def main():
             "published_at text,created_at text,detected_at text,is_draft bigint);"
             "DROP TABLE IF EXISTS public.ai_translations CASCADE; CREATE TABLE public.ai_translations(id text,entity_type text,entity_id text,lang text,status text,"
             "title text,summary text,source_hash text,user_id text,updated_at text);"
-            f"INSERT INTO public.ai_translations VALUES('tr-1','release_detail','900001','zh-CN','ready',"
+            f"INSERT INTO public.ai_translations VALUES('tr-1','release_smart','900001','zh-CN','ready',"
             f"'标题',NULL,'hash-1','{admin}','2026-01-01T00:00:00Z'),"
-            f"('tr-2','release_detail','900003','zh-CN','ready','标题',NULL,'hash-2','{admin}',"
+            f"('tr-2','release_smart','900003','zh-CN','ready','标题',NULL,'hash-2','{admin}',"
             "'2026-01-01T00:00:00Z');"
             "DROP VIEW IF EXISTS public.user_release_visible_repos CASCADE; CREATE TABLE public.user_release_visible_repos(user_id text,repo_id bigint);"
             "DROP TABLE IF EXISTS public.repo_release_work_items CASCADE; CREATE TABLE public.repo_release_work_items(id text,repo_id bigint,repo_full_name text);"
@@ -207,10 +207,6 @@ def main():
                 ('POST', '/api/admin/jobs/content-processing/identity-upgrade', {'action': 'pause'}),
                 ('POST', '/api/admin/jobs/search-index/resume', None),
                 ('PATCH', f'/api/admin/users/{user}/profile', {'daily_brief_time_zone': 'UTC'}),
-                ('PATCH', '/admin/jobs/translations/runtime-config',
-                 {'general_worker_concurrency': 1, 'dedicated_worker_concurrency': 1}),
-                ('PATCH', '/api/admin/jobs/translations/runtime-config',
-                 {'general_worker_concurrency': 1, 'dedicated_worker_concurrency': 1}),
             ]
             for method, path, body in literal_routes:
                 code, payload = request(method, path, body, as_user=None)
@@ -342,7 +338,9 @@ def main():
                                  {'switch_token': 'token'})
             assert code == 200 and body == {'mode': 'global'}, body
             assert sql('SELECT mode FROM public.content_processing_control WHERE id=1') == 'global'
-            assert sql('SELECT COUNT(*) FROM public.content_legacy_observations') == '1'
+            # Translation is retired, so the cutover no longer records a legacy
+            # translation observation row before switching to global mode.
+            assert sql('SELECT COUNT(*) FROM public.content_legacy_observations') == '0'
             assert request('POST', '/api/admin/jobs/content-processing/cutover',
                            {'switch_token': 'token'})[0] == 409
 
@@ -414,30 +412,6 @@ def main():
             code, body = request('GET', f'/api/admin/users/{user}/profile')
             assert code == 200 and body['daily_brief_time_zone'] == 'UTC', body
 
-            # --- translation runtime configuration ------------------------------
-            assert request('PATCH', '/admin/jobs/translations/runtime-config',
-                           {'general_worker_concurrency': 0,
-                            'dedicated_worker_concurrency': 1})[0] == 400
-            assert request('PATCH', '/admin/jobs/translations/runtime-config',
-                           {'general_worker_concurrency': 64,
-                            'dedicated_worker_concurrency': 1})[0] == 400
-            code, body = request('PATCH', '/admin/jobs/translations/runtime-config',
-                                 {'general_worker_concurrency': 5,
-                                  'dedicated_worker_concurrency': 2})
-            assert code == 200, body
-            assert sql(
-                "SELECT translation_general_worker_concurrency,"
-                "translation_dedicated_worker_concurrency FROM public.admin_runtime_settings WHERE id=1"
-            ) == '5|2'
-            code, body = request('PATCH', '/api/admin/jobs/translations/runtime-config',
-                                 {'general_worker_concurrency': 4,
-                                  'dedicated_worker_concurrency': 1})
-            assert code == 200, body
-            assert sql(
-                "SELECT translation_general_worker_concurrency,"
-                "translation_dedicated_worker_concurrency FROM public.admin_runtime_settings WHERE id=1"
-            ) == '4|1'
-
             print(json.dumps({
                 'route_authentication': 'pass',
                 'public_repo_delete_and_cleanup': 'pass',
@@ -449,7 +423,6 @@ def main():
                 'identity_upgrade_control': 'pass',
                 'search_index_resume': 'pass',
                 'admin_user_profile': 'pass',
-                'translation_runtime_config': 'pass',
             }))
     finally:
         if process is not None:

@@ -2,13 +2,14 @@
 
 ## 当前状态
 
-- Lifecycle: active
+- Lifecycle: superseded
 - Implementation: 已交付
 - Created: 2026-04-13
 - Last: 2026-07-07
-- Summary: 已交付；local implementation completed; runtime ai_model_context_limit; release_detail chunk translation unified; visual evidence landed; release batch translation now accounts for output budget and retries split batches before falling back to single-release detail translation
+- Summary: 已由翻译能力退役接替；翻译分块预算、release_detail 批量翻译与翻译缓存路径随阶段 B 删除；`ai_model_context_limit` 作为共享运行参数继续服务润色
 - Spec: [SPEC.md](./SPEC.md)
 - History: [HISTORY.md](./HISTORY.md)
+- Superseded by: [../translation-retirement/SPEC.md](../translation-retirement/SPEC.md)
 
 ## 文档更新（Docs to Update）
 

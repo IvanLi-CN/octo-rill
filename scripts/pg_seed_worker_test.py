@@ -77,28 +77,6 @@ def main():
             with urllib.request.urlopen(request, timeout=5) as response:
                 result = json.load(response)
                 assert result['repos'][0]['release_count'] == 2
-            sql("INSERT INTO public.translation_requests(id,mode,source,request_origin,requested_by,scope_user_id,producer_ref,kind,variant,entity_id,target_lang,max_wait_ms,source_hash,source_blocks_json,target_slots_json,status,created_at,updated_at) VALUES('seed-request','async','validation','user','seed-user','seed-user','seed','release_detail','default','1','zh-CN',0,'seed','[]','[]','queued',now(),now()); INSERT INTO public.translation_batches(id,partition_key,protocol_version,model_profile,target_lang,trigger_reason,worker_slot,request_count,item_count,estimated_input_tokens,status,created_at,updated_at) VALUES('seed-batch','seed','v1','seed','zh-CN','validation',1,1,0,0,'queued',now(),now())", url)
-            for path in ('/admin/jobs/translations/requests','/api/admin/jobs/translations/requests','/admin/jobs/translations/batches','/api/admin/jobs/translations/batches'):
-                request = urllib.request.Request(base + path, headers={'Cookie': cookie.read_text().strip()})
-                try:
-                    with urllib.request.urlopen(request, timeout=5) as response:
-                        body = json.load(response)
-                        assert body['total'] == 1 and len(body['items']) == 1
-                except Exception:
-                    log.flush(); log.seek(0); print(log.read()[-8000:]); raise
-            sql("DROP TABLE IF EXISTS public.llm_calls CASCADE; CREATE TABLE public.llm_calls(id text PRIMARY KEY,status text,source text,model text,scheduler_wait_ms bigint,duration_ms bigint,created_at text,parent_task_id text,parent_translation_batch_id text); INSERT INTO public.llm_calls VALUES('seed-call','succeeded','validation','seed',0,1,'2026-01-01T00:00:00Z',NULL,NULL); INSERT INTO public.translation_work_items(id,dedupe_key,scope_user_id,kind,variant,entity_id,target_lang,protocol_version,model_profile,source_hash,source_blocks_json,target_slots_json,token_estimate,deadline_at,status,created_at,updated_at) VALUES('seed-work','seed','seed-user','release_detail','default','1','zh-CN','v1','seed','seed','[]','[]',1,now(),'queued',now(),now()); UPDATE public.translation_requests SET work_item_id='seed-work' WHERE id='seed-request'; INSERT INTO public.translation_attempt_events(id,work_item_id,request_id,scope_user_id,kind,variant,entity_id,target_lang,attempt_no,trigger,event_type,retry_eligible,llm_call_ids_json,created_at) VALUES('1','seed-work','seed-request','seed-user','release_detail','default','1','zh-CN',1,'initial','attempt_queued',0,'[\"seed-call\"]',now())", url)
-            request = urllib.request.Request(base + '/admin/jobs/translations/requests/seed-request', headers={'Cookie': cookie.read_text().strip()})
-            with urllib.request.urlopen(request, timeout=5) as response:
-                body = json.load(response)
-                assert body['request']['id'] == 'seed-request' and len(body['attempts']) == 1 and body['attempts'][0]['llm_calls'][0]['id'] == 'seed-call'
-            request = urllib.request.Request(base + '/admin/jobs/translations/attempt-events?request_id=seed-request', headers={'Cookie': cookie.read_text().strip()})
-            with urllib.request.urlopen(request, timeout=5) as response:
-                assert json.load(response)['total'] == 1
-            request = urllib.request.Request(base + '/admin/jobs/translations/status', headers={'Cookie': cookie.read_text().strip()})
-            with urllib.request.urlopen(request, timeout=5) as response:
-                status = json.load(response)
-                assert status['queued_requests'] == 1 and status['queued_work_items'] == 1
-                assert status['worker_concurrency'] == 0 and status['effective_model_input_limit'] == 32768
             # The online migration operator is retired; its admin surface must
             # stay gone instead of returning an empty read-only shell.
             try:
@@ -113,6 +91,24 @@ def main():
                 assert error.code in (404, 405), error.code
             else:
                 raise AssertionError('retired migrations route still answers')
+            for retired in (
+                '/api/admin/jobs/translations/requests',
+                '/api/admin/jobs/translations/batches',
+                '/api/admin/jobs/translations/status',
+                '/api/admin/jobs/translations/attempt-events',
+            ):
+                try:
+                    urllib.request.urlopen(
+                        urllib.request.Request(
+                            base + retired,
+                            headers={'Cookie': cookie.read_text().strip()},
+                        ),
+                        timeout=5,
+                    )
+                except urllib.error.HTTPError as error:
+                    assert error.code in (404, 405), (retired, error.code)
+                else:
+                    raise AssertionError(f'retired admin translation route still answers: {retired}')
             request = urllib.request.Request(base + '/api/admin/jobs/webhook-push/runtime-config', headers={'Cookie': cookie.read_text().strip()})
             with urllib.request.urlopen(request, timeout=5) as response:
                 assert json.load(response)['next_started_at'] == '2026-01-08T00:00:00+00:00'
@@ -163,10 +159,6 @@ def main():
                 assert body['account_sync']['active_users'] == 1 and body['account_sync']['running'] == 0
                 assert body['account_sync']['coverage_ratio'] == 0
                 assert len(body['grid_cells']) == 1
-            request = urllib.request.Request(base + '/api/admin/jobs/translations/batches/seed-batch', headers={'Cookie': cookie.read_text().strip()})
-            with urllib.request.urlopen(request, timeout=5) as response:
-                body = json.load(response)
-                assert body['batch']['id'] == 'seed-batch' and body['items'] == []
             log_fixture = pathlib.Path(tmp) / 'task.ndjson'
             log_fixture.write_text('{"event":"seed"}\n')
             sql("UPDATE public.job_tasks SET log_file_path='" + str(log_fixture).replace("'", "''") + "' WHERE id='seed-task'", url)
@@ -197,7 +189,7 @@ def main():
             time.sleep(1)
             assert sql("SELECT status FROM public.job_tasks WHERE id='seed-task'", url) == 'queued'
             assert sql("SELECT count(*) FROM public.job_task_events WHERE task_id='seed-task'", url) == '0'
-            print(json.dumps({'seeded_pg': True, 'health': 'pass', 'authenticated_me': 'pass', 'anonymous_me': 'pass', 'disabled_worker_queue_unchanged': 'pass', 'reaction_token_status': 'pass', 'profile_runtime_schedule': 'pass', 'search_text_query': 'pass', 'personal_repo_release_count': 'pass', 'admin_translation_request_list': 'pass'}))
+            print(json.dumps({'seeded_pg': True, 'health': 'pass', 'authenticated_me': 'pass', 'anonymous_me': 'pass', 'disabled_worker_queue_unchanged': 'pass', 'reaction_token_status': 'pass', 'profile_runtime_schedule': 'pass', 'search_text_query': 'pass', 'personal_repo_release_count': 'pass'}))
     finally:
         if server is not None:
             server.send_signal(2)

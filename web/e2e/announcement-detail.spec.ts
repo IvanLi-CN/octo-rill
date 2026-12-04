@@ -33,12 +33,6 @@ function buildAnnouncementFeedItem() {
 			avatar_url: null,
 			html_url: "https://github.com/maintainer",
 		},
-		translated: {
-			lang: "zh-CN",
-			status: "ready",
-			title: "公告：支持站内详情页（译文）",
-			summary: "- 全部 tab 中的公告也支持译文 lane",
-		},
 		smart: {
 			lang: "zh-CN",
 			status: "ready",
@@ -68,12 +62,6 @@ function buildAnnouncementDetailResponse() {
 			login: "maintainer",
 			avatar_url: null,
 			html_url: "https://github.com/maintainer",
-		},
-		translated: {
-			lang: "zh-CN",
-			status: "ready",
-			title: "公告：支持站内 discussion 详情页",
-			summary: "- 详情页译文可用",
 		},
 		smart: {
 			lang: "zh-CN",
@@ -137,7 +125,6 @@ async function installAuthenticatedAnnouncementMocks(page: Page) {
 							avatar_url: null,
 							html_url: "https://github.com/gaearon",
 						},
-						translated: null,
 						smart: null,
 						reactions: null,
 					},

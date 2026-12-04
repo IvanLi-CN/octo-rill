@@ -24,7 +24,7 @@ use crate::{
     briefs, local_id,
     postgres_server::{
         PostgresServerState, admin_identity_upgrade_status, admin_search_index_status,
-        admin_translation_status, admin_user_profile, public_release_repos_body, require_admin,
+        admin_user_profile, public_release_repos_body, require_admin,
     },
 };
 
@@ -36,10 +36,6 @@ const RELEASE_READING_BACKFILL_BATCH_SIZE: i64 = 100;
 /// Run states the backfill bootstrap treats as still resumable.
 const RELEASE_READING_BACKFILL_ACTIVE_STATES: [&str; 5] =
     ["queued", "waiting", "paused", "running", "failed"];
-
-/// Upper bound mirrored from `src/translations.rs`; the legacy module keeps
-/// its copy private.
-const MAX_TRANSLATION_WORKER_CONCURRENCY: usize = 64;
 
 fn admin_required(status: StatusCode) -> Response {
     (status, Json(json!({"code": "admin_required"}))).into_response()
@@ -87,16 +83,6 @@ async fn lock_content_mode(tx: &mut Transaction<'_, Postgres>) -> Result<(), sql
     .execute(&mut **tx)
     .await?;
     Ok(())
-}
-
-async fn table_exists(
-    tx: &mut Transaction<'_, Postgres>,
-    table: &str,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar::<_, bool>("SELECT to_regclass($1) IS NOT NULL")
-        .bind(format!("public.{table}"))
-        .fetch_one(&mut **tx)
-        .await
 }
 
 // ---------------------------------------------------------------------------
@@ -1098,6 +1084,10 @@ pub(crate) struct ContentModeSwitchRequest {
     switch_token: String,
 }
 
+/// Move the shared content pipeline from `rollback_freeze` back to `global`.
+///
+/// The retired translation lane no longer contributes readiness evidence or
+/// legacy observations, so this is a plain serialized mode transition.
 pub(crate) async fn admin_content_processing_cutover(
     State(state): State<PostgresServerState>,
     session: Session,
@@ -1122,11 +1112,6 @@ pub(crate) async fn admin_content_processing_cutover(
             tx.rollback().await?;
             return Ok::<_, sqlx::Error>(false);
         }
-        if active_legacy_content_batches(&mut tx).await? {
-            tx.rollback().await?;
-            return Ok(false);
-        }
-        record_legacy_observations(&mut tx).await?;
         let changed = sqlx::query(
             "UPDATE public.content_processing_control SET mode = 'global', switch_token = $1, updated_at = CURRENT_TIMESTAMP WHERE id = 1 AND mode = 'rollback_freeze'",
         )
@@ -1153,6 +1138,7 @@ pub(crate) async fn admin_content_processing_cutover(
     }
 }
 
+/// Move the shared content pipeline from `legacy` to `rollback_freeze`.
 pub(crate) async fn admin_content_processing_freeze(
     State(state): State<PostgresServerState>,
     session: Session,
@@ -1177,10 +1163,6 @@ pub(crate) async fn admin_content_processing_freeze(
             tx.rollback().await?;
             return Ok::<_, sqlx::Error>(false);
         }
-        if active_legacy_content_batches(&mut tx).await? {
-            tx.rollback().await?;
-            return Ok(false);
-        }
         let changed = sqlx::query(
             "UPDATE public.content_processing_control SET mode = 'rollback_freeze', switch_token = $1, updated_at = CURRENT_TIMESTAMP WHERE id = 1 AND mode = 'legacy'",
         )
@@ -1201,148 +1183,10 @@ pub(crate) async fn admin_content_processing_freeze(
         Ok(true) => Json(json!({"mode": "rollback_freeze"})).into_response(),
         Ok(false) => conflict(
             "content_processing_freeze_not_ready",
-            "content processing must be in legacy mode with no active legacy batches before freeze",
+            "content processing must be in legacy mode before freeze",
         ),
         Err(error) => database_error("content_processing_freeze", error),
     }
-}
-
-/// Whether any legacy translation batch or work item is still in flight.
-async fn active_legacy_content_batches(
-    tx: &mut Transaction<'_, Postgres>,
-) -> Result<bool, sqlx::Error> {
-    for table in ["translation_batches", "translation_work_items"] {
-        if !table_exists(tx, table).await? {
-            continue;
-        }
-        let active = sqlx::query_scalar::<_, i64>(&format!(
-            "SELECT COUNT(*) FROM public.{table} WHERE status NOT IN ('completed', 'failed')"
-        ))
-        .fetch_one(&mut **tx)
-        .await?;
-        if active > 0 {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Observe the legacy translation cache before switching admission to the
-/// global pipeline, so later reconciliation can classify every legacy row.
-async fn record_legacy_observations(tx: &mut Transaction<'_, Postgres>) -> Result<(), sqlx::Error> {
-    // Legacy creates the observation table on demand and repairs it in place,
-    // adding a `legacy_source_hash` column only after an earlier cutover. Make
-    // sure the table exists, then write through whichever shape is present.
-    if !table_exists(tx, "content_legacy_observations").await? {
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS public.content_legacy_observations (
-              id text PRIMARY KEY,
-              legacy_table text NOT NULL,
-              legacy_primary_key text NOT NULL,
-              canonical_resource_type text,
-              canonical_resource_id text,
-              pipeline text CHECK (pipeline IS NULL OR pipeline IN ('translation', 'polishing')),
-              classification text NOT NULL CHECK (classification IN ('legacy_cached', 'legacy_conflict')),
-              observation_basis_json text NOT NULL,
-              observed_at text NOT NULL,
-              UNIQUE (legacy_table, legacy_primary_key)
-            )
-            "#,
-        )
-        .execute(&mut **tx)
-        .await?;
-        sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_content_legacy_observations_resource ON public.content_legacy_observations(canonical_resource_type, canonical_resource_id, pipeline)",
-        )
-        .execute(&mut **tx)
-        .await?;
-    }
-    let has_source_hash = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'content_legacy_observations' AND column_name = 'legacy_source_hash')",
-    )
-    .fetch_one(&mut **tx)
-    .await?;
-    let (hash_column, cache_hash_value, work_hash_value) = if has_source_hash {
-        ("legacy_source_hash,", "source_hash,", "w.source_hash,")
-    } else {
-        ("", "", "")
-    };
-
-    let has_ai_translations = table_exists(tx, "ai_translations").await?;
-    if has_ai_translations {
-        sqlx::query(&format!(
-            r#"
-            INSERT INTO public.content_legacy_observations (
-              id, legacy_table, legacy_primary_key, {hash_column}
-              canonical_resource_type, canonical_resource_id, pipeline,
-              classification, observation_basis_json, observed_at
-            )
-            SELECT
-              'legacy-cache-' || id || '-' || source_hash,
-              'ai_translations', id, {cache_hash_value}
-              CASE
-                WHEN entity_type LIKE 'release%' THEN 'release'
-                WHEN entity_type LIKE 'announcement%' THEN 'announcement'
-                WHEN entity_type IN ('notification', 'notification_smart') THEN 'notification'
-                ELSE NULL
-              END,
-              entity_id,
-              CASE WHEN entity_type LIKE '%smart' THEN 'polishing' ELSE 'translation' END,
-              CASE
-                WHEN status = 'ready'
-                  AND (NULLIF(btrim(title), '') IS NOT NULL OR NULLIF(btrim(summary), '') IS NOT NULL)
-                THEN 'legacy_cached'
-                ELSE 'legacy_conflict'
-              END,
-              '{{"source":"ai_translations","status":"' || replace(status, '"', '')
-                || '","source_hash":"' || replace(source_hash, '"', '') || '"}}',
-              CURRENT_TIMESTAMP::text
-            FROM public.ai_translations
-            ON CONFLICT DO NOTHING
-            "#
-        ))
-        .execute(&mut **tx)
-        .await?;
-    }
-
-    if table_exists(tx, "translation_work_items").await? {
-        let cached_condition = if has_ai_translations {
-            "w.status = 'completed' AND COALESCE(w.result_status, '') = 'ready' AND EXISTS (SELECT 1 FROM public.ai_translations c WHERE c.user_id = w.scope_user_id AND c.entity_id = w.entity_id AND c.lang = w.target_lang AND c.source_hash = w.source_hash AND c.status = 'ready' AND (NULLIF(btrim(c.title), '') IS NOT NULL OR NULLIF(btrim(c.summary), '') IS NOT NULL))"
-        } else {
-            "false"
-        };
-        sqlx::query(&format!(
-            r#"
-            INSERT INTO public.content_legacy_observations (
-              id, legacy_table, legacy_primary_key, {hash_column}
-              canonical_resource_type, canonical_resource_id, pipeline,
-              classification, observation_basis_json, observed_at
-            )
-            SELECT
-              'legacy-work-' || w.id || '-' || w.source_hash,
-              'translation_work_items', w.id, {work_hash_value}
-              CASE
-                WHEN w.kind LIKE 'release%' THEN 'release'
-                WHEN w.kind LIKE 'announcement%' THEN 'announcement'
-                WHEN w.kind IN ('notification', 'notification_smart') THEN 'notification'
-                ELSE NULL
-              END,
-              w.entity_id,
-              CASE WHEN w.kind LIKE '%smart' THEN 'polishing' ELSE 'translation' END,
-              CASE WHEN {cached_condition} THEN 'legacy_cached' ELSE 'legacy_conflict' END,
-              '{{"source":"translation_work_items","status":"'
-                || replace(COALESCE(w.status, ''), '"', '')
-                || '","source_hash":"' || replace(COALESCE(w.source_hash, ''), '"', '') || '"}}',
-              CURRENT_TIMESTAMP::text
-            FROM public.translation_work_items w
-            ON CONFLICT DO NOTHING
-            "#
-        ))
-        .execute(&mut **tx)
-        .await?;
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1692,107 +1536,6 @@ async fn inflight_webhook_task(
     .bind(user_id)
     .fetch_optional(pool)
     .await
-}
-
-// ---------------------------------------------------------------------------
-// Translation runtime configuration
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct TranslationRuntimeConfigUpdateRequest {
-    general_worker_concurrency: i64,
-    dedicated_worker_concurrency: i64,
-}
-
-fn parse_worker_concurrency(value: i64, field: &str) -> Result<usize, ValidationError> {
-    let parsed =
-        usize::try_from(value).map_err(|_| format!("{field} must be a positive integer"))?;
-    if parsed == 0 {
-        return Err(format!("{field} must be a positive integer"));
-    }
-    if parsed > MAX_TRANSLATION_WORKER_CONCURRENCY {
-        return Err(format!(
-            "{field} must be a positive integer <= {MAX_TRANSLATION_WORKER_CONCURRENCY}"
-        ));
-    }
-    Ok(parsed)
-}
-
-fn validate_worker_concurrency_total(
-    general_worker_concurrency: usize,
-    dedicated_worker_concurrency: usize,
-) -> Result<(), ValidationError> {
-    let total = general_worker_concurrency
-        .checked_add(dedicated_worker_concurrency)
-        .ok_or_else(|| {
-            format!(
-                "general_worker_concurrency + dedicated_worker_concurrency must be <= {MAX_TRANSLATION_WORKER_CONCURRENCY}"
-            )
-        })?;
-    if total > MAX_TRANSLATION_WORKER_CONCURRENCY {
-        return Err(format!(
-            "general_worker_concurrency + dedicated_worker_concurrency must be <= {MAX_TRANSLATION_WORKER_CONCURRENCY}"
-        ));
-    }
-    Ok(())
-}
-
-/// Persist the desired translation worker concurrency.
-///
-/// The PostgreSQL runtime runs one sequential worker, so the stored target
-/// values drive the translation status response only through the settings row;
-/// the legacy in-process scheduler apply has no PostgreSQL counterpart.
-pub(crate) async fn admin_patch_translation_runtime_config(
-    State(state): State<PostgresServerState>,
-    session: Session,
-    Json(request): Json<TranslationRuntimeConfigUpdateRequest>,
-) -> Response {
-    if let Err(status) = require_admin(&state, &session).await {
-        return admin_required(status);
-    }
-    let general_worker_concurrency = match parse_worker_concurrency(
-        request.general_worker_concurrency,
-        "general_worker_concurrency",
-    ) {
-        Ok(value) => value,
-        Err(message) => return bad_request(message),
-    };
-    let dedicated_worker_concurrency = match parse_worker_concurrency(
-        request.dedicated_worker_concurrency,
-        "dedicated_worker_concurrency",
-    ) {
-        Ok(value) => value,
-        Err(message) => return bad_request(message),
-    };
-    if let Err(message) =
-        validate_worker_concurrency_total(general_worker_concurrency, dedicated_worker_concurrency)
-    {
-        return bad_request(message);
-    }
-
-    let now = Utc::now().to_rfc3339();
-    let applied = sqlx::query(
-        r#"
-        INSERT INTO public.admin_runtime_settings (
-          id, llm_max_concurrency, translation_general_worker_concurrency,
-          translation_dedicated_worker_concurrency, created_at, updated_at
-        ) VALUES (1, 1, $1, $2, $3, $3)
-        ON CONFLICT (id) DO UPDATE SET
-          translation_general_worker_concurrency = excluded.translation_general_worker_concurrency,
-          translation_dedicated_worker_concurrency = excluded.translation_dedicated_worker_concurrency,
-          updated_at = excluded.updated_at
-        "#,
-    )
-    .bind(i64::try_from(general_worker_concurrency).unwrap_or(i64::MAX))
-    .bind(i64::try_from(dedicated_worker_concurrency).unwrap_or(i64::MAX))
-    .bind(&now)
-    .execute(&state.runtime.pool)
-    .await;
-    if let Err(error) = applied {
-        return database_error("translation_runtime_config_apply", error);
-    }
-
-    admin_translation_status(State(state), session).await
 }
 
 #[cfg(test)]
