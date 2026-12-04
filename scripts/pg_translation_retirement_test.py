@@ -592,11 +592,7 @@ def assert_retired(db: str) -> None:
         assert 'translated_text' not in expression, (table, expression)
 
 
-def assert_retirement_gate_blocks_import(db: str, binary_dir: pathlib.Path) -> None:
-    """The imported schema has rows but no SQLx history; startup must fail closed."""
-    app = (binary_dir / 'octo-rill').resolve()
-    if not app.is_file():
-        raise SystemExit(f'application binary not found: {app}')
+def application_env(db: str) -> dict[str, str]:
     env = dict(
         os.environ,
         DATABASE_URL=db,
@@ -608,6 +604,15 @@ def assert_retirement_gate_blocks_import(db: str, binary_dir: pathlib.Path) -> N
         APP_DEFAULT_TIME_ZONE='UTC',
     )
     env.pop('OCTORILL_RETIRE_TRANSLATION_DATA', None)
+    return env
+
+
+def assert_retirement_gate_blocks_import(db: str, binary_dir: pathlib.Path) -> None:
+    """The imported schema has rows but no SQLx history; startup must fail closed."""
+    app = (binary_dir / 'octo-rill').resolve()
+    if not app.is_file():
+        raise SystemExit(f'application binary not found: {app}')
+    env = application_env(db)
     result = subprocess.run(
         [str(app)],
         cwd=ROOT,
@@ -620,6 +625,41 @@ def assert_retirement_gate_blocks_import(db: str, binary_dir: pathlib.Path) -> N
     if result.returncode == 0:
         raise AssertionError('retirement gate accepted an imported database')
     assert 'translation retirement migration 0026' in output, output[-4000:]
+
+
+def assert_authorized_migration_records_version(
+    admin_url: str, binary_dir: pathlib.Path
+) -> None:
+    """An explicitly authorized fresh database runs 0026 through SQLx."""
+    app = (binary_dir / 'octo-rill').resolve()
+    if not app.is_file():
+        raise SystemExit(f'application binary not found: {app}')
+    name = f'octo_rill_translation_authorized_{os.getpid()}'
+    db = scratch_url(admin_url, name)
+    psql(admin_url, f'CREATE DATABASE {name}')
+    try:
+        env = application_env(db)
+        env['OCTORILL_RETIRE_TRANSLATION_DATA'] = '1'
+        result = subprocess.run(
+            [str(app)],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        output = result.stdout + result.stderr
+        assert result.returncode == 0, output[-4000:]
+        applied = count(
+            db,
+            'SELECT COUNT(*) FROM public._sqlx_migrations WHERE version = 26 AND success',
+        )
+        assert applied == 1, applied
+    finally:
+        try:
+            psql(admin_url, f'DROP DATABASE IF EXISTS {name} WITH (FORCE)')
+        except Exception as error:  # noqa: BLE001
+            print(f'warning: could not drop {name}: {error}', file=sys.stderr)
 
 
 def main() -> int:
@@ -684,6 +724,7 @@ def main() -> int:
         after_second = snapshot(db)
         assert after_second == after_first, (after_first, after_second)
         assert_retired(db)
+        assert_authorized_migration_records_version(args.database_url, args.binary_dir)
 
         print('translation retirement migration 0026: ok')
         print('  - translation rows deleted, smart/polish rows preserved')

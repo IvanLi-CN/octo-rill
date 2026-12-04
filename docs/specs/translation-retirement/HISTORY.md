@@ -26,7 +26,7 @@
   - `admin-job-detail-observability` 中的翻译批次详情。
 - 词表变化：翻译标为退役能力，新增二态阅读模型，润色成为唯一中文阅读版本。决策背景见 [ADR 0027](../../adr/0027-retire-translation-capability.md)。
 - 阶段 B 替换完成：`translated` 字段、`content=translated`、仅翻译旧端点、管理端翻译端点与任务类型、翻译搜索 lane 均已移除；通用内容接口只接受润色 kind，`polish.backfill` 重映射到 `operations` 任务组。
-- Catalog 生命周期：`translation-worker-board` 标为 `superseded`（后继为本主题）；`release-translation-input-budget-runtime` 无后续合同，标为 `archived`；`translation-scheduler` 保留共享调度、尝试审计与采集记录合同，继续 `active`；`release-feed-body-translation` 与 `admin-jobs-runtime-worker-settings` 的后继链接改指当前有效主题，避免指向已归档条目。
+- Catalog 生命周期：`translation-worker-board` 标为 `superseded`（后继为本主题）；`release-translation-input-budget-runtime` 由本主题接替，标为 `superseded`；`translation-scheduler` 保留共享调度、尝试审计与采集记录合同，继续 `active`；`release-feed-body-translation` 与 `admin-jobs-runtime-worker-settings` 的后继链接改指当前有效主题，避免指向已归档条目。
 
 ## Related Changes
 

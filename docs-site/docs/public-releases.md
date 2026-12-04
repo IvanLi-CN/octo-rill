@@ -77,7 +77,7 @@ GET {OCTORILL_ORIGIN}/api/public/repos/{owner}/{repo}/releases/content
 | 参数 | 可选值 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `content` | 列表/详情：`original`、`polished`、`all`；hydration：`polished` | 列表/详情 `all`；hydration 必填 | 列表/详情可返回原文或润色；hydration 只返回润色，其它值返回 `400 bad_request`。 |
-| `release_ids` | hydration：逗号分隔的 Release ID，1 到 30 个 | hydration 必填 | 仅 hydration 接口支持；缺失、为空或超过 30 个返回 `400 bad_request`。 |
+| `release_ids` | hydration：逗号分隔的 Release ID，1 到 30 个 | hydration 必填 | 仅 hydration 接口支持；为空或超过 30 个返回 `400 bad_request`；缺少参数时框架返回 400 参数反序列化错误。 |
 | `lang` | `zh-CN` | `zh-CN` | 当前只支持 `zh-CN` 润色。 |
 | `limit` | `1` 到 `30` | `6` | 仅列表接口支持。 |
 | `cursor` | 上次响应的 `next_cursor` | 空 | 仅列表接口支持，用于分页。 |

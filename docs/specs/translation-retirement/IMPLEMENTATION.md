@@ -6,7 +6,7 @@
 
 - Implementation: 阶段 A 与阶段 B 的活跃路径、公开 wire、管理端、文档与迁移切片已交付；生产数据删除未执行
 - Lifecycle: active
-- Catalog note: `translation-worker-board` 与 `release-translation-input-budget-runtime` 已归档；`translation-scheduler` 保留共享调度、尝试审计与采集记录合同
+- Catalog note: `translation-worker-board` 标为 `superseded`（后继为本主题）；`release-translation-input-budget-runtime` 由本主题接替，标为 `superseded`；`translation-scheduler` 保留共享调度、尝试审计与采集记录合同
 - Data note: `0026_retire_translation` 已编入启动迁移，但 migrator 在检测到翻译行且未设置 `OCTORILL_RETIRE_TRANSLATION_DATA=1` 时会 fail closed；必须先完成访问日志检查、仓库外一次性导出并取得主人授权，再设置该变量重启执行。生产库删除、导出与访问日志检查均未在本 PR 执行
 
 ## Implementation Coverage
@@ -50,7 +50,7 @@ rg -n '"translated"|matched_lane' web/src src
 - 共享内容运行时保留的内部 `translation*` 命名（`REQ-TR-005` 允许，只服务润色）：表 `translation_work_items`、`translation_requests`、`translation_attempt_events`、`translation_attempt_llm_calls`、`translation_batches`、`translation_batch_items`；设置键 `translation_general_worker_concurrency`、`translation_dedicated_worker_concurrency`；模块 `translation_error`、`translation_types`、`translation_admin_types`、`translation_runtime`；执行器 `translation.generate`。这些命名不再出现在任务目录、公开 wire 或管理翻译入口。
 - 文档：`docs/specs/translation-retirement/**`、`docs/GLOSSARY.md`、`docs/adr/0027-retire-translation-capability.md`、`docs/specs/README.md`、已归档或已取代的翻译主题目录、`docs-site/docs/api-key.md`、`docs-site/docs/public-releases.md`。
 
-离线 SQLite 导入与回归层（`src/translations.rs`、`src/api.rs`、`src/jobs.rs`、`src/search_index.rs`、`src/database_migrations.rs`、`src/online_migrations.rs`、`src/content_processing.rs` 等）不在活路径上；若本 PR 未同步删除其中翻译命名，属于 `sqlite-runtime-retirement` 的剩余缺口，不计入本主题允许清单，残留门禁按活路径执行。
+离线 SQLite 导入与回归层（`src/translations.rs`、`src/api.rs`、`src/jobs.rs`、`src/search_index.rs`、`src/database_migrations.rs`、`src/online_migrations.rs` 等）不在活路径上；若本 PR 未同步删除其中翻译命名，属于 `sqlite-runtime-retirement` 的剩余缺口，不计入本主题允许清单，残留门禁按活路径执行。`src/content_processing.rs` 是共享活路径模块，`src/postgres_content.rs` 与 `src/postgres_content_overlay.rs` 依赖其 prompt、输出契约和协议常量；不得按离线 SQLite 层删除。
 
 ## Rollout Facts
 

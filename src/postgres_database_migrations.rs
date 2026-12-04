@@ -75,6 +75,8 @@ async fn guard_translation_retirement_data(tx: &mut sqlx::PgConnection) -> Resul
     let mut rows = 0_i64;
     for (table, predicate) in [
         ("content_work_items", "pipeline = 'translation'"),
+        ("content_work_identities", "pipeline = 'translation'"),
+        ("content_work_identity_members", "pipeline = 'translation'"),
         ("content_legacy_observations", "pipeline = 'translation'"),
         ("content_result_projections", "pipeline = 'translation'"),
         (

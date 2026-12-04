@@ -2,13 +2,14 @@
 
 ## 当前状态
 
-- Lifecycle: archived
+- Lifecycle: superseded
 - Implementation: 已交付
 - Created: 2026-04-13
 - Last: 2026-07-07
-- Summary: 已归档；翻译分块预算、release_detail 批量翻译与翻译缓存路径随阶段 B 删除；`ai_model_context_limit` 作为共享运行参数继续服务润色
+- Summary: 已由翻译能力退役接替；翻译分块预算、release_detail 批量翻译与翻译缓存路径随阶段 B 删除；`ai_model_context_limit` 作为共享运行参数继续服务润色
 - Spec: [SPEC.md](./SPEC.md)
 - History: [HISTORY.md](./HISTORY.md)
+- Superseded by: [../translation-retirement/SPEC.md](../translation-retirement/SPEC.md)
 
 ## 文档更新（Docs to Update）
 

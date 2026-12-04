@@ -14,7 +14,7 @@ import type {
 export const failedCall: AdminLlmCallDetailResponse = {
 	id: "call-release-smart-1",
 	status: "succeeded",
-	source: "polish.scheduler.release_smart.work_item.383114065",
+	source: "translation.scheduler.deadline",
 	model: "gpt-4.1-mini",
 	requested_by: null,
 	parent_task_id: null,

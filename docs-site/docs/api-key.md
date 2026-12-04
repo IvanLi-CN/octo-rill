@@ -7,7 +7,7 @@ description: 使用 API Key 调用 OctoRill 用户态业务接口。
 
 API Key 用于让外部程序调用 OctoRill 的用户态业务接口，例如读取 feed、Release、通知、日报，或触发同步、润色与 reaction 刷新。它和网页登录态绑定到同一个用户数据范围，不提供管理员接口、登录接口或 API Key 管理接口本身。
 
-> 翻译已完全退役（阶段 B）：`translated` 字段、`content=translated`、仅翻译旧端点、搜索翻译 lane、管理端翻译端点与翻译任务类型均已删除。阶段 A 的 `null` / `410` 兼容不再保留。润色继续使用通用内容请求接口。
+> 翻译已完全退役（阶段 B）：`translated` 字段、`content=translated`、仅翻译旧端点、搜索翻译 lane、管理端翻译端点与翻译专属任务类型均已删除（共享润色执行器 `translation.generate` 保留）。阶段 A 的 `null` / `410` 兼容不再保留。润色继续使用通用内容请求接口。
 
 如果只需要展示公开 GitHub 仓库 Releases，不需要登录用户数据，请使用 [公开 Release 接入](/public-releases)。
 
@@ -20,7 +20,7 @@ API Key 用于让外部程序调用 OctoRill 的用户态业务接口，例如�
 - 仅翻译的旧快捷端点（`/api/translate/release*`、`/api/translate/notification*` 等）路由已删除，调用返回 `404`。
 - 通用内容接口只接受 `release_smart`、`announcement_smart`、`notification_smart`；其它 kind（含已退役翻译 kind）返回 `400 unsupported_content_kind`。
 - 搜索不再匹配翻译文本，也不返回 `translated` lane；原文与润色命中保持可用。
-- 管理端翻译端点（`/api/admin/jobs/translations/*`）、翻译任务类型与翻译 worker board 已删除。
+- 管理端翻译端点（`/api/admin/jobs/translations/*`）、翻译专属任务类型与翻译 worker board 已删除；共享润色执行器 `translation.generate` 保留。
 
 ## 创建与使用
 
