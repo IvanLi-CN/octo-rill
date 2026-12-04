@@ -86,6 +86,22 @@ pub(crate) const LEGACY_TASK_TYPES: &[AdminJobLegacyTaskType] = &[
         task_type: jobs::TASK_WEBHOOK_PUSH_AUDIT,
         label: "Webhook 定时巡查",
     },
+    AdminJobLegacyTaskType {
+        task_type: jobs::TASK_TRANSLATE_RELEASE,
+        label: "翻译 Release",
+    },
+    AdminJobLegacyTaskType {
+        task_type: jobs::TASK_TRANSLATE_RELEASE_BATCH,
+        label: "批量翻译 Release",
+    },
+    AdminJobLegacyTaskType {
+        task_type: jobs::TASK_TRANSLATE_RELEASE_DETAIL,
+        label: "翻译 Release 详情",
+    },
+    AdminJobLegacyTaskType {
+        task_type: jobs::TASK_TRANSLATE_NOTIFICATION,
+        label: "翻译通知",
+    },
 ];
 
 /// How a task type enters the queue. The job center exposes these as the

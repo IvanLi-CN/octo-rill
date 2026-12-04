@@ -419,6 +419,8 @@ def content_rows():
         {'title_zh': '公告卡片 77', 'summary_md': '公告卡片摘要 77'},
         'wi-ann-77-card',
     )
+    # The exact smart identity failed; a retained projection linked through
+    # active_work_item_id must keep the detail readable as ready.
     add(
         'announcement',
         ANNOUNCEMENT_KEY,
@@ -427,8 +429,20 @@ def content_rows():
         global_announcement_hash(ANNOUNCEMENT_KEY, REPO, ANNOUNCEMENT['number'],
                                  ANNOUNCEMENT['title'], ANNOUNCEMENT['body'],
                                  'announcement_smart', 'smart'),
-        {'title_zh': '公告精读 77', 'summary_md': '公告精读摘要 77'},
-        'wi-ann-77-smart',
+        {},
+        'wi-ann-77-smart-failed',
+        work_status='failed',
+        current=False,
+    )
+    add(
+        'announcement',
+        ANNOUNCEMENT_KEY,
+        'polishing',
+        'smart',
+        'retained-ann-77-smart',
+        {'title_zh': '保留公告 77', 'summary_md': '保留公告摘要 77'},
+        'wi-ann-77-smart-retained',
+        active_work_item_id='wi-ann-77-smart-failed',
     )
 
     return work_items, identities, members, projections
@@ -742,7 +756,7 @@ def main():
 
                 code, detail = announcement_detail()
                 assert code == 200, detail
-                assert detail['smart']['title'] == '公告精读 77', detail['smart']
+                assert detail['smart']['title'] == '保留公告 77', detail['smart']
 
                 polished = content('polished', [4001, 4003, 4004])
                 assert polished['4001']['smart']['title'] == '精读 4001', polished

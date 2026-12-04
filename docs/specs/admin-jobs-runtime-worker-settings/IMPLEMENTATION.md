@@ -9,7 +9,7 @@
 - Summary: 已由 release-translation-input-budget-runtime 接替；historical worker-only contract superseded by release-translation-input-budget-runtime translation runtime settings
 - Spec: [SPEC.md](./SPEC.md)
 - History: [HISTORY.md](./HISTORY.md)
-- Superseded by: [../release-translation-input-budget-runtime/SPEC.md](../release-translation-input-budget-runtime/SPEC.md)
+- Superseded by: [../postgres-content-processing/SPEC.md](../postgres-content-processing/SPEC.md)
 
 ## 当前实现说明
 

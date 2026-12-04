@@ -2,7 +2,7 @@
 
 ## 当前状态
 
-- Lifecycle: archived
+- Lifecycle: superseded
 - Implementation: 已交付
 - Created: 2026-03-09
 - Last: 2026-03-27
@@ -14,7 +14,7 @@
 
 - 阶段 B 已删除管理员翻译调度 tab、worker board、队列/历史视图、请求/批次详情抽屉与翻译专属运行时设置。
 - 共享内容 worker、lease 恢复与 LLM 审计基础设施继续服务润色；本主题的翻译专属 UI/runtime 不再存在。
-- 历史实现与截图仅作为归档记录保留，不代表当前可访问能力。
+- 历史实现与截图仅作为历史记录保留，不代表当前可访问能力。
 
 ## 计划资产（Plan assets）
 

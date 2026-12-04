@@ -166,6 +166,10 @@ def main():
                '{}', '{"audited":0}', NULL, 0,
                now() - interval '4 minutes', now() - interval '4 minutes',
                now() - interval '4 minutes', now() - interval '4 minutes'),
+                      ('legacy-translate', 'translate.release.batch', 'failed', 'scheduler', NULL,
+               '{}', NULL, 'translation retired', 0,
+               now() - interval '70 minutes', now() - interval '69 minutes',
+               now() - interval '69 minutes', now() - interval '69 minutes'),
               ('sub-1', 'sync.subscriptions', 'succeeded', 'scheduler', NULL,
                '{"trigger":"scheduler","schedule_key":"daily-06"}',
                '{"skipped":true,"skip_reason":"previous_run_active"}', NULL, 0,
@@ -370,7 +374,7 @@ def main():
 
             code, legacy_page = realtime({'status': 'all', 'task_group': 'legacy'})
             assert code == 200, (code, legacy_page)
-            assert legacy_page['total'] == 6, legacy_page
+            assert legacy_page['total'] == 7, legacy_page
             assert all(entry['legacy'] is True for entry in legacy_page['items']), legacy_page
             assert all(entry['task_group'] is None for entry in legacy_page['items']), legacy_page
 

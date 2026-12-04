@@ -45,23 +45,24 @@ pub async fn run(pool: &PgPool) -> Result<()> {
 
 /// Refuse the destructive translation retirement migration until an operator
 /// has completed the one-off export, access-log check, and owner authorization.
-/// A fresh database has no history and proceeds normally; an existing database
-/// fails closed before the migrator can delete translation rows.
+/// A genuinely empty database proceeds; imported databases without SQLx
+/// history still fail closed when public translation rows exist.
 async fn guard_translation_retirement_data(tx: &mut sqlx::PgConnection) -> Result<()> {
     let history_exists: bool =
         sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
             .fetch_one(&mut *tx)
             .await
             .context("check PostgreSQL migration history for the retirement gate")?;
-    if !history_exists {
-        return Ok(());
-    }
-    let applied: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = 26 AND success)",
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .context("check whether translation retirement already ran")?;
+    let applied = if history_exists {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = 26 AND success)",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .context("check whether translation retirement already ran")?
+    } else {
+        false
+    };
     if applied {
         return Ok(());
     }
@@ -74,12 +75,18 @@ async fn guard_translation_retirement_data(tx: &mut sqlx::PgConnection) -> Resul
     let mut rows = 0_i64;
     for (table, predicate) in [
         ("content_work_items", "pipeline = 'translation'"),
+        ("content_legacy_observations", "pipeline = 'translation'"),
+        ("content_result_projections", "pipeline = 'translation'"),
         (
             "translation_work_items",
             "kind IN ('release_summary','release_detail','announcement_summary','announcement_detail','notification')",
         ),
         (
             "translation_requests",
+            "kind IN ('release_summary','release_detail','announcement_summary','announcement_detail','notification')",
+        ),
+        (
+            "translation_batch_items",
             "kind IN ('release_summary','release_detail','announcement_summary','announcement_detail','notification')",
         ),
         (
@@ -90,19 +97,22 @@ async fn guard_translation_retirement_data(tx: &mut sqlx::PgConnection) -> Resul
             "llm_calls",
             "source LIKE 'content_processing.global.translation.%'",
         ),
+        ("search_documents", "translated_text IS NOT NULL"),
+        ("search_document_user_lanes", "translated_text IS NOT NULL"),
     ] {
+        let qualified = format!("public.{table}");
         let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-            .bind(table)
+            .bind(&qualified)
             .fetch_one(&mut *tx)
             .await
-            .with_context(|| format!("check retirement table {table}"))?;
+            .with_context(|| format!("check retirement table {qualified}"))?;
         if exists {
             rows += sqlx::query_scalar::<_, i64>(&format!(
-                "SELECT COUNT(*) FROM {table} WHERE {predicate}"
+                "SELECT COUNT(*) FROM public.{table} WHERE {predicate}"
             ))
             .fetch_one(&mut *tx)
             .await
-            .with_context(|| format!("count retirement rows in {table}"))?;
+            .with_context(|| format!("count retirement rows in {qualified}"))?;
         }
     }
     if rows == 0 {

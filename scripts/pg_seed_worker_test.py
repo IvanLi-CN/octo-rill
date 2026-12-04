@@ -91,6 +91,24 @@ def main():
                 assert error.code in (404, 405), error.code
             else:
                 raise AssertionError('retired migrations route still answers')
+            for retired in (
+                '/api/admin/jobs/translations/requests',
+                '/api/admin/jobs/translations/batches',
+                '/api/admin/jobs/translations/status',
+                '/api/admin/jobs/translations/attempt-events',
+            ):
+                try:
+                    urllib.request.urlopen(
+                        urllib.request.Request(
+                            base + retired,
+                            headers={'Cookie': cookie.read_text().strip()},
+                        ),
+                        timeout=5,
+                    )
+                except urllib.error.HTTPError as error:
+                    assert error.code in (404, 405), (retired, error.code)
+                else:
+                    raise AssertionError(f'retired admin translation route still answers: {retired}')
             request = urllib.request.Request(base + '/api/admin/jobs/webhook-push/runtime-config', headers={'Cookie': cookie.read_text().strip()})
             with urllib.request.urlopen(request, timeout=5) as response:
                 assert json.load(response)['next_started_at'] == '2026-01-08T00:00:00+00:00'

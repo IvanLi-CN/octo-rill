@@ -20,6 +20,7 @@ use sqlx::{FromRow, PgPool};
 use tracing::{info, warn};
 
 use crate::{
+    config::AiConfig,
     crypto::EncryptionKey,
     local_id,
     postgres_jobs::ClaimedTask,
@@ -47,17 +48,24 @@ pub struct RepoReleaseRefreshExecutor {
     pool: PgPool,
     http: Client,
     encryption_key: EncryptionKey,
+    ai: Option<AiConfig>,
     /// The process-wide unauthenticated read allowance, shared with the
     /// account lane.
     budget: std::sync::Arc<AnonymousBudget>,
 }
 
 impl RepoReleaseRefreshExecutor {
-    pub fn new(pool: PgPool, http: Client, encryption_key: EncryptionKey) -> Self {
+    pub fn new(
+        pool: PgPool,
+        http: Client,
+        encryption_key: EncryptionKey,
+        ai: Option<AiConfig>,
+    ) -> Self {
         Self {
             pool,
             http,
             encryption_key,
+            ai,
             budget: shared_anonymous_budget(),
         }
     }
@@ -243,6 +251,22 @@ impl TaskExecutor for RepoReleaseRefreshExecutor {
         let result = self.refresh(&payload, &lease).await;
         match result {
             Ok(stats) => {
+                if let Some(ai) = self.ai.as_ref()
+                    && let Err(error) = crate::postgres_content::admit_release_polish(
+                        &self.pool,
+                        &stats.new_release_ids,
+                        ai.model.as_str(),
+                        true,
+                    )
+                    .await
+                {
+                    warn!(
+                        event = "content.polish.enqueue",
+                        operation = "sync.repo_release",
+                        error = %error,
+                        "global polishing admission failed"
+                    );
+                }
                 info!(
                     event = "worker.repo_release",
                     task_id = task.id,

@@ -127,6 +127,7 @@ pub async fn serve_postgres(config: AppConfig) -> Result<()> {
                 runtime.pool.clone(),
                 http.clone(),
                 config.encryption_key.clone(),
+                config.ai.clone(),
             ),
         )
         .register(
@@ -2263,7 +2264,7 @@ async fn detail_smart_items(
                 row.work_status.as_deref(),
                 Some("queued" | "batched" | "running")
             );
-        let mut item = if row.status == "ready" {
+        let item = if row.status == "ready" {
             json!({
                 "lang": row.lang,
                 "status": "ready",
@@ -2292,7 +2293,6 @@ async fn detail_smart_items(
             continue;
         };
         smart_in_flight |= in_flight;
-        item["auto_translate"] = json!(smart_in_flight);
         smart = Some(item);
     }
     let release_key = release_id.to_string();

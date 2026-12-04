@@ -289,14 +289,13 @@ def main():
             start_server(True, tmp)
 
             for retired in (
-                '/api/translate/release',
-                '/api/translate/release/detail',
-                '/api/translate/release/requests',
-                '/api/translate/notification',
-                '/api/translate/notification/detail',
-                '/api/translate/notification/requests',
-                '/translate/release',
-                '/translate/notification',
+                '/api/translate/releases/batch',
+                '/api/translate/releases/batch/stream',
+                '/api/translate/release/detail/batch',
+                '/api/translate/notifications/batch',
+                '/translate/release/stream',
+                '/translate/releases/batch',
+                '/translate/releases/batch/stream',
             ):
                 status, _, _ = post(retired, {}, user='seed-user')
                 assert status == 404, (retired, status)

@@ -22,6 +22,7 @@ production data is read. Usage:
 create and drop databases from), not at an application database.
 """
 import argparse
+import base64
 import os
 import pathlib
 import shutil
@@ -591,6 +592,32 @@ def assert_retired(db: str) -> None:
         assert 'translated_text' not in expression, (table, expression)
 
 
+def assert_retirement_gate_blocks_import(db: str, binary_dir: pathlib.Path) -> None:
+    """The imported schema has rows but no SQLx history; startup must fail closed."""
+    app = (binary_dir / 'octo-rill').resolve()
+    if not app.is_file():
+        raise SystemExit(f'application binary not found: {app}')
+    env = dict(
+        os.environ,
+        DATABASE_URL=db,
+        OCTORILL_PG_BOOTSTRAP_ONLY='1',
+        OCTORILL_ENCRYPTION_KEY_BASE64=base64.b64encode(bytes(32)).decode(),
+    )
+    env.pop('OCTORILL_RETIRE_TRANSLATION_DATA', None)
+    result = subprocess.run(
+        [str(app)],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    output = result.stdout + result.stderr
+    if result.returncode == 0:
+        raise AssertionError('retirement gate accepted an imported database')
+    assert 'translation retirement migration 0026' in output, output[-4000:]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -602,6 +629,12 @@ def main() -> int:
         '--keep-database',
         action='store_true',
         help='leave the scratch database behind for inspection',
+    )
+    parser.add_argument(
+        '--binary-dir',
+        type=pathlib.Path,
+        default=ROOT / 'target/debug',
+        help='directory containing the octo-rill binary',
     )
     args = parser.parse_args()
 
@@ -637,6 +670,7 @@ def main() -> int:
             psql_file(db, migration)
 
         seed(db)
+        assert_retirement_gate_blocks_import(db, args.binary_dir)
         psql_file(db, RETIREMENT)
         after_first = snapshot(db)
         assert_retired(db)
