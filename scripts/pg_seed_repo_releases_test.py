@@ -327,7 +327,7 @@ def main():
 
             for endpoint in (
                 public_list,
-                '/api/public/repos/seed/repo/releases/102',
+                '/api/public/repos/seed/repo/releases/tag/v2.0.0',
             ):
                 code = status_code(endpoint + '?content=translated')
                 assert code == 400, (endpoint, code)
