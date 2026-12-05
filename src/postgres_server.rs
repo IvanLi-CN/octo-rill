@@ -679,7 +679,7 @@ pub async fn serve_postgres(config: AppConfig) -> Result<()> {
     let worker_pool = runtime.pool.clone();
     let worker_owner = owner_id.clone();
     let worker = tokio::spawn(async move {
-        if postgres_worker_enabled() {
+        let result = if postgres_worker_enabled() {
             crate::postgres_worker::run_registered_until_shutdown(
                 &worker_pool,
                 &worker_owner,
@@ -691,7 +691,11 @@ pub async fn serve_postgres(config: AppConfig) -> Result<()> {
         } else {
             info!("PostgreSQL task worker disabled by OCTORILL_PG_WORKER_ENABLED");
             Ok(())
+        };
+        if let Err(error) = &result {
+            warn!(%error, "PostgreSQL worker stopped with an error");
         }
+        result
     });
 
     let serve_result = axum::serve(
@@ -705,8 +709,9 @@ pub async fn serve_postgres(config: AppConfig) -> Result<()> {
     public_metrics_worker.abort();
     heartbeat.abort();
     session_cleanup.abort();
-    if let Ok(Err(error)) = worker.await {
-        warn!(%error, "PostgreSQL worker stopped with an error");
+    match worker.await {
+        Ok(Ok(())) | Ok(Err(_)) => {}
+        Err(error) => warn!(%error, "PostgreSQL worker task panicked"),
     }
     if let Some(content_worker) = content_worker {
         let _ = content_worker.await;

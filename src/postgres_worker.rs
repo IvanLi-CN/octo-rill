@@ -115,7 +115,7 @@ pub async fn run_once<E: TaskExecutor + ?Sized>(
             Utc::now(),
         )
         .await
-        .context("finalize cancelled PostgreSQL task")?;
+        .with_context(|| format!("finalize cancelled task {} ({})", task.id, task.task_type))?;
         return Ok(true);
     }
 
@@ -131,7 +131,7 @@ pub async fn run_once<E: TaskExecutor + ?Sized>(
                 Utc::now(),
             )
             .await
-            .context("finalize succeeded PostgreSQL task")?;
+            .with_context(|| format!("finalize succeeded task {} ({})", task.id, task.task_type))?;
         }
         Err(error) => {
             let message = error.to_string();
@@ -145,7 +145,7 @@ pub async fn run_once<E: TaskExecutor + ?Sized>(
                 Utc::now(),
             )
             .await
-            .context("finalize failed PostgreSQL task")?;
+            .with_context(|| format!("finalize failed task {} ({})", task.id, task.task_type))?;
         }
     }
     Ok(true)
@@ -187,7 +187,7 @@ async fn finish_claimed_task<E: TaskExecutor + ?Sized>(
             Utc::now(),
         )
         .await
-        .context("finalize cancelled PostgreSQL task")?;
+        .with_context(|| format!("finalize cancelled task {} ({})", task.id, task.task_type))?;
         return Ok(true);
     }
     match execute_with_heartbeat(pool, runtime_owner_id, executor, &task).await {
@@ -202,7 +202,7 @@ async fn finish_claimed_task<E: TaskExecutor + ?Sized>(
                 Utc::now(),
             )
             .await
-            .context("finalize succeeded PostgreSQL task")?;
+            .with_context(|| format!("finalize succeeded task {} ({})", task.id, task.task_type))?;
         }
         Err(error) => {
             let message = error.to_string();
@@ -216,7 +216,7 @@ async fn finish_claimed_task<E: TaskExecutor + ?Sized>(
                 Utc::now(),
             )
             .await
-            .context("finalize failed PostgreSQL task")?;
+            .with_context(|| format!("finalize failed task {} ({})", task.id, task.task_type))?;
         }
     }
     Ok(true)
@@ -253,6 +253,19 @@ async fn execute_with_heartbeat<E: TaskExecutor + ?Sized>(
     result
 }
 
+/// Wait for the retry backoff or the shutdown signal, whichever comes first.
+///
+/// Returns `true` when shutdown was requested.
+async fn backoff_or_shutdown(shutdown: &mut watch::Receiver<bool>) -> Result<bool> {
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_secs(1)) => Ok(false),
+        changed = shutdown.changed() => {
+            changed.context("read PostgreSQL worker shutdown signal")?;
+            Ok(*shutdown.borrow())
+        }
+    }
+}
+
 /// Keep polling the PostgreSQL queue until the caller signals shutdown.
 ///
 /// The loop intentionally delegates every state transition to `run_once`, so
@@ -278,14 +291,27 @@ pub async fn run_until_shutdown<E: TaskExecutor + ?Sized>(
                 }
             }
             _ = recovery_ticker.tick() => {
-                crate::postgres_jobs::recover_expired_tasks(
+                if let Err(error) = crate::postgres_jobs::recover_expired_tasks(
                     pool,
                     TASK_LEASE_TIMEOUT,
                     Utc::now(),
-                ).await?;
+                ).await {
+                    tracing::warn!(
+                        %error,
+                        "PostgreSQL expired task recovery failed; continuing"
+                    );
+                }
             }
             _ = ticker.tick() => {
-                run_once(pool, runtime_owner_id, executor).await?;
+                if let Err(error) = run_once(pool, runtime_owner_id, executor).await {
+                    tracing::warn!(
+                        %error,
+                        "PostgreSQL task worker iteration failed; continuing"
+                    );
+                    if backoff_or_shutdown(&mut shutdown).await? {
+                        return Ok(());
+                    }
+                }
             }
         }
     }
@@ -311,14 +337,29 @@ pub async fn run_registered_until_shutdown(
                 }
             }
             _ = recovery_ticker.tick() => {
-                crate::postgres_jobs::recover_expired_tasks(
+                if let Err(error) = crate::postgres_jobs::recover_expired_tasks(
                     pool,
                     TASK_LEASE_TIMEOUT,
                     Utc::now(),
-                ).await?;
+                ).await {
+                    tracing::warn!(
+                        %error,
+                        "PostgreSQL expired task recovery failed; continuing"
+                    );
+                }
             }
             _ = ticker.tick() => {
-                run_registered_once(pool, runtime_owner_id, registry).await?;
+                if let Err(error) =
+                    run_registered_once(pool, runtime_owner_id, registry).await
+                {
+                    tracing::warn!(
+                        %error,
+                        "PostgreSQL task worker iteration failed; continuing"
+                    );
+                    if backoff_or_shutdown(&mut shutdown).await? {
+                        return Ok(());
+                    }
+                }
             }
         }
     }
@@ -327,6 +368,8 @@ pub async fn run_registered_until_shutdown(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use sqlx::postgres::PgPoolOptions;
 
     struct TestExecutor;
 
@@ -386,5 +429,56 @@ mod tests {
         assert!(source.contains("run_until_shutdown"));
         assert!(source.contains("shutdown.changed()"));
         assert!(source.contains("MissedTickBehavior::Delay"));
+    }
+
+    #[tokio::test]
+    async fn worker_survives_claim_errors_until_shutdown() {
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/postgres")
+            .expect("lazy PostgreSQL pool");
+        let registry = TaskExecutorRegistry::builder()
+            .register("sync.releases", TestExecutor)
+            .build();
+        let (shutdown, receiver) = watch::channel(false);
+        let worker = tokio::spawn(async move {
+            run_registered_until_shutdown(
+                &pool,
+                "test-owner",
+                &registry,
+                receiver,
+                Duration::from_millis(25),
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        shutdown.send(true).expect("signal worker shutdown");
+        let result = tokio::time::timeout(Duration::from_secs(3), worker)
+            .await
+            .expect("worker exits after shutdown")
+            .expect("worker task joins");
+        assert!(
+            result.is_ok(),
+            "claim errors must not terminate the worker: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn backoff_returns_immediately_when_shutdown_is_signaled() {
+        let (shutdown, mut receiver) = watch::channel(false);
+        shutdown.send(true).expect("signal shutdown");
+        assert!(backoff_or_shutdown(&mut receiver).await.expect("backoff"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backoff_waits_for_the_retry_window() {
+        let (_shutdown, mut receiver) = watch::channel(false);
+        let task = tokio::spawn(async move { backoff_or_shutdown(&mut receiver).await });
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert!(!task.is_finished());
+        tokio::time::advance(Duration::from_millis(600)).await;
+        assert!(!task.await.expect("backoff task").expect("backoff"));
     }
 }
