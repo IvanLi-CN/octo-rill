@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "policy": "manual-version-release-delivery",
+  "target": {
+    "field": "release_target",
+    "symbolic": ["patch", "minor", "major"],
+    "explicit_stable": "semver",
+    "explicit_prerelease": "semver-rc",
+    "prerelease_pattern": "^\\d+\\.\\d+\\.\\d+-rc\\.[1-9]\\d*$",
+    "channel_labels": false
+  },
+  "baseline": {
+    "source": "git_tag",
+    "pattern": "^v\\d+\\.\\d+\\.\\d+$",
+    "reachable_from": "main",
+    "created_by_release_workflow": true,
+    "bootstrap": "v2.96.1",
+    "fallback": "none"
+  },
+  "reservation": {
+    "ref_prefix": "refs/release-reservations/",
+    "format": "json",
+    "atomic": "create_ref",
+    "allow_update": false,
+    "allow_delete": false,
+    "states": ["claimed", "bound", "released", "deployed", "abandoned"]
+  },
+  "version_file": "VERSION",
+  "release_pr": {
+    "branch_prefix": "release/",
+    "version_only": true,
+    "required_check": "Release Policy",
+    "auto_merge": true,
+    "signed_commit": true
+  },
+  "artifacts": {
+    "image": "ghcr.io/ivanli-cn/octo-rill",
+    "release": "github_release",
+    "digest_required": true,
+    "release_after_digest": true
+  },
+  "deploy": {
+    "mode": "owner_attested",
+    "dockrev_integration": false,
+    "receipt": "record-deploy",
+    "health_endpoint": "https://octo-rill.ivanli.cc/api/health"
+  },
+  "compatibility": {
+    "policy": "semver-change-governance",
+    "enforcement": "informational",
+    "target_gate": false,
+    "record_location": ["pr_description", "reservation"]
+  },
+  "notification": {
+    "workflow": "IvanLi-CN/oidrune/.github/workflows/notify.yml",
+    "identity_fields": [
+      "version",
+      "target",
+      "source_sha",
+      "merge_sha",
+      "reservation_id",
+      "reservation_state",
+      "artifact_digest",
+      "release_url",
+      "run_url"
+    ]
+  }
+}
