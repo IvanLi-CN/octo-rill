@@ -20,6 +20,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -190,6 +191,28 @@ class GitHub:
         )
         return payload or []
 
+    def graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
+        status, payload = self._request(
+            "POST", "/graphql", body={"query": query, "variables": variables}
+        )
+        if status != 200 or not isinstance(payload, dict):
+            raise PolicyError(f"graphql request failed with status {status}")
+        if payload.get("errors"):
+            raise PolicyError(f"graphql errors: {payload['errors']}")
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise PolicyError("graphql response missing data")
+        return data
+
+    def check_runs(self, sha: str) -> list[dict[str, Any]]:
+        _, payload = self._request(
+            "GET", f"/repos/{self.repo}/commits/{sha}/check-runs?filter=latest&per_page=100"
+        )
+        if not isinstance(payload, dict):
+            return []
+        runs = payload.get("check_runs")
+        return [item for item in runs if isinstance(item, dict)] if isinstance(runs, list) else []
+
 
 # --------------------------------------------------------------------------
 # Reservation
@@ -340,6 +363,168 @@ def is_version_only_pr(changed_files: list[str], body: str) -> bool:
     if changed_files != ["VERSION"]:
         return False
     return "refs/release-states/" in body
+
+
+def cmd_record_state(args: argparse.Namespace) -> int:
+    client = GitHub(args.api_root, args.repo, args.token)
+    version = args.version.strip()
+    state = args.state.strip()
+    if state not in STATE_ORDER:
+        raise PolicyError(f"invalid state {state!r}; expected one of {list(STATE_ORDER)}")
+
+    reservation = read_reservation(client, version)
+    if reservation is None:
+        raise PolicyError(f"no reservation for version {version}")
+    current = str(reservation.get("state") or "")
+
+    if state == current:
+        write_output("state", state)
+        print(f"release_policy: {version} already in state {state}")
+        return 0
+    if state == "abandoned":
+        if current != "claimed":
+            raise PolicyError(f"cannot abandon {version} from state {current!r}")
+    elif STATE_ORDER.index(state) <= STATE_ORDER.index(current):
+        raise PolicyError(f"cannot move {version} from {current!r} back to {state!r}")
+
+    data = {key: value for key, value in reservation.items() if not key.startswith("_")}
+    data["state"] = state
+    data["updated_at"] = now_rfc3339()
+    data["attempts"] = int(data.get("attempts") or 0) + 1
+    if args.merge_sha:
+        data["merge_sha"] = args.merge_sha
+    if args.artifact_digest:
+        data["artifact_digest"] = args.artifact_digest
+    if args.release_url:
+        data["release_url"] = args.release_url
+    if args.deploy_receipt:
+        data["deploy_receipt"] = args.deploy_receipt
+
+    content = json.dumps(data, indent=2, sort_keys=True) + "\n"
+    commit = client.commit_files(
+        str(reservation["_commit"]), f"release: {version} -> {state}", RESERVATION_PATH, content
+    )
+    client.create_ref(reservation_ref(version, state), commit)
+
+    write_output("state", state)
+    write_output("state_ref", reservation_ref(version, state))
+    print(f"release_policy: {version} -> {state}")
+    return 0
+
+
+def cmd_open_pr(args: argparse.Namespace) -> int:
+    """Create the version-only release branch and pull request.
+
+    Uses a GitHub-signed commit (createCommitOnBranch) so the release commit
+    satisfies the protected branch's required signatures without any extra
+    credential beyond the workflow token.
+    """
+    import base64
+
+    client = GitHub(args.api_root, args.repo, args.token)
+    version = args.version.strip()
+    if not version:
+        raise PolicyError("version is required")
+    branch = f"release/v{version}"
+    main_sha = client.branch_head("main")
+    client.create_ref(f"refs/heads/{branch}", main_sha)
+
+    content = base64.b64encode(version.encode("utf-8")).decode("ascii")
+    data = client.graphql(
+        "mutation($input: CreateCommitOnBranchInput!){createCommitOnBranch(input:$input){commit{oid}}}",
+        {
+            "input": {
+                "branch": {"repositoryNameWithOwner": client.repo, "branchName": branch},
+                "message": {
+                    "headline": f"release: set VERSION to {version}",
+                    "body": f"Reserved identity: refs/release-states/v{version}/claimed",
+                },
+                "fileChanges": {"additions": [{"path": "VERSION", "contents": content}]},
+                "expectedHeadOid": main_sha,
+            }
+        },
+    )
+    head_sha = str(data["createCommitOnBranch"]["commit"]["oid"])
+
+    _, pull = client._request(
+        "POST",
+        f"/repos/{client.repo}/pulls",
+        body={
+            "title": f"release: VERSION {version}",
+            "head": branch,
+            "base": "main",
+            "body": (
+                "Version-only release preparation.\n\n"
+                f"- reservation: `refs/release-states/v{version}/claimed`\n"
+                f"- source: `{main_sha}`\n"
+            ),
+        },
+    )
+    if not isinstance(pull, dict) or "number" not in pull:
+        raise PolicyError(f"failed to open release pull request: {pull}")
+
+    write_output("branch", branch)
+    write_output("head_sha", head_sha)
+    write_output("pr_number", str(pull["number"]))
+    write_output("pr_url", str(pull.get("html_url", "")))
+    print(f"release_policy: opened release PR #{pull['number']} for v{version} at {head_sha}")
+    return 0
+
+
+def cmd_await_checks(args: argparse.Namespace) -> int:
+    client = GitHub(args.api_root, args.repo, args.token)
+    sha = args.head_sha.strip()
+    required = [name.strip() for name in args.checks.split(",") if name.strip()]
+    if not sha or not required:
+        raise PolicyError("head-sha and checks are required")
+
+    deadline = time.monotonic() + args.timeout_seconds
+    while True:
+        by_name = {str(run.get("name")): run for run in client.check_runs(sha)}
+        failed: list[str] = []
+        missing: list[str] = []
+        pending: list[str] = []
+        for name in required:
+            run = by_name.get(name)
+            if run is None:
+                missing.append(name)
+                continue
+            status = str(run.get("status"))
+            conclusion = str(run.get("conclusion"))
+            if status != "completed":
+                pending.append(name)
+            elif conclusion != "success":
+                failed.append(f"{name}={conclusion}")
+        if failed:
+            raise PolicyError(f"required checks failed on {sha}: {', '.join(failed)}")
+        if not missing and not pending:
+            write_output("head_sha", sha)
+            print(f"release_policy: all {len(required)} required checks succeeded on {sha}")
+            return 0
+        if time.monotonic() >= deadline:
+            raise PolicyError(
+                f"timed out waiting for required checks on {sha}: missing={missing} pending={pending}"
+            )
+        print(f"release_policy: waiting on {sha}; missing={missing} pending={pending}")
+        time.sleep(max(args.poll_interval, 5))
+
+
+def cmd_merge_pr(args: argparse.Namespace) -> int:
+    client = GitHub(args.api_root, args.repo, args.token)
+    pr_number = args.pr_number.strip()
+    if not pr_number:
+        raise PolicyError("pr-number is required")
+    body: dict[str, Any] = {"merge_method": "merge"}
+    if args.head_sha:
+        body["sha"] = args.head_sha.strip()
+    status, payload = client._request(
+        "PUT", f"/repos/{client.repo}/pulls/{pr_number}/merge", body=body, allow=(405, 409)
+    )
+    if status == 200 and isinstance(payload, dict) and payload.get("merged"):
+        write_output("merge_sha", str(payload.get("sha", "")))
+        print(f"release_policy: merged release PR #{pr_number}")
+        return 0
+    raise PolicyError(f"merge of PR #{pr_number} failed: {status} {payload}")
 
 
 def cmd_validate_release_pr(args: argparse.Namespace) -> int:
@@ -550,10 +735,35 @@ def parse_args() -> argparse.Namespace:
     read.add_argument("--version", required=True)
     read.set_defaults(func=cmd_read)
 
+    record_state = sub.add_parser("record-state")
+    record_state.add_argument("--version", required=True)
+    record_state.add_argument("--state", required=True)
+    record_state.add_argument("--merge-sha", default="")
+    record_state.add_argument("--artifact-digest", default="")
+    record_state.add_argument("--release-url", default="")
+    record_state.add_argument("--deploy-receipt", default="")
+    record_state.set_defaults(func=cmd_record_state)
+
     prepare = sub.add_parser("prepare")
     prepare.add_argument("--target", required=True)
     prepare.add_argument("--owner", default=os.environ.get("GITHUB_ACTOR", ""))
     prepare.set_defaults(func=cmd_prepare)
+
+    open_pr = sub.add_parser("open-pr")
+    open_pr.add_argument("--version", required=True)
+    open_pr.set_defaults(func=cmd_open_pr)
+
+    await_checks = sub.add_parser("await-checks")
+    await_checks.add_argument("--head-sha", required=True)
+    await_checks.add_argument("--checks", required=True)
+    await_checks.add_argument("--timeout-seconds", type=int, default=2700)
+    await_checks.add_argument("--poll-interval", type=int, default=15)
+    await_checks.set_defaults(func=cmd_await_checks)
+
+    merge_pr = sub.add_parser("merge-pr")
+    merge_pr.add_argument("--pr-number", required=True)
+    merge_pr.add_argument("--head-sha", default="")
+    merge_pr.set_defaults(func=cmd_merge_pr)
 
     validate_release = sub.add_parser("validate-release-pr")
     validate_release.add_argument("--pr-number", required=True)

@@ -21,6 +21,11 @@ env:
   REGISTRY: ghcr.io
   PLATFORMS: linux/amd64
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  # Required checks of the protected main branch that a version-only release
+  # pull request must satisfy. They are produced by explicitly dispatching the
+  # owning workflows against the release branch head, because a workflow-token
+  # authored pull request never receives pull_request runs.
+  REQUIRED_CHECKS: "Release Policy,Rust Source Quality,Lint & Checks,Backend Tests,Frontend E2E,Worktree Bootstrap Smoke (ubuntu-latest),Worktree Bootstrap Smoke (macos-latest),Build (Release)"
 
 concurrency:
   group: release-manual
@@ -30,23 +35,29 @@ jobs:
   prepare:
     name: Prepare release identity
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 60
     if: ${{ inputs.release_target != '' && inputs.recover_version == '' }}
+    permissions:
+      actions: write
+      checks: read
+      contents: write
+      pull-requests: write
     outputs:
-      version: ${{ steps.prepare.outputs.version }}
-      baseline: ${{ steps.prepare.outputs.baseline }}
-      pr_number: ${{ steps.prepare.outputs.pr_number }}
-      pr_url: ${{ steps.prepare.outputs.pr_url }}
-      reservation_ref: ${{ steps.prepare.outputs.reservation_ref }}
+      version: ${{ steps.reserve.outputs.version }}
+      baseline: ${{ steps.reserve.outputs.baseline }}
+      pr_number: ${{ steps.pr.outputs.pr_number }}
+      pr_url: ${{ steps.pr.outputs.pr_url }}
+      reservation_ref: ${{ steps.reserve.outputs.reservation_ref }}
+      merge_sha: ${{ steps.merge.outputs.merge_sha }}
     steps:
       - name: Checkout main
         uses: actions/checkout@v7
         with:
           ref: main
-          fetch-depth: 1
+          fetch-depth: 0
 
       - name: Reserve the release version
-        id: prepare
+        id: reserve
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -56,29 +67,96 @@ jobs:
             --target "${{ inputs.release_target }}" \
             --owner "${{ github.actor }}"
 
-      - name: Report the required owner action
+      - name: Open the version-only release pull request
+        id: pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          python3 ./.github/scripts/release_policy.py \
+            open-pr \
+            --version "${{ steps.reserve.outputs.version }}"
+
+      - name: Dispatch required checks on the release head
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ steps.pr.outputs.branch }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          VERSION: ${{ steps.reserve.outputs.version }}
+        run: |
+          set -euo pipefail
+          # A workflow-token authored pull request receives no pull_request runs,
+          # so the required checks are produced by dispatching the owning workflows
+          # against the exact release head SHA.
+          gh workflow run ci.yml --ref "${BRANCH}" \
+            -f ci_performance_acceptance=true \
+            -f ci_performance_target_sha="${HEAD_SHA}" \
+            -f ci_performance_acceptance_nonce="release-${VERSION}"
+          gh workflow run rust-source-quality.yml --ref "${BRANCH}"
+          gh workflow run release-policy.yml --ref "${BRANCH}" -f pull_number="${PR_NUMBER}"
+          echo "dispatched required checks on ${BRANCH} at ${HEAD_SHA}"
+
+      - name: Await required checks on the release head
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 ./.github/scripts/release_policy.py \
+            await-checks \
+            --head-sha "${{ steps.pr.outputs.head_sha }}" \
+            --checks "${REQUIRED_CHECKS}" \
+            --timeout-seconds 2400 \
+            --poll-interval 15
+
+      - name: Merge the release pull request
+        id: merge
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 ./.github/scripts/release_policy.py \
+            merge-pr \
+            --pr-number "${{ steps.pr.outputs.pr_number }}" \
+            --head-sha "${{ steps.pr.outputs.head_sha }}"
+
+      - name: Record bound release identity
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 ./.github/scripts/release_policy.py \
+            record-state \
+            --version "${{ steps.reserve.outputs.version }}" \
+            --state bound \
+            --merge-sha "${{ steps.merge.outputs.merge_sha }}"
+
+      - name: Write summary
+        if: always()
+        run: |
           {
-            echo "### Release reserved"
+            echo "### Release prepared"
             echo ""
-            echo "- version: \`${{ steps.prepare.outputs.version }}\`"
-            echo "- reservation: \`${{ steps.prepare.outputs.reservation_ref }}\`"
-            echo "- source SHA: \`${{ steps.prepare.outputs.source_sha }}\`"
+            echo "- version: \`${{ steps.reserve.outputs.version }}\`"
+            echo "- baseline: \`${{ steps.reserve.outputs.baseline }}\`"
+            echo "- reservation: \`${{ steps.reserve.outputs.reservation_ref }}\`"
+            echo "- pull request: ${{ steps.pr.outputs.pr_url }}"
+            echo "- merge SHA: \`${{ steps.merge.outputs.merge_sha }}\`"
             echo ""
-            echo "Next: create a pull request that only adds \`VERSION\` with the value"
-            echo "\`${{ steps.prepare.outputs.version }}\`, then re-dispatch this workflow"
-            echo "with \`recover_version=${{ steps.prepare.outputs.version }}\` after it merges."
+            echo "Publishing continues automatically in the publish job."
           } >> "$GITHUB_STEP_SUMMARY"
 
   publish:
     name: Publish release
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    needs: [prepare]
     permissions:
       contents: write
       packages: write
-    if: ${{ inputs.recover_version != '' }}
+    if: ${{ always() && (inputs.recover_version != '' || needs.prepare.result == 'success') }}
+    env:
+      RELEASE_VERSION: ${{ inputs.recover_version != '' && inputs.recover_version || needs.prepare.outputs.version }}
     outputs:
       version: ${{ steps.identity.outputs.version }}
       merge_sha: ${{ steps.identity.outputs.merge_sha }}
@@ -97,7 +175,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          version="${{ inputs.recover_version }}"
+          version="${RELEASE_VERSION}"
           main_sha="$(git rev-parse HEAD)"
 
           main_version="$(cat VERSION | tr -d '[:space:]')"
@@ -106,27 +184,36 @@ jobs:
             exit 1
           fi
 
-          # The reservation ref records intent. Publication state is derived
-          # from the release tag and GitHub Release, so publishing never writes
-          # a ref and needs no credential beyond the workflow token.
           state="$(python3 ./.github/scripts/release_policy.py read --version "${version}" \
             | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])')"
-          if [[ "${state}" != "claimed" ]]; then
-            echo "::error::reservation for ${version} is in state ${state}, expected claimed"
-            exit 1
+          case "${state}" in
+            claimed|bound) ;;
+            *)
+              echo "::error::reservation for ${version} is in state ${state}, expected claimed or bound"
+              exit 1
+              ;;
+          esac
+
+          if gh release view "v${version}" >/dev/null 2>&1; then
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
           fi
 
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "merge_sha=${main_sha}" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
+        if: ${{ steps.identity.outputs.already_published != 'true' }}
         uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
+        if: ${{ steps.identity.outputs.already_published != 'true' }}
         uses: docker/setup-buildx-action@v4
 
       - name: Build and push image
         id: image
+        if: ${{ steps.identity.outputs.already_published != 'true' }}
         run: |
           set -euo pipefail
           version="${{ steps.identity.outputs.version }}"
@@ -144,8 +231,21 @@ jobs:
           fi
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
+      - name: Resolve existing digest
+        id: existing
+        if: ${{ steps.identity.outputs.already_published == 'true' }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="${{ steps.identity.outputs.version }}"
+          digest="$(gh release view "v${version}" --json body -q .body | grep -oE 'sha256:[0-9a-f]{64}' | head -1 || true)"
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+          echo "url=$(gh release view "v${version}" --json url -q .url)" >> "$GITHUB_OUTPUT"
+
       - name: Create GitHub Release
         id: release
+        if: ${{ steps.identity.outputs.already_published != 'true' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -162,7 +262,7 @@ jobs:
             "" \
             "- canonical_version: \`${version}\`" \
             "- merge_sha: \`${merge_sha}\`" \
-            "- reservation: \`refs/release-states/v${version}/claimed\`" \
+            "- reservation: \`refs/release-states/v${version}/bound\`" \
             "- image: \`ghcr.io/${GITHUB_REPOSITORY,,}@${digest}\`")"
           url="$(gh release create "v${version}" \
             --target "$merge_sha" \
@@ -170,3 +270,18 @@ jobs:
             --notes "$body" \
             ${prerelease_flag} )"
           echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Record released state
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ steps.image.outputs.digest }}${{ steps.existing.outputs.digest }}
+          RELEASE_URL: ${{ steps.release.outputs.url }}${{ steps.existing.outputs.url }}
+        run: |
+          set -euo pipefail
+          python3 ./.github/scripts/release_policy.py \
+            record-state \
+            --version "${{ steps.identity.outputs.version }}" \
+            --state released \
+            --merge-sha "${{ steps.identity.outputs.merge_sha }}" \
+            --artifact-digest "${DIGEST}" \
+            --release-url "${RELEASE_URL}"

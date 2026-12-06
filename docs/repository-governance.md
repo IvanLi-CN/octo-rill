@@ -29,14 +29,12 @@ Required pull request checks:
 - `Worktree Bootstrap Smoke (ubuntu-latest)`
 - `Worktree Bootstrap Smoke (macos-latest)`
 - `Build (Release)`
-- `Review Policy Gate`
 
 The expected workflow owners are:
 
 - `Release Policy` owns `Release Policy` and validates version-only pull requests against their reservation;
 - `Rust Source Quality` owns the Rust source-quality check;
 - `CI Pipeline` owns lint, backend, frontend, worktree bootstrap, and release build checks;
-- `Review Policy` owns `Review Policy Gate`.
 
 ## Test responsibility by delivery stage
 
@@ -52,7 +50,7 @@ The repository separates low-latency commit feedback from complete delivery evid
 | `main` push after merge | CI runs again for the merged target SHA. | This is the release precondition; it is not a replacement for the PR gate. |
 | Release | `release.yml` waits for successful CI for the same target SHA before release metadata, GitHub Release, or Docker image publication. | A release must stop when that CI or a release-specific step fails. |
 
-The complete CI gate currently consists of `Release Policy`, `Rust Source Quality`, `Lint & Checks`, `Backend Tests`, `Frontend E2E`, both `Worktree Bootstrap Smoke` checks, `Build (Release)`, and `Review Policy Gate`. Docker smoke, browser E2E, cross-platform bootstrap, and controlled performance acceptance are heavy validations owned by CI or `$shared-testbox`; none is an implicit ordinary-commit or local pre-push responsibility.
+The complete CI gate currently consists of `Release Policy`, `Rust Source Quality`, `Lint & Checks`, `Backend Tests`, `Frontend E2E`, both `Worktree Bootstrap Smoke` checks, and `Build (Release)`. Docker smoke, browser E2E, cross-platform bootstrap, and controlled performance acceptance are heavy validations owned by CI or `$shared-testbox`; none is an implicit ordinary-commit or local pre-push responsibility.
 
 Hosted Ubuntu jobs use the explicit `ubuntu-24.04` label. The Ubuntu worktree smoke job keeps the historical `Worktree Bootstrap Smoke (ubuntu-latest)` status context so the existing required-check ruleset remains unchanged while the runner image is pinned ahead of the Ubuntu 26.04 `ubuntu-latest` migration.
 
@@ -133,17 +131,13 @@ The dispatcher supplies exactly one input:
 - `release_target` (`patch`, `minor`, `major`, `X.Y.Z`, or `X.Y.Z-rc.N`) for a new release;
 - `recover_version` to retry an existing reservation identity.
 
-The workflow never reads pull request labels, PR counts, or merge order to choose a version. It resolves the target against the highest stable `vX.Y.Z` tag, writes a durable reservation under `refs/release-reservations/`, opens a `VERSION`-only pull request, merges it through the normal PR gate, builds and pushes one image, records the digest, creates the GitHub Release, and ends in the `released` state. Deployment is owner-attested and outside this workflow.
+The workflow never reads pull request labels, PR counts, or merge order to choose a version. It resolves the target against the highest stable `vX.Y.Z` tag, writes a durable reservation under `refs/release-states/`, opens a `VERSION`-only pull request, explicitly dispatches the required checks for that exact head, merges it through the normal PR gate, builds and pushes one image, records the digest, creates the GitHub Release, and ends in the `released` state. Deployment is owner-attested and outside this workflow.
 
 ## Review policy
 
-Review policy is enforced by `Review Policy Gate`.
+Review enforcement is owned by the native `main` ruleset, not by a workflow check. The ruleset keeps `required_approving_review_count` at `0` and relies on the required status checks plus required signatures, so a workflow-token-authored release pull request is not blocked on an approval it cannot obtain.
 
-The policy values live in `.github/quality-gates.json`:
-
-- repository owners and maintainers satisfy review policy through author permission;
-- external contributors satisfy review policy through an approval from an eligible reviewer;
-- eligible reviewers have `write`, `maintain`, or `admin` permission.
+If native required reviews are introduced later, exempt actors must be modelled as ruleset bypass actors; do not reintroduce a workflow-backed review gate.
 
 ## Maintaining the ruleset
 
