@@ -11,7 +11,7 @@ The `Main Branch Quality Gate` ruleset protects `main` with these guarantees:
 - every production change reaches `main` through a pull request;
 - every merged commit is signed and verifiable;
 - each pull request is tested against the latest `main`;
-- every release-bearing pull request declares exactly one `type:*` label and one `channel:*` label;
+- every release is driven by an explicit `release_target` or `recover_version` dispatch input;
 - the review policy gate records whether the author or an eligible reviewer satisfies review requirements;
 - GitHub can update `main` through the pull request merge path after the required gates pass.
 
@@ -21,7 +21,7 @@ The `Main Branch Quality Gate` ruleset protects `main` with these guarantees:
 
 Required pull request checks:
 
-- `Release intent label gate`
+- `Release Policy`
 - `Rust Source Quality`
 - `Lint & Checks`
 - `Backend Tests`
@@ -33,7 +33,7 @@ Required pull request checks:
 
 The expected workflow owners are:
 
-- `PR Label Gate` owns `Release intent label gate`;
+- `Release Policy` owns `Release Policy` and validates version-only pull requests against their reservation;
 - `Rust Source Quality` owns the Rust source-quality check;
 - `CI Pipeline` owns lint, backend, frontend, worktree bootstrap, and release build checks;
 - `Review Policy` owns `Review Policy Gate`.
@@ -52,11 +52,11 @@ The repository separates low-latency commit feedback from complete delivery evid
 | `main` push after merge | CI runs again for the merged target SHA. | This is the release precondition; it is not a replacement for the PR gate. |
 | Release | `release.yml` waits for successful CI for the same target SHA before release metadata, GitHub Release, or Docker image publication. | A release must stop when that CI or a release-specific step fails. |
 
-The complete CI gate currently consists of `Release intent label gate`, `Rust Source Quality`, `Lint & Checks`, `Backend Tests`, `Frontend E2E`, both `Worktree Bootstrap Smoke` checks, `Build (Release)`, and `Review Policy Gate`. Docker smoke, browser E2E, cross-platform bootstrap, and controlled performance acceptance are heavy validations owned by CI or `$shared-testbox`; none is an implicit ordinary-commit or local pre-push responsibility.
+The complete CI gate currently consists of `Release Policy`, `Rust Source Quality`, `Lint & Checks`, `Backend Tests`, `Frontend E2E`, both `Worktree Bootstrap Smoke` checks, `Build (Release)`, and `Review Policy Gate`. Docker smoke, browser E2E, cross-platform bootstrap, and controlled performance acceptance are heavy validations owned by CI or `$shared-testbox`; none is an implicit ordinary-commit or local pre-push responsibility.
 
 Hosted Ubuntu jobs use the explicit `ubuntu-24.04` label. The Ubuntu worktree smoke job keeps the historical `Worktree Bootstrap Smoke (ubuntu-latest)` status context so the existing required-check ruleset remains unchanged while the runner image is pinned ahead of the Ubuntu 26.04 `ubuntu-latest` migration.
 
-All JavaScript-action workflows set `FORCE_JAVASCRIPT_ACTIONS_TO_NODE24=true`. The PR quality-gate surfaces retain a small set of legacy action tags (`checkout@v4`, `cache@v4`, `upload-artifact@v4`, and `build-push-action@v6`) because the trusted `main`-branch contract checker must validate the candidate before this PR can update that checker; the checked-in contract accepts those tags only as this transition-compatible set. In particular, label-gate keeps checkout v4's existing fork-checkout behavior and does not declare inputs introduced only by later checkout versions. Other action surfaces use the current Node 24-compatible majors.
+All JavaScript-action workflows set `FORCE_JAVASCRIPT_ACTIONS_TO_NODE24=true`. The PR quality-gate surfaces retain a small set of legacy action tags (`checkout@v4`, `cache@v4`, and `upload-artifact@v4`) because the trusted `main`-branch contract checker must validate the candidate before this PR can update that checker; the checked-in contract accepts those tags only as this transition-compatible set. Other action surfaces use the current Node 24-compatible majors.
 
 There is no path-based exemption for workflow, hook, governance, or documentation changes. They affect repository delivery behavior and therefore use the same PR gate. Any change to CI job ownership or required-check names must update `.github/quality-gates.json`, its contract fixtures, and the live GitHub ruleset together.
 
@@ -122,14 +122,18 @@ Before merge, maintainers confirm:
 - the branch is current with `main`;
 - required checks are successful for the latest head commit;
 - review policy has passed;
-- release intent labels match the planned release channel and version impact;
 - documentation reflects stable project truth when the change affects product behavior, architecture, operations, or repository workflow.
 
 ## Release automation
 
-Release automation runs from `push` events on `main` and can also be backfilled with `workflow_dispatch(head_sha)`.
+Release automation runs only from `workflow_dispatch` and never from a `main` push.
 
-The release planner scans first-parent commits on `main`, resolves each commit to its pull request, and uses the PR `type:*` and `channel:*` labels as release intent. This includes merge commits, squash/direct PR commits, and rebase-merged PR commits. When multiple mainline commits resolve to the same PR, the planner keeps the PR's last mainline commit so each release-bearing PR contributes at most one candidate to the backfill and repair queue.
+The dispatcher supplies exactly one input:
+
+- `release_target` (`patch`, `minor`, `major`, `X.Y.Z`, or `X.Y.Z-rc.N`) for a new release;
+- `recover_version` to retry an existing reservation identity.
+
+The workflow never reads pull request labels, PR counts, or merge order to choose a version. It resolves the target against the highest stable `vX.Y.Z` tag, writes a durable reservation under `refs/release-reservations/`, opens a `VERSION`-only pull request, merges it through the normal PR gate, builds and pushes one image, records the digest, creates the GitHub Release, and ends in the `released` state. Deployment is owner-attested and outside this workflow.
 
 ## Review policy
 

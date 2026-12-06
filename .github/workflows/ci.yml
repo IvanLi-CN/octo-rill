@@ -221,7 +221,7 @@ jobs:
       - name: Check quality-gates scripts
         run: |
           python3 -m py_compile \
-            .github/scripts/release_backfill.py \
+            .github/scripts/release_policy.py \
             .github/scripts/metadata_gate.py \
             .github/scripts/check_live_quality_gates.py \
             .github/scripts/check_quality_gates_contract.py \

@@ -18,7 +18,6 @@
       "required_status_checks": {
         "strict": true,
         "integrations": {
-          "Release intent label gate": 15368,
           "Rust Source Quality": 15368,
           "Lint & Checks": 15368,
           "Backend Tests": 15368,
@@ -26,7 +25,8 @@
           "Worktree Bootstrap Smoke (ubuntu-latest)": 15368,
           "Worktree Bootstrap Smoke (macos-latest)": 15368,
           "Build (Release)": 15368,
-          "Review Policy Gate": 15368
+          "Review Policy Gate": 15368,
+          "Release Policy": 15368
         }
       }
     },
@@ -50,7 +50,7 @@
     }
   },
   "required_checks": [
-    "Release intent label gate",
+    "Release Policy",
     "Rust Source Quality",
     "Lint & Checks",
     "Backend Tests",
@@ -64,9 +64,9 @@
   "waivers": [],
   "expected_pr_workflows": [
     {
-      "workflow": "PR Label Gate",
+      "workflow": "Release Policy",
       "jobs": [
-        "Release intent label gate"
+        "Release Policy"
       ]
     },
     {
