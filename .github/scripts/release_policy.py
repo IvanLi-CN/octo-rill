@@ -112,8 +112,9 @@ class GitHub:
             raise PolicyError(f"{method} {path} failed: {exc}") from exc
 
     def get_ref(self, ref: str) -> dict[str, Any] | None:
+        # GitHub expects refs/heads/<name> with literal slashes in the path.
         status, payload = self._request(
-            "GET", f"/repos/{self.repo}/git/ref/{urllib.parse.quote(ref, safe='')}", allow=(404,)
+            "GET", f"/repos/{self.repo}/git/ref/{ref}", allow=(404,)
         )
         return payload if status == 200 else None
 
@@ -182,10 +183,9 @@ class GitHub:
             raise PolicyError(f"reservation conflict: {ref} already exists")
 
     def update_ref(self, ref: str, sha: str, previous: str) -> None:
-        quoted = urllib.parse.quote(ref, safe="")
         status, _ = self._request(
             "PATCH",
-            f"/repos/{self.repo}/git/refs/{quoted}",
+            f"/repos/{self.repo}/git/refs/{ref}",
             body={"sha": sha, "force": False},
             allow=(422,),
         )
