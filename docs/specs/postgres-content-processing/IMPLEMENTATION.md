@@ -15,7 +15,7 @@
   - `REQ-PGCP-002`: 待实现，复用 `content_identity_upgrade` 身份与 `content_*` 表。
   - `REQ-PGCP-003`: 已实现，复用 `postgres_translate::complete_with_audit` 与 `content_processing::validate_output`。
   - `REQ-PGCP-004`: 待实现，复用 `llm_model_health`、`llm_recovery_flags` 与既有退避常量。
-  - `REQ-PGCP-005`: 部分实现：Release `smart` 润色已可由 PG worker 执行并发布投影；reading 变体（`smart_public`/`smart_authorized`）、公告与通知仍待 evidence producer 与对应适配。
+  - `REQ-PGCP-005`: 部分实现：Release `smart` 润色已可由 PG worker 执行并发布投影；reading 变体（`smart_public`/`smart_authorized`）、公告与通知仍待 evidence producer 与对应适配。整篇日报润色已作为 `brief_polishing` pipeline（`canonical_resource_type = 'brief'`，variant `document`，slot `document_markdown`）接入同一 worker：admission 与读投影在 `src/postgres_content.rs`，输出契约（V2 canonical + release 结构保序）在 `src/content_processing::validate_output`，DDL 在 `migrations_pg/0027_brief_polish_pipeline.sql`。
   - `REQ-PGCP-006`: 待实现；当前生产仍有 `translation.generate` 独自运行。第 1.5 分片已确保终态工作不会被自动入队重新排队，读投影的 PostgreSQL 生产者仍缺位。
   - `REQ-PGCP-007`: 读接口已存在；待新写入后验证。
   - `REQ-PGCP-008`: 已实现：单行 `FOR UPDATE SKIP LOCKED` 认领、发布与审计写入幂等、单条失败不影响其他工作项。

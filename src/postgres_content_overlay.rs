@@ -108,6 +108,14 @@ impl OverlayState {
     pub(crate) const fn is_global(self) -> bool {
         matches!(self.mode, ContentMode::Global)
     }
+
+    /// Whether the work-identity upgrade has completed, i.e. the current
+    /// projections are the source of truth instead of the legacy tables. The
+    /// content worker's own readers need this without re-reading the control
+    /// rows.
+    pub(crate) const fn identity_upgrade_complete(self) -> bool {
+        self.identity_upgrade_complete
+    }
 }
 
 async fn identity_upgrade_complete(pool: &PgPool) -> Result<bool, sqlx::Error> {

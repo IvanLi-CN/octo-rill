@@ -140,7 +140,7 @@ mod tests {
 
     #[test]
     fn postgres_migrator_has_an_independent_baseline() {
-        assert_eq!(MIGRATOR.iter().count(), 26);
+        assert_eq!(MIGRATOR.iter().count(), 28);
         assert_eq!(MIGRATOR.iter().next().expect("baseline").version, 1);
         let content = MIGRATOR
             .iter()
@@ -595,5 +595,30 @@ mod tests {
             .await?;
         admin.close().await;
         result
+    }
+
+    /// The constraint and the runtime vocabulary must never drift: a value the
+    /// engine writes but the CHECK rejects makes every snapshot write fail, and
+    /// a value the CHECK allows but no constant names is an orphan nobody can
+    /// find. Adding a source is therefore one edit in `briefs.rs` plus this
+    /// migration.
+    #[test]
+    fn brief_generation_source_migration_matches_the_runtime_vocabulary() {
+        let migration = MIGRATOR
+            .iter()
+            .find(|migration| migration.version == 28)
+            .expect("brief generation source migration");
+        for source in crate::briefs::generation_source::KNOWN {
+            assert!(
+                migration.sql.contains(&format!("'{source}'")),
+                "migration 28 is missing the runtime generation source {source}"
+            );
+        }
+        assert!(migration.sql.contains("NOT VALID"));
+        assert!(
+            migration
+                .sql
+                .contains("DROP INDEX IF EXISTS public.idx_briefs_user_window_unique")
+        );
     }
 }

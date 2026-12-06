@@ -297,16 +297,20 @@ async fn user_has_brief_access_to_release(
     if membership_exists > 0 {
         return Ok(true);
     }
-    let briefs = sqlx::query_scalar::<_, String>(
-        "SELECT content_markdown FROM public.briefs WHERE user_id = $1 AND generation_source IN ('legacy', 'history_recompute_failed', 'content_refresh_failed')",
+    // Only briefs that may lack `brief_release_memberships` need the markdown
+    // link fallback; the generation-source vocabulary decides that in exactly
+    // one place instead of an SQL list every reader has to keep in sync.
+    let briefs = sqlx::query_as::<_, (String, String)>(
+        "SELECT generation_source, content_markdown FROM public.briefs WHERE user_id = $1",
     )
     .bind(user_id)
     .fetch_all(pool)
     .await
     .map_err(ApiError::internal)?;
-    Ok(briefs
-        .iter()
-        .any(|markdown| brief_contains_release_link(markdown, release_id, locator)))
+    Ok(briefs.iter().any(|(generation_source, markdown)| {
+        crate::briefs::generation_source::uses_markdown_release_fallback(generation_source)
+            && brief_contains_release_link(markdown, release_id, locator)
+    }))
 }
 
 fn brief_contains_release_link(

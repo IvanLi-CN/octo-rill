@@ -15167,7 +15167,10 @@ mod tests {
         assert!(row.2.contains("## 项目更新"));
         assert!(row.2.contains("## 获星与关注"));
         assert!(row.2.contains("### 关注"));
-        assert!(!row.2.contains("### 获星"));
+        assert!(
+            row.2
+                .contains("### 获星\n\n- 本时间窗口内没有新的获星动态。")
+        );
         assert!(!row.2.contains("## 概览"));
         assert!(!row.2.trim_start().starts_with("```"));
         assert!(
@@ -15324,7 +15327,10 @@ mod tests {
             row.2
                 .contains("[v1.1.0](/acme/rocket/releases/tag/v1.1.0?from=briefs)")
         );
-        assert!(!row.2.contains("## 获星与关注"));
+        assert!(
+            row.2
+                .contains("## 获星与关注\n\n- 本时间窗口内没有新的获星或关注动态。")
+        );
     }
 
     #[tokio::test]

@@ -3,16 +3,18 @@
 ## 当前状态
 
 - Lifecycle: active
-- Implementation: V2 格式、统一结构化阅读消费与历史刷新已接入；权限隔离和集成验证待完成。
+- Implementation: V2 格式、统一结构化阅读消费、历史刷新与 PostgreSQL 原生生成引擎已接入；内容合同（结构、canonical 校验、润色 prompt）由 `src/brief_content.rs` 单点持有，生成引擎为 `src/postgres_brief.rs`。
 - Created: 2026-04-16
-- Last: 2026-09-08
-- Summary: 既有 V2 格式、canonical validator 与刷新能力已交付；日报消费 `ReleaseReadingResult`，省略来源区和机器材料，并保留无有效变更的最简发布记录。
+- Last: 2026-12-06
+- Summary: 日报生成迁入 PostgreSQL 运行时：自然日窗口按 payload/快照/用户偏好解析，release 要点复用 `polishing` 投影，`## 获星与关注` 常驻并补空态，快照与 memberships 同事务写入；整篇润色走 `brief_polishing` 全局 pipeline。
 - Spec: [SPEC.md](./SPEC.md)
 - History: [HISTORY.md](./HISTORY.md)
 
 ## 内容规则实现缺口
 
 日报窗口、快照和历史重算继续由本主题维护；Release 正文的差异分析、ready 消费、状态区分、来源行移除与机器材料边界已由 [统一阅读内容实现状态](../release-reading-content/IMPLEMENTATION.md) 接入，集成验证仍以该主题验收为准。
+
+日报生成不再依赖不可达的 `src/ai.rs`：V2 结构、canonical 校验、空态与润色规则在 `src/brief_content.rs`，两条引擎（legacy 与 PostgreSQL）共用同一实现；`src/ai.rs` 仍保留 SQLite 侧的快照写入与历史重算代码，其退役由 [sqlite-runtime-retirement](../sqlite-runtime-retirement/SPEC.md) 拥有。
 
 ## 文档更新（Docs to Update）
 
@@ -43,20 +45,29 @@ None
 - [x] M5: 日报 summary / polish prompt 补齐默认简体中文契约；AI 不可用或 parse failed 时使用中文提示式 fallback，避免直接复用原始 release notes bullet。
 - [x] M6: 日报 release 要点复用 `release_smart` 的 valuable / compare fallback 语义，低信息 release 不再补伪摘要。
 - [x] M7: related links 改为裸 GitHub URL canonical contract；共享 Markdown 覆盖 compare、编码 ref、行号片段、自定义标题与长外链。
+- [x] M8: 日报生成迁入 PostgreSQL 原生引擎（`src/postgres_brief.rs`）：窗口、真实数据源（`repo_releases` + `user_release_visible_repos`）、smart 投影复用、社交章节与空态、memberships 同事务写入；`brief.refresh_content` / `brief.history_recompute` 成为 PG 执行器与调度 lane；整篇润色接入 `brief_polishing` 全局 pipeline；`generation_source` 词表单点化并由迁移 CHECK 约束。
 
 ## 验证结果
 
 ### Verification results
 
+Rust（仓库自带门槛）：
+
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test` → `760 passed; 0 failed`
+- `cargo test --locked --all-features` → `1308 passed; 1 failed; 28 ignored`；唯一失败是 legacy 模块的 `sync::tests::social_activity_snapshot_preserves_committed_events_when_later_chunk_fails`，与本次改动无关（`src/sync.rs` 本改动未触碰，单独执行通过，是满负载下依赖 SQLite writer 截止时间的抖动）。
+- `TEST_PG_TASKS_URL=… cargo test --locked --all-features -- --ignored`（跳过 3 个 benchmark）→ `26 passed; 0 failed`，含 `postgres_brief::tests::postgres_brief_generation_writes_window_social_and_memberships` 与 `postgres_content::tests::postgres_brief_polish_admission_is_idempotent`。
+- 迁移阶梯：在隔离 PostgreSQL 18 上按序应用 `migrations_pg/0001…0028` 成功（一个会话）；`briefs_generation_source_check` 存在且 `convalidated = f`，`idx_briefs_user_window_unique` 已删除，`generation_source` 的五个词表取值写入成功而 `nonsense` 被拒；四个 pipeline CHECK 与三个 `canonical_resource_type` CHECK 均放宽为含 `brief_polishing` / `brief`（`NOT VALID`）。
+
+Web：
+
+- `python3 scripts/generate_task_catalogue.py`（`--check` 一致）
 - `cd web && bun run lint`
 - `cd web && bun run build`
 - `cd web && bun run storybook:build`
-- `cd web && bun run test:storybook` → `9 passed`
-- `cd web && bun run e2e -- e2e/release-detail.spec.ts` → 新增链接场景通过；整文件在本机 5-worker 并发下出现既有 Release 初始化时序抖动（`33–37/38 passed`），失败用例单独重跑通过，未修改原测试命令或并发设置。
+- 未在本机重跑 Playwright E2E 与 Storybook 交互测试：本改动不触及组件与故事（日报正文由后端数据驱动），`ci.yml` 已按既有流程拥有这些验证。
 
 ## 变更记录
 
+- 2026-12-06: 日报生成迁入 PostgreSQL 原生引擎；内容合同抽到 `src/brief_content.rs` 双引擎共用；`## 获星与关注` 常驻并补空态；窗口/数据源/memberships/`generation_source` 词表与修复车道按 [ADR 0029](../../adr/0029-postgres-native-daily-brief.md) 收敛。
 - 2026-07-19: 日报 release 要点改为复用 `release_smart`，低信息 release 不再生成伪摘要，历史 brief refresh 继续原位修复。

@@ -2133,13 +2133,6 @@ struct DashboardReadableBriefDetail {
     updated_at: String,
 }
 
-fn brief_uses_markdown_release_fallback(generation_source: &str) -> bool {
-    matches!(
-        generation_source,
-        "legacy" | "history_recompute_failed" | "content_refresh_failed"
-    )
-}
-
 fn extract_brief_release_refs(markdown: &str) -> Vec<InternalReleaseRef> {
     let mut refs = Vec::new();
     let mut seen = HashSet::new();
@@ -2317,7 +2310,9 @@ async fn load_dashboard_readable_briefs_for_dates(
     let mut fallback_refs = Vec::new();
     for row in &rows {
         if release_ids_by_brief.contains_key(&row.id)
-            || !brief_uses_markdown_release_fallback(&row.generation_source)
+            || !crate::briefs::generation_source::uses_markdown_release_fallback(
+                &row.generation_source,
+            )
         {
             continue;
         }

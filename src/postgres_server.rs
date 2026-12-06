@@ -33,8 +33,8 @@ use crate::{
     postgres_runtime::PostgresRuntime,
     postgres_runtime_owner,
     postgres_tasks::{
-        BriefExecutor, CompositeSyncExecutor, NotificationsExecutor, ReleasesExecutor,
-        StarredExecutor, TranslationExecutor, WebhookExecutor,
+        BriefExecutor, BriefRepairExecutor, CompositeSyncExecutor, NotificationsExecutor,
+        ReleasesExecutor, StarredExecutor, TranslationExecutor, WebhookExecutor,
     },
     postgres_worker::TaskExecutorRegistry,
     state::GitHubOAuthClient,
@@ -103,6 +103,12 @@ pub async fn serve_postgres(config: AppConfig) -> Result<()> {
         .redirect(reqwest::redirect::Policy::limited(3))
         .build()
         .context("build PostgreSQL service HTTP client")?;
+    let brief_defaults = crate::postgres_brief::BriefDefaults::from_config(&config);
+    let brief_fallback_model = config
+        .ai
+        .as_ref()
+        .map(|ai| ai.model.clone())
+        .unwrap_or_default();
     let task_registry = TaskExecutorRegistry::builder()
         .register(
             "sync.starred",
@@ -174,8 +180,34 @@ pub async fn serve_postgres(config: AppConfig) -> Result<()> {
                 config.public_base_url.to_string(),
             ),
         )
-        .register("brief.generate", BriefExecutor::new(runtime.pool.clone()))
-        .register("brief.daily_slot", BriefExecutor::new(runtime.pool.clone()))
+        .register(
+            "brief.generate",
+            BriefExecutor::new(
+                runtime.pool.clone(),
+                brief_defaults.clone(),
+                brief_fallback_model.clone(),
+            ),
+        )
+        .register(
+            "brief.daily_slot",
+            BriefExecutor::new(
+                runtime.pool.clone(),
+                brief_defaults.clone(),
+                brief_fallback_model.clone(),
+            ),
+        )
+        .register(
+            crate::postgres_tasks::TASK_BRIEF_REFRESH_CONTENT,
+            BriefRepairExecutor::new(
+                runtime.pool.clone(),
+                brief_defaults.clone(),
+                brief_fallback_model.clone(),
+            ),
+        )
+        .register(
+            crate::postgres_tasks::TASK_BRIEF_HISTORY_RECOMPUTE,
+            BriefRepairExecutor::new(runtime.pool.clone(), brief_defaults, brief_fallback_model),
+        )
         .register(
             crate::admin_job_groups::TASK_TRANSLATION_GENERATE,
             TranslationExecutor::new(runtime.pool.clone(), http.clone(), config.ai.clone()),

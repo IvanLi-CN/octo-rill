@@ -10,7 +10,9 @@
 //!   `validate_output`) through the routed provider client,
 //! - persist attempt events, provider admissions and the LLM audit links,
 //! - publish `content_result_projections` and `content_current_result_projections`,
-//! - recover expired leases and expose a bounded producer for Release polishing.
+//! - recover expired leases and expose a bounded producer for Release polishing,
+//! - serve the `brief_polishing` pipeline, which polishes one whole daily-brief
+//!   document under the same claim, lease, retry and audit machinery.
 //!
 //! This module also owns the **only** result-projection writer.
 //!
@@ -30,6 +32,10 @@
 //! published Release text alone (ADR 0022). A Release whose published text does
 //! not state a change keeps only the established `smart` summary contract; a
 //! public reader never falls back to that legacy variant.
+//!
+//! Brief polishing is not audience-scoped: one `brief_polishing` identity carries
+//! the whole polished brief document, and the read path falls back to
+//! deterministic content whenever that projection is not ready.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -64,6 +70,21 @@ const RECOVERY_INTERVAL: Duration = Duration::from_secs(15);
 const WORKER_CONFIG_REFRESH: Duration = Duration::from_secs(10);
 const CONTENT_WORKER_MAX_CONCURRENCY: usize = 32;
 const TARGET_LANG: &str = "zh-CN";
+/// Third global content pipeline: one polishing pass over a whole daily-brief
+/// Markdown document. It shares this worker with Release polishing and only
+/// differs in its source contract, so it is admitted and dispatched through the
+/// same code paths.
+pub(crate) const BRIEF_POLISH_PIPELINE: &str = "brief_polishing";
+/// The single variant a brief document is polished under.
+pub(crate) const BRIEF_POLISH_VARIANT: &str = "document";
+/// The output slot a polished brief document is read back from.
+pub(crate) const BRIEF_DOCUMENT_SLOT: &str = "document_markdown";
+/// Every pipeline the shared polishing worker owns.
+///
+/// `claim_next`, `recover_expired_leases` and `unblock_reconfigured_work` all
+/// build their predicate from this list, so a pipeline added here can never be
+/// accepted by one site and forgotten by the others.
+const POLISH_PIPELINES: [&str; 2] = ["polishing", BRIEF_POLISH_PIPELINE];
 /// Upper bound on how many Releases one release sync may admit polishing work
 /// for, so a cold repository cannot create an unbounded provider burst.
 ///
@@ -94,6 +115,21 @@ struct Claim {
     work: ClaimedWork,
     attempt_event_id: String,
     route_models: Vec<String>,
+}
+
+/// SQL `IN` list naming every pipeline the shared polishing worker owns.
+///
+/// `claim_next`, `recover_expired_leases` and `unblock_reconfigured_work` all
+/// build their predicate through this, so a pipeline added to
+/// [`POLISH_PIPELINES`] can never be accepted by one site and forgotten by the
+/// others.
+fn polish_pipeline_predicate(column: &str) -> String {
+    let list = POLISH_PIPELINES
+        .iter()
+        .map(|pipeline| format!("'{pipeline}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{column} IN ({list})")
 }
 
 fn configuration_fingerprint(route_models: &[String]) -> String {
@@ -160,14 +196,14 @@ async fn claim_next(pool: &PgPool, fallback_model: &str) -> Result<Option<Claim>
     .to_string();
 
     let mut tx = pool.begin().await.context("begin content claim")?;
-    let row = sqlx::query_as::<_, ClaimedWork>(
+    let row = sqlx::query_as::<_, ClaimedWork>(&format!(
         r#"
         SELECT id, canonical_resource_type, canonical_resource_id, pipeline, variant,
                target_lang, source_hash, protocol_version, source_snapshot_json,
                attempt_count::integer AS attempt_count
         FROM public.content_work_items
         WHERE status = 'queued'
-          AND pipeline = 'polishing'
+          AND {}
           AND evidence_status IN ('not_required', 'ready')
           AND (next_retry_at IS NULL OR next_retry_at::timestamptz <= now())
           AND (retry_expires_at IS NULL OR retry_expires_at::timestamptz > now())
@@ -175,7 +211,8 @@ async fn claim_next(pool: &PgPool, fallback_model: &str) -> Result<Option<Claim>
         FOR UPDATE SKIP LOCKED
         LIMIT 1
         "#,
-    )
+        polish_pipeline_predicate("pipeline"),
+    ))
     .fetch_optional(&mut *tx)
     .await
     .context("select queued content work")?;
@@ -921,9 +958,10 @@ async fn execute(pool: &PgPool, http: &Client, ai_config: &AiConfig, claim: &Cla
 
 /// Requeue work whose worker lease expired without a terminal attempt.
 pub(crate) async fn recover_expired_leases(pool: &PgPool) -> Result<u64> {
-    let rows = sqlx::query_as::<_, (String, i32)>(
-        "UPDATE public.content_work_items SET status = CASE WHEN retry_expires_at IS NOT NULL AND retry_expires_at::timestamptz <= now() THEN 'failed' ELSE 'queued' END, lease_owner = NULL, lease_expires_at = NULL, next_retry_at = CASE WHEN retry_expires_at IS NOT NULL AND retry_expires_at::timestamptz <= now() THEN NULL ELSE now() + interval '60 seconds' END, retry_expires_at = COALESCE(retry_expires_at::timestamptz, now() + interval '24 hours'), retry_after_at = now() + interval '60 seconds', updated_at = now() WHERE id IN (SELECT id FROM public.content_work_items WHERE status = 'running' AND pipeline = 'polishing' AND lease_expires_at IS NOT NULL AND lease_expires_at::timestamptz <= now() ORDER BY lease_expires_at::timestamptz LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING id, attempt_count::integer AS attempt_count"
-    )
+    let rows = sqlx::query_as::<_, (String, i32)>(&format!(
+        "UPDATE public.content_work_items SET status = CASE WHEN retry_expires_at IS NOT NULL AND retry_expires_at::timestamptz <= now() THEN 'failed' ELSE 'queued' END, lease_owner = NULL, lease_expires_at = NULL, next_retry_at = CASE WHEN retry_expires_at IS NOT NULL AND retry_expires_at::timestamptz <= now() THEN NULL ELSE now() + interval '60 seconds' END, retry_expires_at = COALESCE(retry_expires_at::timestamptz, now() + interval '24 hours'), retry_after_at = now() + interval '60 seconds', updated_at = now() WHERE id IN (SELECT id FROM public.content_work_items WHERE status = 'running' AND {} AND lease_expires_at IS NOT NULL AND lease_expires_at::timestamptz <= now() ORDER BY lease_expires_at::timestamptz LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING id, attempt_count::integer AS attempt_count",
+        polish_pipeline_predicate("pipeline"),
+    ))
         .bind(RECOVERY_BATCH)
         .fetch_all(pool)
         .await
@@ -997,7 +1035,7 @@ pub(crate) async fn unblock_reconfigured_work(pool: &PgPool, fallback_model: &st
         return Ok(0);
     }
     let fingerprint = configuration_fingerprint(&route.models);
-    let rows = sqlx::query_as::<_, (String, i32)>(
+    let rows = sqlx::query_as::<_, (String, i32)>(&format!(
         r#"
         UPDATE public.content_work_items
         SET status = 'queued', failure_class = NULL, next_retry_at = NULL,
@@ -1007,7 +1045,7 @@ pub(crate) async fn unblock_reconfigured_work(pool: &PgPool, fallback_model: &st
             SELECT blocked.id
             FROM public.content_work_items blocked
             WHERE blocked.status = 'blocked_config'
-              AND blocked.pipeline = 'polishing'
+              AND {}
               AND (
                   blocked.configuration_fingerprint <> $1
                   OR NOT EXISTS (
@@ -1045,7 +1083,8 @@ pub(crate) async fn unblock_reconfigured_work(pool: &PgPool, fallback_model: &st
         )
         RETURNING id, attempt_count::integer AS attempt_count
         "#,
-    )
+        polish_pipeline_predicate("blocked.pipeline"),
+    ))
     .bind(&fingerprint)
     .bind(RECOVERY_BATCH)
     .fetch_all(pool)
@@ -1918,6 +1957,219 @@ pub(crate) async fn admit_announcement_smart_work(
     }
     tx.commit().await?;
     Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// Brief polishing
+
+/// Source item of one whole daily-brief document.
+///
+/// `body_markdown` carries the entire document, so its hash moves whenever any
+/// part of the brief changes, while the `metadata` block keeps two different
+/// briefs with identical bodies apart.
+fn brief_polish_item(brief_id: &str, markdown: &str) -> TranslationRequestItemInput {
+    TranslationRequestItemInput {
+        producer_ref: "sync.briefs.polish".to_owned(),
+        kind: "brief_document".to_owned(),
+        variant: BRIEF_POLISH_VARIANT.to_owned(),
+        entity_id: brief_id.to_owned(),
+        target_lang: TARGET_LANG.to_owned(),
+        max_wait_ms: 0,
+        source_blocks: vec![
+            TranslationSourceBlock {
+                slot: "metadata".to_owned(),
+                text: brief_id.to_owned(),
+            },
+            TranslationSourceBlock {
+                slot: "body_markdown".to_owned(),
+                text: markdown.to_owned(),
+            },
+        ],
+        target_slots: vec![BRIEF_DOCUMENT_SLOT.to_owned()],
+    }
+}
+
+/// Canonical source hash of one brief document's polishing identity.
+///
+/// Stable for identical input. The caller keeps the returned hash and reads the
+/// projection back through [`read_brief_polish_document`], so both sides must
+/// derive the identity from this one function.
+pub(crate) fn brief_polish_source_hash(brief_id: &str, markdown: &str) -> String {
+    crate::content_source_identity::source_hash_for_item(&brief_polish_item(brief_id, markdown))
+}
+
+/// Admit one whole-document brief polishing request as global content work.
+///
+/// Returns the admitted source hash, or `None` when no model route is
+/// configured. A brief has exactly one variant, so the identity is fixed by the
+/// document itself; an admission of a hash that is already active or already
+/// projected inserts nothing, and a terminal row for the same hash is never
+/// reopened.
+pub(crate) async fn admit_brief_polish_request(
+    pool: &sqlx::PgPool,
+    brief_id: &str,
+    markdown: &str,
+    fallback_model: &str,
+) -> Result<Option<String>> {
+    let route_models = postgres_translate::route_models_for_runtime(pool, fallback_model).await?;
+    if route_models.is_empty() {
+        return Ok(None);
+    }
+    let fingerprint = configuration_fingerprint(&route_models);
+    let source_hash = brief_polish_source_hash(brief_id, markdown);
+    let item = brief_polish_item(brief_id, markdown);
+    let identity = ContentWorkIdentity {
+        canonical_resource_type: "brief".to_owned(),
+        canonical_resource_id: brief_id.to_owned(),
+        pipeline: BRIEF_POLISH_PIPELINE.to_owned(),
+        variant: BRIEF_POLISH_VARIANT.to_owned(),
+        target_lang: TARGET_LANG.to_owned(),
+        source_hash: source_hash.clone(),
+        protocol_version: GLOBAL_PROTOCOL_VERSION.to_owned(),
+    };
+    let identity_id = crate::content_source_identity::identity_id_for(&identity)?;
+    let mut tx = pool.begin().await?;
+    let has_projection: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.content_current_result_projections WHERE identity_id = $1)",
+    )
+    .bind(&identity_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if has_projection {
+        tx.commit().await?;
+        return Ok(Some(source_hash));
+    }
+    let already_active: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.content_work_items WHERE canonical_resource_type = 'brief' AND canonical_resource_id = $1 AND pipeline = $2 AND variant = $3 AND target_lang = $4 AND protocol_version = $5 AND source_hash = $6 AND status IN ('queued', 'running', 'ready', 'deferred_provider', 'blocked_config'))",
+    )
+    .bind(brief_id)
+    .bind(BRIEF_POLISH_PIPELINE)
+    .bind(BRIEF_POLISH_VARIANT)
+    .bind(TARGET_LANG)
+    .bind(GLOBAL_PROTOCOL_VERSION)
+    .bind(&source_hash)
+    .fetch_one(&mut *tx)
+    .await?;
+    if already_active {
+        tx.commit().await?;
+        return Ok(Some(source_hash));
+    }
+    // Readers look the document up by exact identity hash, so two source
+    // versions may coexist without overwriting each other. Superseding here
+    // would let a stale caller retire the current version; extra old work is
+    // harmless, a wrongly retired current version is not.
+    let snapshot = serde_json::to_string(&json!({
+        "source_blocks": item.source_blocks,
+        "target_slots": item.target_slots,
+        "source_revision": {},
+        "evidence_snapshot_id": Value::Null,
+        "evidence_status": "not_required",
+    }))?;
+    let token_estimate = i64::try_from(
+        item.source_blocks
+            .iter()
+            .map(|block| block.text.chars().count())
+            .sum::<usize>(),
+    )
+    .unwrap_or(i64::MAX);
+    let work_item_id = local_id::generate_local_id();
+    let inserted = sqlx::query(
+        "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, token_estimate, attempt_count, evidence_status, created_at, updated_at) VALUES ($1, 'brief', $2, $3, $4, $5, $6, $7, 'postgres-default', $8, $9, 'queued', 0, $10, 0, 'not_required', now(), now()) ON CONFLICT (canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile) DO NOTHING",
+    )
+    .bind(&work_item_id)
+    .bind(brief_id)
+    .bind(BRIEF_POLISH_PIPELINE)
+    .bind(BRIEF_POLISH_VARIANT)
+    .bind(TARGET_LANG)
+    .bind(&source_hash)
+    .bind(GLOBAL_PROTOCOL_VERSION)
+    .bind(&snapshot)
+    .bind(&fingerprint)
+    .bind(token_estimate)
+    .execute(&mut *tx)
+    .await
+    .context("admit brief polishing work")?;
+    if inserted.rows_affected() > 0 {
+        // Register the identity with the admitted work so the next read finds
+        // the queued row instead of admitting the same document again.
+        let registered_identity_id =
+            ensure_identity_registered(&mut tx, &identity, Utc::now()).await?;
+        link_identity_member(
+            &mut tx,
+            &work_item_id,
+            &registered_identity_id,
+            &identity,
+            Utc::now(),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(Some(source_hash))
+}
+
+/// Read the polished Markdown document of one exact brief identity.
+///
+/// `None` covers every state without a readable document: no work at all, and
+/// work that is only queued, running, deferred, failed or configuration-blocked.
+/// The caller then falls back to the deterministic brief. The pre-identity
+/// projection shape is read the same way
+/// [`crate::postgres_content_overlay::read_polishing_state`] reads one.
+pub(crate) async fn read_brief_polish_document(
+    pool: &sqlx::PgPool,
+    brief_id: &str,
+    source_hash: &str,
+) -> Result<Option<String>> {
+    let overlay = crate::postgres_content_overlay::OverlayState::load(pool).await;
+    let raw = if overlay.identity_upgrade_complete() {
+        let key = ContentWorkIdentity {
+            canonical_resource_type: "brief".to_owned(),
+            canonical_resource_id: brief_id.to_owned(),
+            pipeline: BRIEF_POLISH_PIPELINE.to_owned(),
+            variant: BRIEF_POLISH_VARIANT.to_owned(),
+            target_lang: TARGET_LANG.to_owned(),
+            source_hash: source_hash.to_owned(),
+            protocol_version: GLOBAL_PROTOCOL_VERSION.to_owned(),
+        };
+        let identity_id = crate::content_source_identity::identity_id_for(&key)?;
+        sqlx::query_scalar::<_, String>(
+            "SELECT payload_json FROM public.content_current_result_projections WHERE identity_id = $1",
+        )
+        .bind(&identity_id)
+        .fetch_optional(pool)
+        .await?
+    } else {
+        sqlx::query_scalar::<_, String>(
+            r#"
+            SELECT payload_json
+            FROM public.content_result_projections
+            WHERE canonical_resource_type = 'brief'
+              AND canonical_resource_id = $1
+              AND pipeline = $2
+              AND variant = $3
+              AND target_lang = $4
+              AND protocol_version = $5
+              AND source_hash = $6
+            ORDER BY updated_at DESC, id DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(brief_id)
+        .bind(BRIEF_POLISH_PIPELINE)
+        .bind(BRIEF_POLISH_VARIANT)
+        .bind(TARGET_LANG)
+        .bind(GLOBAL_PROTOCOL_VERSION)
+        .bind(source_hash)
+        .fetch_optional(pool)
+        .await?
+    };
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let payload = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}));
+    Ok(payload
+        .get(BRIEF_DOCUMENT_SLOT)
+        .and_then(Value::as_str)
+        .map(str::to_owned))
 }
 
 /// Five-minute cooldown shared with the SQLite manual-retry contract.
@@ -3793,6 +4045,100 @@ mod tests {
                 polished_variants(&pool, 9_100).await?,
                 vec!["smart", "smart_authorized", "smart_public"],
                 "the truncated Release catches up to its full variant set"
+            );
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        drop_admission_database(&admin, pool, &database).await?;
+        result
+    }
+
+    /// The brief document hash is the identity the worker and the reader both
+    /// derive: identical input must hash identically and any edit, or a different
+    /// brief, must move it.
+    #[test]
+    fn brief_polish_source_hash_is_stable_and_content_scoped() {
+        let document = "# 今日简报\n\n- 新增了内容润色流水线\n";
+        assert_eq!(
+            brief_polish_source_hash("brief-1", document),
+            brief_polish_source_hash("brief-1", document)
+        );
+        assert_ne!(
+            brief_polish_source_hash("brief-1", document),
+            brief_polish_source_hash("brief-1", "# 今日简报\n")
+        );
+        assert_ne!(
+            brief_polish_source_hash("brief-1", document),
+            brief_polish_source_hash("brief-2", document),
+            "the brief id is part of the polishing identity"
+        );
+    }
+
+    /// A brief is admitted once per source hash and never reopens a terminal
+    /// row; until the worker publishes, the reader reports no document.
+    #[tokio::test]
+    #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
+    async fn postgres_brief_polish_admission_is_idempotent() -> anyhow::Result<()> {
+        let (admin, pool, database, _) = create_admission_database().await?;
+        let result = async {
+            let document = "# 今日简报\n\n- 新增了内容润色流水线\n";
+            let hash = admit_brief_polish_request(&pool, "brief-1", document, "m1")
+                .await?
+                .expect("a configured route admits the brief");
+            assert_eq!(
+                admit_brief_polish_request(&pool, "brief-1", document, "m1")
+                    .await?
+                    .as_deref(),
+                Some(hash.as_str())
+            );
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*)::bigint FROM public.content_work_items WHERE canonical_resource_type = 'brief' AND canonical_resource_id = 'brief-1' AND pipeline = 'brief_polishing'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(count, 1, "the same source hash is admitted once");
+
+            // Queued work and a hash that was never admitted both have no
+            // document to read.
+            assert!(
+                read_brief_polish_document(&pool, "brief-1", &hash)
+                    .await?
+                    .is_none()
+            );
+            assert!(
+                read_brief_polish_document(&pool, "brief-1", "unadmitted")
+                    .await?
+                    .is_none()
+            );
+
+            // A published projection is readable through the exact identity, and
+            // the admission then stops inserting work for it.
+            let work_item_id: String = sqlx::query_scalar(
+                "SELECT id FROM public.content_work_items WHERE canonical_resource_id = 'brief-1' AND pipeline = 'brief_polishing'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            let identity = ContentWorkIdentity {
+                canonical_resource_type: "brief".to_owned(),
+                canonical_resource_id: "brief-1".to_owned(),
+                pipeline: BRIEF_POLISH_PIPELINE.to_owned(),
+                variant: BRIEF_POLISH_VARIANT.to_owned(),
+                target_lang: TARGET_LANG.to_owned(),
+                source_hash: hash.clone(),
+                protocol_version: GLOBAL_PROTOCOL_VERSION.to_owned(),
+            };
+            let identity_id = crate::content_source_identity::identity_id_for(&identity)?;
+            sqlx::query(
+                "INSERT INTO public.content_current_result_projections (identity_id, work_item_id, active_work_item_id, source_projection_id, payload_json, published_at, updated_at) VALUES ($1, $2, $2, NULL, $3, now()::text, now()::text)",
+            )
+            .bind(&identity_id)
+            .bind(&work_item_id)
+            .bind(json!({ "document_markdown": "# 今日简报（润色后）\n" }).to_string())
+            .execute(&pool)
+            .await?;
+            assert_eq!(
+                read_brief_polish_document(&pool, "brief-1", &hash).await?,
+                Some("# 今日简报（润色后）\n".to_owned())
             );
             Ok::<_, anyhow::Error>(())
         }

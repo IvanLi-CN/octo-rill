@@ -24,22 +24,27 @@
 表语义升级为 brief snapshot，字段：
 
 - `id TEXT PRIMARY KEY`
+  - 由引擎按 `<user_id>:<key_date>` 派生，同一 `(user_id, date)` 原位刷新，`id` 与 `created_at` 保持不变。
 - `user_id TEXT NOT NULL`
 - `date TEXT NOT NULL`
-  - 仅作展示标签，代表 snapshot 的 `display_date`
+  - snapshot 的 key date：自然日窗口 `[key_date 00:00 本地, key_date+1 00:00 本地)` 的键，同时作为展示日期。
 - `window_start_utc TEXT NULL`
 - `window_end_utc TEXT NULL`
 - `effective_time_zone TEXT NULL`
 - `effective_local_boundary TEXT NULL`
 - `generation_source TEXT NOT NULL DEFAULT 'legacy'`
-  - `legacy | manual | scheduled | history_recompute`
+  - 词表定义在 `src/briefs.rs::generation_source`，并由 `migrations_pg/0028_brief_generation_source.sql` 的 CHECK（`NOT VALID`）约束新写入：
+    `legacy | scheduled | manual | history_recompute | history_recompute_failed | content_refresh | content_refresh_failed | postgres_deterministic`。
+  - `postgres_deterministic` 只由已退役的占位执行器写入，保留可读并等待修复批次改写；本运行时不再产生该值。
+  - `content_refresh_failed` 与 `history_recompute_failed` 是失败标记，分别由 `brief.refresh_content` 与 `brief.history_recompute` 写入，`retry.recent_failures` 车道据此重新入队。
 - `content_markdown TEXT NOT NULL`
 - `created_at TEXT NOT NULL`
 - `updated_at TEXT NOT NULL`
 
 索引 / 约束：
 
-- `UNIQUE(user_id, window_start_utc, window_end_utc)`（仅在两个窗口字段均非空时生效）
+- `UNIQUE(user_id, date)`（`idx_briefs_user_date_unique`）：一天一条快照，窗口或时区改变时原位刷新同一行，而不是新增第二条。
+  `idx_briefs_user_window_unique` 已由 `migrations_pg/0028` 删除；它表达的是与 `briefs.date` 读模型键冲突的第二个唯一性契约。
 - `idx_briefs_user_window_end_created_at`
 - `idx_briefs_user_date_created_at`
 

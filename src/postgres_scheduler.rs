@@ -51,6 +51,8 @@ pub(crate) const LANE_ACCOUNT_PAUSE: &str = "account_pause";
 pub(crate) const LANE_ADMIN_ROLLUP: &str = "admin_rollup";
 pub(crate) const LANE_TRANSLATION_RECONCILE: &str = "translation_reconcile";
 pub(crate) const LANE_POLISH_BACKFILL: &str = "polish_backfill";
+pub(crate) const LANE_BRIEF_REFRESH: &str = "brief_refresh";
+pub(crate) const LANE_BRIEF_HISTORY_RECOMPUTE: &str = "brief_history_recompute";
 
 const DAILY_BRIEF_INTERVAL: Duration = Duration::from_secs(45);
 const SUBSCRIPTION_INTERVAL: Duration = Duration::from_secs(20);
@@ -70,9 +72,22 @@ const TRANSLATION_RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
 /// untouched, and the sweep stops costing anything once the candidate set drains.
 const POLISH_BACKFILL_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
+/// One refresh page every 15 minutes.
+///
+/// The sweep rewrites at most `postgres_brief::REPAIR_BATCH` snapshots whose body
+/// no longer satisfies the V2 content contract. A snapshot that cannot be
+/// rebuilt records its failure marker and rotates to the back of the queue, so
+/// the cadence never turns into a hot loop.
+const BRIEF_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
+/// One history page every 15 minutes: imported databases hold a finite set of
+/// legacy snapshots, and the sweep stops costing anything once it drains.
+const BRIEF_HISTORY_RECOMPUTE_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
 const SUBSCRIPTION_SCHEDULE_NAME: &str = "sync.subscriptions";
 const STAR_SYNC_DELTA_SCHEDULE_NAME_PREFIX: &str = "sync.starred.delta";
 const RETRY_RECENT_FAILURES_SCHEDULE_NAME: &str = "retry.recent_failures";
+const BRIEF_REFRESH_SCHEDULE_NAME: &str = "brief.refresh_content";
+const BRIEF_HISTORY_RECOMPUTE_SCHEDULE_NAME: &str = "brief.history_recompute";
 const ACCOUNT_PAUSE_SCHEDULE_NAME: &str = "account.pause_inactive";
 const ACCOUNT_PAUSE_LOCAL_TIME: NaiveTime =
     NaiveTime::from_hms_opt(3, 15, 0).expect("valid fixed local time");
@@ -206,10 +221,26 @@ pub(crate) fn spawn(state: PostgresServerState, shutdown: watch::Receiver<bool>)
     spawn_lane!(
         LANE_POLISH_BACKFILL,
         POLISH_BACKFILL_INTERVAL,
+        pool.clone(),
+        defaults.clone(),
+        shutdown.clone(),
+        lane_polish_backfill
+    );
+    spawn_lane!(
+        LANE_BRIEF_REFRESH,
+        BRIEF_REFRESH_INTERVAL,
+        pool.clone(),
+        defaults.clone(),
+        shutdown.clone(),
+        lane_brief_refresh
+    );
+    spawn_lane!(
+        LANE_BRIEF_HISTORY_RECOMPUTE,
+        BRIEF_HISTORY_RECOMPUTE_INTERVAL,
         pool,
         defaults,
         shutdown,
-        lane_polish_backfill
+        lane_brief_history_recompute
     );
 }
 
@@ -252,6 +283,8 @@ pub(crate) async fn run_lane_once(
         LANE_ADMIN_ROLLUP => lane_admin_rollup(pool, defaults, now).await,
         LANE_TRANSLATION_RECONCILE => lane_translation_reconcile(pool, defaults, now).await,
         LANE_POLISH_BACKFILL => lane_polish_backfill(pool, defaults, now).await,
+        LANE_BRIEF_REFRESH => lane_brief_refresh(pool, defaults, now).await,
+        LANE_BRIEF_HISTORY_RECOMPUTE => lane_brief_history_recompute(pool, defaults, now).await,
         other => Err(anyhow!("unknown PostgreSQL scheduler lane {other}")),
     }
 }
@@ -357,6 +390,60 @@ async fn lane_polish_backfill(
             source: "scheduler.polish_backfill",
             requested_by: None,
             payload: json!({ "trigger": "schedule.polish_backfill" }),
+            scope: None,
+        },
+        now,
+    )
+    .await?;
+    Ok(usize::from(inserted.is_some()))
+}
+
+/// Enqueue-only repair sweep for stored brief snapshots whose body no longer
+/// satisfies the V2 content contract.
+async fn lane_brief_refresh(
+    pool: &PgPool,
+    _defaults: &SchedulerDefaults,
+    now: DateTime<Utc>,
+) -> Result<usize> {
+    enqueue_brief_repair_task(
+        pool,
+        crate::postgres_tasks::TASK_BRIEF_REFRESH_CONTENT,
+        BRIEF_REFRESH_SCHEDULE_NAME,
+        now,
+    )
+    .await
+}
+
+/// Enqueue-only repair sweep for imported brief snapshots that still need a real
+/// window and their release memberships.
+async fn lane_brief_history_recompute(
+    pool: &PgPool,
+    _defaults: &SchedulerDefaults,
+    now: DateTime<Utc>,
+) -> Result<usize> {
+    enqueue_brief_repair_task(
+        pool,
+        crate::postgres_tasks::TASK_BRIEF_HISTORY_RECOMPUTE,
+        BRIEF_HISTORY_RECOMPUTE_SCHEDULE_NAME,
+        now,
+    )
+    .await
+}
+
+/// Enqueue one bounded brief repair batch, at most once per schedule name.
+async fn enqueue_brief_repair_task(
+    pool: &PgPool,
+    task_type: &str,
+    schedule_name: &str,
+    now: DateTime<Utc>,
+) -> Result<usize> {
+    let inserted = insert_single_flight_pool(
+        pool,
+        ScheduledTask {
+            task_type,
+            source: "scheduler.brief_repair",
+            requested_by: None,
+            payload: json!({ "trigger": schedule_name }),
             scope: None,
         },
         now,
@@ -805,7 +892,7 @@ pub(crate) async fn enqueue_recent_failures_retry_if_due(
         JOIN public.users u ON u.id = b.user_id
         WHERE u.is_disabled = 0
           AND u.paused_at IS NULL
-          AND b.generation_source = 'content_refresh_failed'
+          AND b.generation_source = $3
           AND b.window_start_utc IS NOT NULL
           AND b.window_end_utc IS NOT NULL
           AND b.effective_time_zone IS NOT NULL
@@ -820,6 +907,7 @@ pub(crate) async fn enqueue_recent_failures_retry_if_due(
     )
     .bind(now - ChronoDuration::hours(RETRY_LOOKBACK_HOURS))
     .bind(RETRY_MAX_BRIEFS)
+    .bind(crate::briefs::generation_source::CONTENT_REFRESH_FAILED)
     .fetch_all(&mut *tx)
     .await
     .context("load PostgreSQL recent failed briefs for the retry lane")?;

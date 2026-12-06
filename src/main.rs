@@ -13,6 +13,8 @@ mod api;
 #[allow(dead_code)]
 mod api_keys;
 #[allow(dead_code)]
+mod brief_content;
+#[allow(dead_code)]
 mod briefs;
 mod config;
 #[allow(dead_code)]
@@ -48,6 +50,7 @@ mod postgres_admin_dashboard;
 mod postgres_admin_jobs;
 mod postgres_admin_llm;
 mod postgres_auth_ext;
+mod postgres_brief;
 mod postgres_content;
 mod postgres_content_overlay;
 mod postgres_dashboard;
