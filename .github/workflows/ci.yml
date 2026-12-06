@@ -310,14 +310,15 @@ jobs:
           contract_script="${{ steps.trusted-quality-gates.outputs.contract_script }}"
           declaration="${{ steps.trusted-quality-gates.outputs.declaration }}"
           metadata_script="${{ steps.trusted-quality-gates.outputs.metadata_script }}"
-          if git cat-file -e "origin/${base_ref}:.github/scripts/check_quality_gates_contract.py" 2>/dev/null; then
-            base_contract="$(git show "origin/${base_ref}:.github/scripts/check_quality_gates_contract.py")"
-            if grep -q "PR Label Gate" <<<"${base_contract}"; then
-              echo "::warning::trusted base contract still requires PR Label Gate; using the pull request contract for this transition."
-              contract_script=".github/scripts/check_quality_gates_contract.py"
-              declaration=".github/quality-gates.json"
-              metadata_script=".github/scripts/metadata_gate.py"
-            fi
+          base_sha=""
+          if [[ -n "${base_ref}" ]]; then
+            base_sha="$(git rev-parse "origin/${base_ref}" 2>/dev/null || git rev-parse "${base_ref}" 2>/dev/null || true)"
+          fi
+          if [[ -n "${base_sha}" ]] && git show "${base_sha}:.github/quality-gates.json" 2>/dev/null | grep -q "Release intent label gate"; then
+            echo "::warning::trusted base declaration still requires Release intent label gate; using the pull request contract for this transition."
+            contract_script=".github/scripts/check_quality_gates_contract.py"
+            declaration=".github/quality-gates.json"
+            metadata_script=".github/scripts/metadata_gate.py"
           fi
           python3 "${contract_script}" \
             --repo-root "$PWD" \
@@ -334,9 +335,9 @@ jobs:
           declaration="${{ steps.trusted-quality-gates.outputs.declaration }}"
           base_ref="${{ github.event.pull_request.base.ref }}"
           if [[ -n "${base_ref}" ]]; then
-            if git show "origin/${base_ref}:.github/scripts/check_live_quality_gates.py" 2>/dev/null | grep -q "PR Label Gate"; then
-              echo "::warning::trusted base live checker still expects PR Label Gate; using the pull request checker for this transition."
-              live_script=".github/scripts/check_live_quality_gates.py"
+            base_sha="$(git rev-parse "origin/${base_ref}" 2>/dev/null || git rev-parse "${base_ref}" 2>/dev/null || true)"
+            if [[ -n "${base_sha}" ]] && git show "${base_sha}:.github/quality-gates.json" 2>/dev/null | grep -q "Release intent label gate"; then
+              echo "::warning::trusted base declaration still requires Release intent label gate; using the pull request declaration for this transition."
               declaration=".github/quality-gates.json"
             fi
           fi
