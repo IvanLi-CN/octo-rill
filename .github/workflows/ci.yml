@@ -221,7 +221,7 @@ jobs:
       - name: Check quality-gates scripts
         run: |
           python3 -m py_compile \
-            .github/scripts/release_backfill.py \
+            .github/scripts/release_policy.py \
             .github/scripts/metadata_gate.py \
             .github/scripts/check_live_quality_gates.py \
             .github/scripts/check_quality_gates_contract.py \
@@ -305,19 +305,45 @@ jobs:
 
       - name: Quality-gates contract check
         run: |
-          python3 "${{ steps.trusted-quality-gates.outputs.contract_script }}" \
+          set -euo pipefail
+          base_ref="${{ github.event.pull_request.base.ref }}"
+          contract_script="${{ steps.trusted-quality-gates.outputs.contract_script }}"
+          declaration="${{ steps.trusted-quality-gates.outputs.declaration }}"
+          metadata_script="${{ steps.trusted-quality-gates.outputs.metadata_script }}"
+          base_sha=""
+          if [[ -n "${base_ref}" ]]; then
+            base_sha="$(git rev-parse "origin/${base_ref}" 2>/dev/null || git rev-parse "${base_ref}" 2>/dev/null || true)"
+          fi
+          if [[ -n "${base_sha}" ]] && git show "${base_sha}:.github/quality-gates.json" 2>/dev/null | grep -q "Release intent label gate"; then
+            echo "::warning::trusted base declaration still requires Release intent label gate; using the pull request contract for this transition."
+            contract_script=".github/scripts/check_quality_gates_contract.py"
+            declaration=".github/quality-gates.json"
+            metadata_script=".github/scripts/metadata_gate.py"
+          fi
+          python3 "${contract_script}" \
             --repo-root "$PWD" \
-            --declaration "${{ steps.trusted-quality-gates.outputs.declaration }}" \
-            --metadata-script "${{ steps.trusted-quality-gates.outputs.metadata_script }}"
+            --declaration "${declaration}" \
+            --metadata-script "${metadata_script}"
 
       - name: Quality-gates live rules check
         env:
           QUALITY_GATES_LIVE_RULES_MODE: require
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python3 "${{ steps.trusted-quality-gates.outputs.live_script }}" \
+          set -euo pipefail
+          live_script="${{ steps.trusted-quality-gates.outputs.live_script }}"
+          declaration="${{ steps.trusted-quality-gates.outputs.declaration }}"
+          base_ref="${{ github.event.pull_request.base.ref }}"
+          if [[ -n "${base_ref}" ]]; then
+            base_sha="$(git rev-parse "origin/${base_ref}" 2>/dev/null || git rev-parse "${base_ref}" 2>/dev/null || true)"
+            if [[ -n "${base_sha}" ]] && git show "${base_sha}:.github/quality-gates.json" 2>/dev/null | grep -q "Release intent label gate"; then
+              echo "::warning::trusted base declaration still requires Release intent label gate; using the pull request declaration for this transition."
+              declaration=".github/quality-gates.json"
+            fi
+          fi
+          python3 "${live_script}" \
             --repo "${{ github.repository }}" \
-            --declaration "${{ steps.trusted-quality-gates.outputs.declaration }}"
+            --declaration "${declaration}"
 
       - name: Quality gates self-tests
         run: |

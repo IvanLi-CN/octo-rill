@@ -77,3 +77,41 @@ _Avoid_: legacy、旧数据、历史数据（未说明只读性）
 
 **SQLite 快照（SQLite snapshot）**：一次性迁移输入与回滚产物，只读，不属于退役运行时。
 _Avoid_: 旧库、备份库
+
+### 发布与交付
+
+**Release target（发布目标）**：owner 在单一字段中选择的发布意图，例如 `patch`、`minor`、`major` 或显式版本；不是 PR label。
+_Avoid_: release label、bump label
+
+**Trusted baseline（可信基线）**：发布策略认可的最高已发布 final 版本，用于解析下一个 canonical version。
+_Avoid_: Cargo 版本、VERSION 当前值
+
+**Canonical version（规范版本）**：由 release target 与 trusted baseline 解析出的完整版本，是 release identity 的数字部分。
+_Avoid_: 目标版本、下一个版本
+
+**Reservation（预留）**：在产生不可逆副作用前记录的发布身份声明，用于并发冲突与恢复。
+_Avoid_: 锁、草稿 Release
+
+**Version-only PR（仅版本 PR）**：只修改 `VERSION`、用于锁定 release identity 的 PR。
+_Avoid_: 发布 PR、release branch
+
+**Release identity（发布身份）**：canonical version、merge SHA、reservation 与 artifact digest 的组合。
+_Avoid_: tag、版本号
+
+**Release unit（发布单元）**：从上一个已发布 final source 到本次 merge 的变更范围。
+_Avoid_: 发布批次、queue
+
+**Artifact digest（制品摘要）**：构建产物不可变的内容摘要，用于 Deploy 与恢复复用同一产物。
+_Avoid_: image tag、构建号
+
+**Released（已发布）**：Release 记录与 artifact 已发布，但尚未确认部署。
+_Avoid_: 已上线、已部署
+
+**Deployed（已部署）**：owner 确认同一 artifact 已到达目标环境；本合同中为 owner attestation。
+_Avoid_: 发布成功、Release 完成
+
+**Recovery（恢复）**：对同一 release identity 的失败步骤重试，不重新计算版本或创建 successor。
+_Avoid_: 重发、补发新版本
+
+**Compatibility assessment（兼容性评估）**：对 public API 与 persistent state 的版本影响分类；是独立记录，不是 release target 或 gate。
+_Avoid_: 版本选择、release label

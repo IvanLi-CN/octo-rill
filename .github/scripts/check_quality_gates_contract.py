@@ -31,19 +31,9 @@ class ContractModel:
     review_exempt_permissions: set[str]
     review_allowed_permissions: set[str]
     expected_workflows: dict[str, tuple[str, ...]]
-    label_check_name: str
 
 CI_PULL_REQUEST_TYPES = {"opened", "reopened", "synchronize", "ready_for_review", "edited"}
 BOOTSTRAP_CI_PULL_REQUEST_TYPES = {"opened", "reopened", "synchronize", "ready_for_review", "edited"}
-LABEL_GATE_PULL_REQUEST_TYPES = {
-    "opened",
-    "reopened",
-    "synchronize",
-    "labeled",
-    "unlabeled",
-    "ready_for_review",
-    "edited",
-}
 REVIEW_POLICY_PULL_REQUEST_TYPES = {"opened", "reopened", "synchronize", "ready_for_review", "edited"}
 BOOTSTRAP_REVIEW_POLICY_PULL_REQUEST_TYPES = {
     "opened",
@@ -56,7 +46,6 @@ BOOTSTRAP_REVIEW_POLICY_PULL_REQUEST_TYPES = {
 }
 REVIEW_POLICY_REVIEW_TYPES = {"submitted", "dismissed", "edited"}
 CI_METADATA_EDITED_GROUP = "ci-${{ github.event_name == 'pull_request' && github.event.action == 'edited' && format('metadata-{0}', github.run_id) || github.ref }}"
-LABEL_GATE_METADATA_EDITED_GROUP = "label-gate-${{ github.event.action == 'edited' && format('metadata-{0}', github.run_id) || github.event.pull_request.number || github.run_id }}"
 REVIEW_POLICY_METADATA_EDITED_GROUP = "review-policy-${{ github.event_name == 'pull_request' && github.event.action == 'edited' && format('metadata-{0}', github.run_id) || github.event.pull_request.number || github.run_id }}"
 CONTROLLED_CHECKOUT_REF = "${{ github.event_name == 'workflow_dispatch' && inputs.ci_performance_acceptance && inputs.ci_performance_target_sha || github.sha }}"
 CONTROLLED_RUN_NAME = "${{ github.event_name == 'workflow_dispatch' && inputs.ci_performance_acceptance && format('CI performance acceptance {0}', inputs.ci_performance_acceptance_nonce) || 'CI Pipeline' }}"
@@ -564,14 +553,6 @@ def validate_quality_gates(payload: dict[str, Any]) -> ContractModel:
         "quality-gates.json: expected_pr_workflows jobs must exactly cover required_checks + informational_checks",
     )
 
-    label_workflow_jobs = set(expected_workflows.get("PR Label Gate", ()))
-    require(label_workflow_jobs, "quality-gates.json: expected_pr_workflows must declare PR Label Gate jobs")
-    label_required_checks = sorted(required_checks & label_workflow_jobs)
-    require(
-        len(label_required_checks) == 1,
-        "quality-gates.json: PR Label Gate must expose exactly one required check",
-    )
-
     waivers = payload.get("waivers", [])
     require(isinstance(waivers, list), "quality-gates.json: waivers must be an array")
     for index, waiver in enumerate(waivers):
@@ -595,7 +576,6 @@ def validate_quality_gates(payload: dict[str, Any]) -> ContractModel:
         review_exempt_permissions=review_exempt_permissions,
         review_allowed_permissions=review_allowed_permissions,
         expected_workflows=expected_workflows,
-        label_check_name=label_required_checks[0],
     )
 
 
@@ -953,119 +933,6 @@ def validate_rust_source_quality_workflow(path: Path, contract: ContractModel) -
     )
 
 
-def validate_label_gate(path: Path, contract: ContractModel) -> None:
-    workflow = load_yaml(path)
-    workflow_name = workflow.get("name")
-    require(isinstance(workflow_name, str) and workflow_name, "label-gate.yml: workflow name must stay non-empty")
-    expected_jobs = set(contract.expected_workflows.get(workflow_name, ()))
-    require(expected_jobs, f"label-gate.yml: workflow {workflow_name!r} must be declared in expected_pr_workflows")
-    require_exact_named_jobs(workflow, expected_jobs, "label-gate.yml")
-    on_section = require_mapping(mapping_get(workflow, "on"), "label-gate.yml.on")
-    require("merge_group" not in on_section, "label-gate.yml: merge_group must stay disabled")
-    require("workflow_dispatch" not in on_section, "label-gate.yml: workflow_dispatch must stay disabled")
-    require("pull_request" not in on_section, "label-gate.yml: pull_request must stay disabled")
-    pull_request_target_config = event_config(workflow, "pull_request_target", "label-gate.yml")
-    assert_event_branches(pull_request_target_config, {"main"}, "label-gate.yml.on.pull_request_target")
-    assert_event_types(pull_request_target_config, LABEL_GATE_PULL_REQUEST_TYPES, "label-gate.yml.on.pull_request_target")
-
-    permissions = require_mapping(workflow.get("permissions"), "label-gate.yml.permissions")
-    require(permissions.get("contents") == "read", "label-gate.yml.permissions.contents must stay read")
-    require(permissions.get("pull-requests") == "read", "label-gate.yml.permissions.pull-requests must stay read")
-    require(permissions.get("issues") == "read", "label-gate.yml.permissions.issues must stay read")
-    require("checks" not in permissions, "label-gate.yml.permissions.checks must stay unset")
-    assert_concurrency_contract(workflow, LABEL_GATE_METADATA_EDITED_GROUP, True, "label-gate.yml")
-
-    job = named_job_config(workflow, "validate-pr-labels", expected_jobs, "label-gate.yml")
-    require(job.get("name") == contract.label_check_name, "label-gate.yml: required label check name drifted")
-    require_exact_if(
-        job,
-        "${{ github.event.pull_request.base.ref == 'main' }}",
-        "label-gate.yml.jobs.validate-pr-labels",
-    )
-    require_fail_closed(job, "label-gate.yml.jobs.validate-pr-labels")
-    trusted_checkout = checkout_step(job, "Checkout trusted base", "label-gate.yml.jobs.validate-pr-labels")
-    require(
-        trusted_checkout.get("ref") == "${{ github.event.pull_request.base.ref }}",
-        "label-gate.yml: trusted base checkout ref drifted",
-    )
-    require(trusted_checkout.get("fetch-depth") == 1, "label-gate.yml: trusted base checkout must stay shallow")
-    require(trusted_checkout.get("path") == "trusted", "label-gate.yml: trusted base checkout path drifted")
-    require(
-        trusted_checkout.get("persist-credentials") is False,
-        "label-gate.yml: trusted base checkout must disable persisted credentials",
-    )
-    candidate_checkout = checkout_step(job, "Checkout candidate pull request", "label-gate.yml.jobs.validate-pr-labels")
-    require(
-        candidate_checkout.get("repository") == "${{ github.event.pull_request.head.repo.full_name }}",
-        "label-gate.yml: candidate checkout repository drifted",
-    )
-    require(
-        candidate_checkout.get("ref") == "${{ github.event.pull_request.head.sha }}",
-        "label-gate.yml: candidate checkout ref drifted",
-    )
-    require(candidate_checkout.get("fetch-depth") == 1, "label-gate.yml: candidate checkout must stay shallow")
-    require(candidate_checkout.get("path") == "candidate", "label-gate.yml: candidate checkout path drifted")
-    require(
-        candidate_checkout.get("persist-credentials") is False,
-        "label-gate.yml: candidate checkout must disable persisted credentials",
-    )
-    require(
-        "allow-unsafe-pr-checkout" not in candidate_checkout,
-        "label-gate.yml: checkout@v4 candidate path must not declare a newer-action-only input",
-    )
-    contract_step = step_config(job, "Validate trusted label-gate contract", "label-gate.yml.jobs.validate-pr-labels")
-    require_no_if(contract_step, "label-gate.yml.jobs.validate-pr-labels.steps['Validate trusted label-gate contract']")
-    require_fail_closed(contract_step, "label-gate.yml.jobs.validate-pr-labels.steps['Validate trusted label-gate contract']")
-    contract_command = require_command(
-        contract_step,
-        ["python3"],
-        "label-gate.yml.jobs.validate-pr-labels.steps['Validate trusted label-gate contract']",
-        "label-gate.yml: trusted label gate must invoke the trusted contract checker",
-    )
-    require(
-        contract_command[1] == "trusted/.github/scripts/check_quality_gates_contract.py",
-        "label-gate.yml: trusted label gate must run the trusted contract checker",
-    )
-    contract_options = command_option_map(
-        contract_command[2:],
-        "label-gate.yml: trusted label gate contract step",
-    )
-    require(
-        contract_options.get("--repo-root") == "$PWD/candidate",
-        "label-gate.yml: trusted label gate must validate the candidate checkout",
-    )
-    require(
-        contract_options.get("--declaration") == "$PWD/candidate/.github/quality-gates.json",
-        "label-gate.yml: trusted label gate declaration source drifted",
-    )
-    require(
-        contract_options.get("--metadata-script") == "$PWD/trusted/.github/scripts/metadata_gate.py",
-        "label-gate.yml: trusted label gate metadata script source drifted",
-    )
-
-    label_step = step_config(job, "Evaluate PR labels", "label-gate.yml.jobs.validate-pr-labels")
-    require_no_if(label_step, "label-gate.yml.jobs.validate-pr-labels.steps['Evaluate PR labels']")
-    require_fail_closed(label_step, "label-gate.yml.jobs.validate-pr-labels.steps['Evaluate PR labels']")
-    label_env = require_mapping(
-        label_step.get("env"),
-        "label-gate.yml.jobs.validate-pr-labels.steps['Evaluate PR labels'].env",
-    )
-    require(
-        label_env.get("GITHUB_TOKEN") == "${{ secrets.GITHUB_TOKEN }}",
-        "label-gate.yml: Evaluate PR labels must pass GITHUB_TOKEN via env",
-    )
-    label_command = require_command(
-        label_step,
-        ["python3"],
-        "label-gate.yml.jobs.validate-pr-labels.steps['Evaluate PR labels']",
-        "label-gate.yml: Evaluate PR labels must invoke the trusted metadata gate",
-    )
-    require(
-        label_command[1] == "trusted/.github/scripts/metadata_gate.py" and label_command[2:] == ["label"],
-        "label-gate.yml: Evaluate PR labels must execute the trusted metadata gate in label mode",
-    )
-
-
 def validate_review_policy(path: Path, contract: ContractModel) -> None:
     workflow = load_yaml(path)
     workflow_name = workflow.get("name")
@@ -1212,29 +1079,6 @@ def validate_bootstrap_ci(path: Path, contract: ContractModel) -> None:
     )
 
 
-def validate_bootstrap_label_gate(path: Path, contract: ContractModel) -> None:
-    workflow = load_yaml(path)
-    workflow_name = workflow.get("name")
-    require(isinstance(workflow_name, str) and workflow_name, "label-gate.yml: workflow name must stay non-empty")
-    expected_jobs = set(contract.expected_workflows.get(workflow_name, ()))
-    require(expected_jobs, f"label-gate.yml: workflow {workflow_name!r} must be declared in expected_pr_workflows")
-    require_exact_named_jobs(workflow, expected_jobs, "label-gate.yml")
-    pull_request_config = event_config(workflow, "pull_request", "label-gate.yml")
-    assert_event_branches(pull_request_config, {"main"}, "label-gate.yml.on.pull_request")
-    assert_event_types(pull_request_config, LABEL_GATE_PULL_REQUEST_TYPES, "label-gate.yml.on.pull_request")
-
-    permissions = require_mapping(workflow.get("permissions"), "label-gate.yml.permissions")
-    require(permissions.get("pull-requests") == "read", "label-gate.yml.permissions.pull-requests must stay read")
-    require("statuses" not in permissions, "label-gate.yml.permissions.statuses must stay unset")
-
-    job = named_job_config(workflow, "label-gate", expected_jobs, "label-gate.yml")
-    require(job.get("name") == contract.label_check_name, "label-gate.yml: required label check name drifted")
-    require_no_if(job, "label-gate.yml.jobs.label-gate")
-    require_fail_closed(job, "label-gate.yml.jobs.label-gate")
-    step = uses_step_config(job, "Validate release intent labels", "actions/github-script@v9", "label-gate.yml.jobs.label-gate")
-    require("script" in step.get("with", {}), "label-gate.yml: github-script step must keep the inline script")
-
-
 def validate_bootstrap_review_policy(path: Path, contract: ContractModel) -> None:
     workflow = load_yaml(path)
     workflow_name = workflow.get("name")
@@ -1287,7 +1131,7 @@ def validate_merge_group_helpers(module: Any) -> None:
     try:
         module.resolve_pull_numbers(
             module.GateContext(
-                gate="label",
+                gate="review",
                 owner="IvanLi-CN",
                 repo="octo-rill",
                 api_root="https://api.github.com",
@@ -1313,7 +1157,6 @@ def materialize_default_repo_root(script_repo_root: Path) -> Path:
     shutil.copytree(script_repo_root / ".github", tempdir / ".github", dirs_exist_ok=True)
     shutil.copyfile(fixtures_root / "quality-gates.json", tempdir / ".github" / "quality-gates.json")
     shutil.copyfile(fixtures_root / "ci.yml", tempdir / ".github" / "workflows" / "ci.yml")
-    shutil.copyfile(fixtures_root / "label-gate.yml", tempdir / ".github" / "workflows" / "label-gate.yml")
     shutil.copyfile(fixtures_root / "review-policy.yml", tempdir / ".github" / "workflows" / "review-policy.yml")
     return tempdir
 
@@ -1363,7 +1206,6 @@ def main() -> int:
             for workflow_name in (
                 "ci.yml",
                 "docs-pages.yml",
-                "label-gate.yml",
                 "release.yml",
                 "review-policy.yml",
                 "rust-source-quality.yml",
@@ -1375,11 +1217,9 @@ def main() -> int:
                     repo_root / ".github" / "workflows" / "rust-source-quality.yml",
                     contract,
                 )
-            validate_label_gate(repo_root / ".github" / "workflows" / "label-gate.yml", contract)
             validate_review_policy(repo_root / ".github" / "workflows" / "review-policy.yml", contract)
         else:
             validate_bootstrap_ci(repo_root / ".github" / "workflows" / "ci.yml", contract)
-            validate_bootstrap_label_gate(repo_root / ".github" / "workflows" / "label-gate.yml", contract)
             validate_bootstrap_review_policy(repo_root / ".github" / "workflows" / "review-policy.yml", contract)
         validate_merge_group_helpers(module)
     except ContractError as exc:

@@ -30,7 +30,7 @@ if grep -R -n -E '^[[:space:]]*runs-on:[[:space:]]+ubuntu-latest[[:space:]]*$' \
   exit 1
 fi
 
-for workflow in ci.yml docs-pages.yml label-gate.yml release.yml review-policy.yml rust-source-quality.yml; do
+for workflow in ci.yml docs-pages.yml release.yml release-policy.yml review-policy.yml rust-source-quality.yml; do
   if ! grep -q -F 'FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true' "$repo_root/.github/workflows/$workflow"; then
     echo "workflow $workflow must force JavaScript actions onto Node24" >&2
     exit 1
@@ -64,7 +64,6 @@ docker/build-push-action|docker/build-push-action@v6|docker/build-push-action@v7
 docker/setup-qemu-action|docker/setup-qemu-action@v4|docker/setup-qemu-action@v4
 docker/login-action|docker/login-action@v4|docker/login-action@v4
 oven-sh/setup-bun|oven-sh/setup-bun@v2|oven-sh/setup-bun@v2
-softprops/action-gh-release|softprops/action-gh-release@v3|softprops/action-gh-release@v3
 EOF
 
 if python3 "$repo_root/.github/scripts/check_quality_gates_contract.py" \
@@ -103,30 +102,6 @@ if python3 "$repo_root/.github/scripts/check_quality_gates_contract.py" --repo-r
 fi
 
 grep -q "unexpected=\['Build (Release)'\]" "$tmp_dir/coverage.log"
-
-label_repo="$tmp_dir/label-repo"
-mkdir -p "$label_repo"
-cp -R "$repo_root/.github" "$label_repo/.github"
-python3 - <<'PY' "$label_repo"
-from pathlib import Path
-import sys
-
-repo = Path(sys.argv[1])
-path = repo / ".github/workflows/label-gate.yml"
-text = path.read_text()
-needle = "    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review, edited]\n"
-replacement = "    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]\n"
-if needle not in text:
-    raise SystemExit("failed to rewrite label-gate pull_request types")
-path.write_text(text.replace(needle, replacement, 1))
-PY
-
-if python3 "$repo_root/.github/scripts/check_quality_gates_contract.py" --repo-root "$label_repo" --profile final >/dev/null 2>"$tmp_dir/label.log"; then
-  echo "expected label-gate edited trigger drift to fail" >&2
-  exit 1
-fi
-
-grep -q "label-gate.yml.on.pull_request_target.types drifted" "$tmp_dir/label.log"
 
 review_repo="$tmp_dir/review-repo"
 mkdir -p "$review_repo"
@@ -212,12 +187,6 @@ cases = (
         "group: ci-${{ github.event_name == 'pull_request' && github.event.action == 'edited' && format('metadata-{0}', github.run_id) || github.ref }}",
         "group: ci-${{ github.ref }}",
         "ci.yml.concurrency.group drifted",
-    ),
-    (
-        "label-gate.yml",
-        "group: label-gate-${{ github.event.action == 'edited' && format('metadata-{0}', github.run_id) || github.event.pull_request.number || github.run_id }}",
-        "group: label-gate-${{ github.event.pull_request.number || github.run_id }}",
-        "label-gate.yml.concurrency.group drifted",
     ),
     (
         "review-policy.yml",

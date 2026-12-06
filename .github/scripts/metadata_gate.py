@@ -13,16 +13,6 @@ from pathlib import Path
 from typing import Any
 
 API_VERSION = "2022-11-28"
-ALLOWED_INTENT_LABELS = frozenset(
-    {
-        "type:docs",
-        "type:skip",
-        "type:patch",
-        "type:minor",
-        "type:major",
-    }
-)
-ALLOWED_CHANNEL_LABELS = frozenset({"channel:stable", "channel:rc"})
 REVIEW_REQUIRED_APPROVALS = 1
 REVIEW_EXEMPT_PERMISSIONS = frozenset({"admin", "maintain"})
 REVIEW_ALLOWED_PERMISSIONS = frozenset({"write", "maintain", "admin"})
@@ -94,7 +84,7 @@ class GitHubClient:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Evaluate codex-vibe-monitor metadata gates from trusted sources.")
-    parser.add_argument("gate", choices=("label", "review"))
+    parser.add_argument("gate", choices=("review",))
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
     parser.add_argument("--api-root", default=os.environ.get("GITHUB_API_URL", "https://api.github.com"))
     parser.add_argument("--token", default=os.environ.get("GITHUB_TOKEN", ""))
@@ -188,90 +178,12 @@ def resolve_pull_numbers(context: GateContext, client: GitHubClient) -> list[int
     raise GateError(f"Missing valid pull request number for {context.gate} gate evaluation")
 
 
-def describe_labels(labels: list[str]) -> str:
-    if not labels:
-        return "(none)"
-    return ", ".join(sorted(set(labels)))
-
-
-def evaluate_labels_from_names(labels: list[str]) -> tuple[bool, str]:
-    type_labels = sorted({label for label in labels if label.startswith("type:")})
-    channel_labels = sorted({label for label in labels if label.startswith("channel:")})
-    unknown_type_labels = [label for label in type_labels if label not in ALLOWED_INTENT_LABELS]
-    unknown_channel_labels = [label for label in channel_labels if label not in ALLOWED_CHANNEL_LABELS]
-    selected_type_labels = [label for label in type_labels if label in ALLOWED_INTENT_LABELS]
-    selected_channel_labels = [label for label in channel_labels if label in ALLOWED_CHANNEL_LABELS]
-    problems: list[str] = []
-    if unknown_type_labels:
-        problems.append(f"Unknown type label(s): {', '.join(unknown_type_labels)}")
-    if unknown_channel_labels:
-        problems.append(f"Unknown channel label(s): {', '.join(unknown_channel_labels)}")
-    if len(selected_type_labels) != 1:
-        problems.append(f"Expected exactly 1 type:* label, got {len(selected_type_labels)}")
-    if len(selected_channel_labels) != 1:
-        problems.append(f"Expected exactly 1 channel:* label, got {len(selected_channel_labels)}")
-    if problems:
-        return False, f"{'; '.join(problems)} | labels={describe_labels(labels)}"
-    return True, f"Labels OK: {selected_type_labels[0]} + {selected_channel_labels[0]}"
-
-
-def fetch_issue_labels(client: GitHubClient, pull_number: int) -> list[str]:
-    payload = client.request_json(f"/repos/{client.owner}/{client.repo}/issues/{pull_number}")
-    if not isinstance(payload, dict):
-        raise GateError(f"Issue payload for PR #{pull_number} must be an object")
-    labels = payload.get("labels") or []
-    if not isinstance(labels, list):
-        raise GateError(f"Labels payload for PR #{pull_number} must be a list")
-    names = [str(label.get("name")) for label in labels if isinstance(label, dict) and label.get("name")]
-    return sorted(set(names))
-
-
 def write_step_summary(lines: list[str]) -> None:
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
     if not summary_path:
         return
     with open(summary_path, "a", encoding="utf-8") as handle:
         handle.write("\n".join(lines) + "\n")
-
-
-def run_label_gate(context: GateContext, client: GitHubClient) -> int:
-    pull_numbers = resolve_pull_numbers(context, client)
-    results: list[dict[str, Any]] = []
-    for pull_number in pull_numbers:
-        labels = fetch_issue_labels(client, pull_number)
-        passed, description = evaluate_labels_from_names(labels)
-        results.append(
-            {
-                "pull_number": pull_number,
-                "passed": passed,
-                "labels": labels,
-                "description": description,
-            }
-        )
-
-    summary_lines = [
-        "## PR label gate",
-        f"- Scope: `{context.event_name}`",
-        "",
-    ]
-    for result in results:
-        summary_lines.append(
-            f"- PR #{result['pull_number']}: {'pass' if result['passed'] else 'fail'} - {result['description']}"
-        )
-    write_step_summary(summary_lines)
-
-    failed = [result for result in results if not result["passed"]]
-    if failed:
-        print(
-            " | ".join(
-                f"PR #{result['pull_number']}: {result['description']}" for result in failed
-            ),
-            file=sys.stderr,
-        )
-        return 1
-
-    print(f"metadata-gate[label]: validated {len(results)} pull request(s)")
-    return 0
 
 
 def get_permission(client: GitHubClient, owner: str, username: str) -> str:
@@ -399,8 +311,6 @@ def main() -> int:
     try:
         context = build_context(args)
         client = GitHubClient(context.owner, context.repo, context.api_root, context.token)
-        if context.gate == "label":
-            return run_label_gate(context, client)
         return run_review_gate(context, client)
     except (GateError, GitHubApiError) as exc:
         print(f"metadata-gate[{args.gate}]: {exc}", file=sys.stderr)

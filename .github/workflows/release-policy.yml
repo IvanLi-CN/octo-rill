@@ -1,0 +1,69 @@
+name: Release Policy
+
+on:
+  pull_request:
+    branches: [main]
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - ready_for_review
+      - edited
+
+concurrency:
+  group: release-policy-${{ github.event.action == 'edited' && format('metadata-{0}', github.run_id) || github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  release-policy:
+    name: Release Policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout trusted base
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          fetch-depth: 1
+          path: trusted
+          persist-credentials: false
+
+      - name: Checkout pull request head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 1
+          path: candidate
+          persist-credentials: false
+
+      - name: Select release policy script
+        id: policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f trusted/.github/scripts/release_policy.py ]]; then
+            echo "script=trusted/.github/scripts/release_policy.py" >> "$GITHUB_OUTPUT"
+            echo "source=trusted-base" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::release_policy.py is not on the trusted base yet; using the pull request copy for this bootstrap transition."
+            echo "script=candidate/.github/scripts/release_policy.py" >> "$GITHUB_OUTPUT"
+            echo "source=pull-request-bootstrap" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Validate version-only pull request
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 "${{ steps.policy.outputs.script }}" \
+            --repo "${{ github.repository }}" \
+            check-pr \
+            --pr-number "${{ github.event.pull_request.number }}" \
+            --base "${{ github.event.pull_request.base.ref }}"

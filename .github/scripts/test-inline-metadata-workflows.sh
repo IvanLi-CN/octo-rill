@@ -23,11 +23,6 @@ class FakeClient:
     def __init__(self) -> None:
         self.owner = "IvanLi-CN"
         self.repo = "octo-rill"
-        self.issue_labels = {
-            57: ["type:minor", "channel:rc"],
-            58: ["type:patch", "type:minor", "channel:stable"],
-            59: ["type:patch"],
-        }
         self.pulls = {
             57: "bob",
             58: "bob",
@@ -140,19 +135,6 @@ def run_with_summary(fn, *args):
 
 
 client = FakeClient()
-
-exit_code, summary = run_with_summary(module.run_label_gate, make_context("label", "pull_request_target", 57), client)
-assert exit_code == 0, f"expected label gate success, got {exit_code}"
-assert "PR #57: pass - Labels OK: type:minor + channel:rc" in summary
-
-for pull_number in (58, 59):
-    exit_code, summary = run_with_summary(
-        module.run_label_gate,
-        make_context("label", "pull_request_target", pull_number),
-        client,
-    )
-    assert exit_code == 1, f"expected label gate failure for PR #{pull_number}, got {exit_code}"
-    assert f"PR #{pull_number}: fail" in summary
 
 exit_code, summary = run_with_summary(
     module.run_review_gate,
