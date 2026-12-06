@@ -16,7 +16,14 @@ use tokio::{
 
 const TASK_LEASE_TIMEOUT: chrono::Duration = chrono::Duration::seconds(90);
 
+/// How often the consumer-group supervisor re-reads persisted concurrency.
+const CONSUMER_GROUP_CONFIG_REFRESH: Duration = Duration::from_secs(10);
+/// Lease recovery runs once per process, not once per claim loop.
+const TASK_RECOVERY_INTERVAL: Duration = Duration::from_secs(15);
+
 use crate::postgres_jobs::ClaimedTask;
+
+use crate::admin_job_groups::{AdminJobConsumerConcurrency, AdminJobConsumerGroup};
 
 #[async_trait]
 pub trait TaskExecutor: Send + Sync {
@@ -157,11 +164,24 @@ pub async fn run_registered_once(
     registry: &TaskExecutorRegistry,
 ) -> Result<bool> {
     let task_types = registry.registered_task_types();
+    run_registered_once_for_types(pool, runtime_owner_id, registry, &task_types).await
+}
+
+/// Claim and run one queued task whose type is in `allowed_task_types`.
+///
+/// The allow-list is what isolates a consumer group: every group polls the same
+/// table, but only for the types its declaration owns.
+pub async fn run_registered_once_for_types(
+    pool: &PgPool,
+    runtime_owner_id: &str,
+    registry: &TaskExecutorRegistry,
+    allowed_task_types: &[String],
+) -> Result<bool> {
     let Some(task) = crate::postgres_jobs::claim_next_queued_task_for_types(
         pool,
         runtime_owner_id,
         Utc::now(),
-        Some(&task_types),
+        Some(allowed_task_types),
     )
     .await?
     else {
@@ -317,28 +337,27 @@ pub async fn run_until_shutdown<E: TaskExecutor + ?Sized>(
     }
 }
 
-pub async fn run_registered_until_shutdown(
-    pool: &PgPool,
-    runtime_owner_id: &str,
-    registry: &TaskExecutorRegistry,
-    mut shutdown: watch::Receiver<bool>,
-    poll_interval: Duration,
-) -> Result<()> {
-    let mut ticker = interval(poll_interval.max(Duration::from_millis(25)));
-    let mut recovery_ticker = interval(Duration::from_secs(15));
+/// One running claim loop.
+struct ConsumerGroupLoop {
+    group: &'static str,
+    stop: watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<Result<()>>,
+}
+
+/// Lease recovery, run once for the whole process.
+async fn run_recovery_until_shutdown(pool: PgPool, mut shutdown: watch::Receiver<bool>) {
+    let mut ticker = interval(TASK_RECOVERY_INTERVAL);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    recovery_ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             changed = shutdown.changed() => {
-                changed.context("read PostgreSQL worker shutdown signal")?;
-                if *shutdown.borrow() {
-                    return Ok(());
+                if changed.is_err() || *shutdown.borrow() {
+                    return;
                 }
             }
-            _ = recovery_ticker.tick() => {
+            _ = ticker.tick() => {
                 if let Err(error) = crate::postgres_jobs::recover_expired_tasks(
-                    pool,
+                    &pool,
                     TASK_LEASE_TIMEOUT,
                     Utc::now(),
                 ).await {
@@ -348,20 +367,200 @@ pub async fn run_registered_until_shutdown(
                     );
                 }
             }
-            _ = ticker.tick() => {
-                if let Err(error) =
-                    run_registered_once(pool, runtime_owner_id, registry).await
-                {
+        }
+    }
+}
+
+/// Claim loop count for one consumer group under the persisted settings.
+///
+/// `None` means the setting could not be read: the supervisor keeps the
+/// previous count rather than resizing the pool on a transient read error.
+async fn desired_loop_count(pool: &PgPool, group: &AdminJobConsumerGroup) -> Option<usize> {
+    match group.concurrency {
+        AdminJobConsumerConcurrency::Single => Some(1),
+        AdminJobConsumerConcurrency::RepoReleaseWorkerConcurrency => {
+            let row = sqlx::query_scalar::<_, i64>(
+                "SELECT repo_release_worker_concurrency FROM public.admin_runtime_settings WHERE id = 1",
+            )
+            .fetch_optional(pool)
+            .await;
+            match row {
+                Ok(Some(value)) => {
+                    Some(crate::admin_runtime::normalize_repo_release_worker_concurrency(value))
+                }
+                Ok(None) => Some(crate::admin_runtime::DEFAULT_REPO_RELEASE_WORKER_CONCURRENCY),
+                Err(error) => {
                     tracing::warn!(
                         %error,
-                        "PostgreSQL task worker iteration failed; continuing"
+                        group = group.key,
+                        "read consumer group concurrency failed; keeping the previous count"
                     );
-                    if backoff_or_shutdown(&mut shutdown).await? {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Execute one consumer group's queued tasks until it is stopped.
+///
+/// Each loop polls the shared `job_tasks` table with its group's task-type
+/// allow-list, so one long task can no longer block another group.
+pub async fn run_consumer_group_until_shutdown(
+    pool: PgPool,
+    runtime_owner_id: String,
+    registry: TaskExecutorRegistry,
+    allowed_task_types: Vec<String>,
+    mut stop: watch::Receiver<bool>,
+    poll_interval: Duration,
+) -> Result<()> {
+    let mut ticker = interval(poll_interval.max(Duration::from_millis(25)));
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            changed = stop.changed() => {
+                changed.context("read PostgreSQL consumer group stop signal")?;
+                if *stop.borrow() {
+                    return Ok(());
+                }
+            }
+            _ = ticker.tick() => {
+                if let Err(error) = run_registered_once_for_types(
+                    &pool,
+                    &runtime_owner_id,
+                    &registry,
+                    &allowed_task_types,
+                ).await {
+                    tracing::warn!(
+                        %error,
+                        "PostgreSQL consumer group iteration failed; continuing"
+                    );
+                    if backoff_or_shutdown(&mut stop).await? {
                         return Ok(());
                     }
                 }
             }
         }
+    }
+}
+
+/// Run one claim loop per consumer group, reconciling concurrency on refresh.
+///
+/// The loops and the recovery sweep share one shutdown signal: a drain stops
+/// claiming immediately, then waits for the loops to finish.
+pub async fn run_consumer_groups_until_shutdown(
+    pool: &PgPool,
+    runtime_owner_id: &str,
+    registry: &TaskExecutorRegistry,
+    mut shutdown: watch::Receiver<bool>,
+    poll_interval: Duration,
+) -> Result<()> {
+    let recovery = tokio::spawn(run_recovery_until_shutdown(pool.clone(), shutdown.clone()));
+    let mut loops: Vec<ConsumerGroupLoop> = Vec::new();
+    let mut retiring: Vec<tokio::task::JoinHandle<Result<()>>> = Vec::new();
+    let mut desired: Vec<(&'static str, usize)> = Vec::new();
+    for group in crate::admin_job_groups::consumer_groups() {
+        desired.push((
+            group.key,
+            desired_loop_count(pool, group).await.unwrap_or(1),
+        ));
+    }
+    let mut refresh = interval(CONSUMER_GROUP_CONFIG_REFRESH);
+    refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    loop {
+        retiring.retain(|handle| !handle.is_finished());
+        let mut index = 0;
+        while index < loops.len() {
+            if loops[index].handle.is_finished() {
+                let worker = loops.remove(index);
+                log_group_outcome(worker.group, worker.handle.await);
+            } else {
+                index += 1;
+            }
+        }
+        for group in crate::admin_job_groups::consumer_groups() {
+            let want = desired
+                .iter()
+                .find(|(key, _)| *key == group.key)
+                .map(|(_, count)| *count)
+                .unwrap_or(1);
+            let mut have = loops
+                .iter()
+                .filter(|worker| worker.group == group.key)
+                .count();
+            while have < want {
+                let (stop_tx, stop_rx) = watch::channel(false);
+                let handle = tokio::spawn(run_consumer_group_until_shutdown(
+                    pool.clone(),
+                    runtime_owner_id.to_owned(),
+                    registry.clone(),
+                    crate::admin_job_groups::consumer_group_claim_types(group.key),
+                    stop_rx,
+                    poll_interval,
+                ));
+                loops.push(ConsumerGroupLoop {
+                    group: group.key,
+                    stop: stop_tx,
+                    handle,
+                });
+                have += 1;
+            }
+            if have > want {
+                let mut excess = have - want;
+                for worker in loops.iter_mut().filter(|worker| worker.group == group.key) {
+                    if excess == 0 {
+                        break;
+                    }
+                    let _ = worker.stop.send(true);
+                    excess -= 1;
+                }
+            }
+        }
+        tokio::select! {
+            changed = shutdown.changed() => {
+                changed.context("read PostgreSQL consumer group shutdown signal")?;
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+            _ = refresh.tick() => {
+                for group in crate::admin_job_groups::consumer_groups() {
+                    let Some(next) = desired_loop_count(pool, group).await else {
+                        continue;
+                    };
+                    match desired.iter_mut().find(|(key, _)| *key == group.key) {
+                        Some(entry) => entry.1 = next,
+                        None => desired.push((group.key, next)),
+                    }
+                }
+            }
+        }
+    }
+
+    for worker in loops {
+        let _ = worker.stop.send(true);
+        retiring.push(worker.handle);
+    }
+    for handle in retiring {
+        log_group_outcome("drain", handle.await);
+    }
+    recovery.abort();
+    Ok(())
+}
+
+/// Report how one consumer group loop stopped; a group failure must not be
+/// silent, and must not take the process down either.
+fn log_group_outcome(
+    group: &str,
+    outcome: std::result::Result<Result<()>, tokio::task::JoinError>,
+) {
+    match outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(%error, group, "PostgreSQL consumer group stopped with an error")
+        }
+        Err(error) => tracing::warn!(%error, group, "PostgreSQL consumer group panicked"),
     }
 }
 
@@ -426,9 +625,40 @@ mod tests {
     #[test]
     fn worker_loop_has_shutdown_and_polling_contract() {
         let source = include_str!("postgres_worker.rs");
-        assert!(source.contains("run_until_shutdown"));
+        assert!(source.contains("run_consumer_group_until_shutdown"));
+        assert!(source.contains("run_consumer_groups_until_shutdown"));
         assert!(source.contains("shutdown.changed()"));
         assert!(source.contains("MissedTickBehavior::Delay"));
+    }
+
+    #[test]
+    fn consumer_groups_drive_claim_lists_and_concurrency() {
+        // The claim allow-list and the loop count both come from the single
+        // consumer-group declaration, and recovery is not per loop.
+        let source = include_str!("postgres_worker.rs");
+        assert!(source.contains("consumer_group_claim_types"));
+        assert!(source.contains("repo_release_worker_concurrency"));
+        assert!(source.contains("CONSUMER_GROUP_CONFIG_REFRESH"));
+    }
+
+    #[tokio::test]
+    async fn group_loop_count_follows_the_group_setting() {
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/postgres")
+            .expect("lazy PostgreSQL pool");
+        let brief = crate::admin_job_groups::find_consumer_group("brief").expect("brief group");
+        assert_eq!(
+            desired_loop_count(&pool, brief).await,
+            Some(1),
+            "a provider-bound group runs one job claim loop"
+        );
+        // A group whose count comes from the persisted setting must report that
+        // the read failed instead of silently resizing the pool.
+        let release =
+            crate::admin_job_groups::find_consumer_group("release").expect("release group");
+        assert_eq!(desired_loop_count(&pool, release).await, None);
     }
 
     #[tokio::test]
@@ -443,10 +673,11 @@ mod tests {
             .build();
         let (shutdown, receiver) = watch::channel(false);
         let worker = tokio::spawn(async move {
-            run_registered_until_shutdown(
-                &pool,
-                "test-owner",
-                &registry,
+            run_consumer_group_until_shutdown(
+                pool,
+                "test-owner".to_owned(),
+                registry,
+                vec!["sync.releases".to_owned()],
                 receiver,
                 Duration::from_millis(25),
             )

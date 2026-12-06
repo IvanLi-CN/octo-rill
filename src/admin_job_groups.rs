@@ -312,6 +312,111 @@ pub(crate) const ADMIN_JOB_TASK_GROUPS: &[AdminJobTaskGroup] = &[
     },
 ];
 
+/// How the runtime consumes a task type: the claim loop that owns it.
+///
+/// This is deliberately not a `lane`: `lane` already names the reading mode in
+/// the product and [`AdminJobTaskLane`] names how a type enters the queue. A
+/// consumer group answers a different question — which types share one claim
+/// loop and one concurrency budget.
+#[derive(Debug)]
+pub(crate) struct AdminJobConsumerGroup {
+    pub(crate) key: &'static str,
+    pub(crate) label: &'static str,
+    pub(crate) task_types: &'static [&'static str],
+    /// Where this group's concurrent claim loop count comes from.
+    pub(crate) concurrency: AdminJobConsumerConcurrency,
+}
+
+/// Runtime setting that bounds one consumer group's concurrent claim loops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdminJobConsumerConcurrency {
+    /// `admin_runtime_settings.repo_release_worker_concurrency`.
+    RepoReleaseWorkerConcurrency,
+    /// A single loop: provider-bound work is bounded by the LLM session
+    /// limiter, not by the number of job claim loops.
+    Single,
+}
+
+/// Group -> label -> task types for the current PostgreSQL runtime.
+///
+/// This is the single declaration the claim loops, the plan-task catalogue and
+/// the job center's queue view all derive from. It replaces the single FIFO
+/// consumer: one long task used to block every other task type.
+pub(crate) const ADMIN_JOB_CONSUMER_GROUPS: &[AdminJobConsumerGroup] = &[
+    AdminJobConsumerGroup {
+        key: "star",
+        label: "星标与账号采集",
+        task_types: &[
+            crate::postgres_tasks::TASK_SYNC_STARRED,
+            crate::postgres_tasks::TASK_SYNC_NOTIFICATIONS,
+            jobs::TASK_SYNC_ALL,
+            jobs::TASK_SYNC_ACCESS_REFRESH,
+        ],
+        concurrency: AdminJobConsumerConcurrency::Single,
+    },
+    AdminJobConsumerGroup {
+        key: "release",
+        label: "Release 同步与仓库刷新",
+        task_types: &[
+            crate::postgres_tasks::TASK_SYNC_RELEASES,
+            TASK_SYNC_REPO_RELEASE,
+        ],
+        concurrency: AdminJobConsumerConcurrency::RepoReleaseWorkerConcurrency,
+    },
+    AdminJobConsumerGroup {
+        key: "brief",
+        label: "日报",
+        task_types: &[jobs::TASK_BRIEF_DAILY_SLOT, jobs::TASK_BRIEF_GENERATE],
+        concurrency: AdminJobConsumerConcurrency::Single,
+    },
+    AdminJobConsumerGroup {
+        key: "polish",
+        label: "润色",
+        task_types: &[
+            TASK_TRANSLATION_GENERATE,
+            crate::postgres_tasks::TASK_POLISH_BACKFILL,
+        ],
+        concurrency: AdminJobConsumerConcurrency::Single,
+    },
+    AdminJobConsumerGroup {
+        key: "ops",
+        label: "运维",
+        task_types: &[
+            jobs::TASK_WEBHOOK_PUSH_MANAGE,
+            TASK_WEBHOOK_PUSH_RECONCILE,
+            jobs::TASK_RETRY_RECENT_FAILURES,
+            jobs::TASK_RELEASE_READING_BACKFILL,
+        ],
+        concurrency: AdminJobConsumerConcurrency::Single,
+    },
+];
+
+pub(crate) fn consumer_groups() -> impl Iterator<Item = &'static AdminJobConsumerGroup> {
+    ADMIN_JOB_CONSUMER_GROUPS.iter()
+}
+
+pub(crate) fn find_consumer_group(key: &str) -> Option<&'static AdminJobConsumerGroup> {
+    ADMIN_JOB_CONSUMER_GROUPS
+        .iter()
+        .find(|group| group.key == key)
+}
+
+/// Claim allow-list for one consumer group, in the worker's claim contract shape.
+///
+/// An unknown key yields an empty list, which the claim path treats as "claim
+/// nothing": a partially migrated worker must not pick up unowned work.
+pub(crate) fn consumer_group_claim_types(key: &str) -> Vec<String> {
+    find_consumer_group(key)
+        .map(|group| {
+            group
+                .task_types
+                .iter()
+                .map(|task_type| (*task_type).to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub(crate) fn runtime_task_specs() -> impl Iterator<Item = &'static AdminJobTaskTypeSpec> {
     ADMIN_JOB_TASK_GROUPS
         .iter()
@@ -619,5 +724,67 @@ mod tests {
         assert!(!sync.contains(&crate::postgres_tasks::TASK_SYNC_SUBSCRIPTIONS));
         assert!(!sync.contains(&crate::postgres_tasks::TASK_SYNC_STARRED));
         assert!(scheduled_group_task_types("unknown").is_empty());
+    }
+
+    #[test]
+    fn consumer_groups_partition_the_runtime_task_types() {
+        let keys = consumer_groups().map(|group| group.key).collect::<Vec<_>>();
+        assert_eq!(keys, vec!["star", "release", "brief", "polish", "ops"]);
+        for spec in runtime_task_specs() {
+            let owners = consumer_groups()
+                .filter(|group| group.task_types.contains(&spec.task_type))
+                .count();
+            assert_eq!(
+                owners, 1,
+                "{} must belong to exactly one consumer group",
+                spec.task_type
+            );
+        }
+        for group in consumer_groups() {
+            assert!(!group.task_types.is_empty(), "group {} is empty", group.key);
+        }
+    }
+
+    #[test]
+    fn consumer_group_assignment_matches_the_declared_surface() {
+        let group_of = |task_type: &str| {
+            consumer_groups()
+                .find(|group| group.task_types.contains(&task_type))
+                .map(|group| group.key)
+        };
+        assert_eq!(
+            group_of(crate::postgres_tasks::TASK_SYNC_STARRED),
+            Some("star")
+        );
+        assert_eq!(
+            group_of(crate::postgres_tasks::TASK_SYNC_NOTIFICATIONS),
+            Some("star")
+        );
+        assert_eq!(group_of(jobs::TASK_SYNC_ALL), Some("star"));
+        assert_eq!(group_of(jobs::TASK_SYNC_ACCESS_REFRESH), Some("star"));
+        assert_eq!(
+            group_of(crate::postgres_tasks::TASK_SYNC_RELEASES),
+            Some("release")
+        );
+        assert_eq!(group_of(TASK_SYNC_REPO_RELEASE), Some("release"));
+        assert_eq!(group_of(jobs::TASK_BRIEF_DAILY_SLOT), Some("brief"));
+        assert_eq!(group_of(jobs::TASK_BRIEF_GENERATE), Some("brief"));
+        assert_eq!(group_of(TASK_TRANSLATION_GENERATE), Some("polish"));
+        assert_eq!(
+            group_of(crate::postgres_tasks::TASK_POLISH_BACKFILL),
+            Some("polish")
+        );
+        assert_eq!(group_of(jobs::TASK_WEBHOOK_PUSH_MANAGE), Some("ops"));
+        assert_eq!(group_of(TASK_WEBHOOK_PUSH_RECONCILE), Some("ops"));
+        assert_eq!(group_of(jobs::TASK_RETRY_RECENT_FAILURES), Some("ops"));
+        assert_eq!(group_of(jobs::TASK_RELEASE_READING_BACKFILL), Some("ops"));
+        assert_eq!(group_of("unknown.task.type"), None);
+
+        assert_eq!(
+            find_consumer_group("release").map(|group| group.concurrency),
+            Some(AdminJobConsumerConcurrency::RepoReleaseWorkerConcurrency)
+        );
+        assert_eq!(consumer_group_claim_types("polish").len(), 2);
+        assert!(consumer_group_claim_types("unknown").is_empty());
     }
 }

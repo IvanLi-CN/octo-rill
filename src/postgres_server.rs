@@ -220,6 +220,13 @@ pub async fn serve_postgres(config: AppConfig) -> Result<()> {
     // same shutdown signal so a drain stops new dispatches immediately.
     crate::postgres_scheduler::spawn(state.clone(), worker_shutdown.subscribe());
     let worker_registry = state.task_registry.clone();
+    let consumer_groups = crate::admin_job_groups::consumer_groups()
+        .map(|group| (group.key, group.label, group.task_types.len()))
+        .collect::<Vec<_>>();
+    info!(
+        groups = ?consumer_groups,
+        "PostgreSQL task consumer groups registered"
+    );
     let content_worker = if postgres_worker_enabled() {
         crate::postgres_content::spawn(
             runtime.pool.clone(),
@@ -680,7 +687,7 @@ pub async fn serve_postgres(config: AppConfig) -> Result<()> {
     let worker_owner = owner_id.clone();
     let worker = tokio::spawn(async move {
         let result = if postgres_worker_enabled() {
-            crate::postgres_worker::run_registered_until_shutdown(
+            crate::postgres_worker::run_consumer_groups_until_shutdown(
                 &worker_pool,
                 &worker_owner,
                 &worker_registry,
