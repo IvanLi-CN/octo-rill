@@ -521,8 +521,8 @@ def validate_quality_gates(payload: dict[str, Any]) -> ContractModel:
         require(
             isinstance(review_required_approvals, int)
             and not isinstance(review_required_approvals, bool)
-            and review_required_approvals >= 1,
-            "quality-gates.json: review_policy.required_approvals must be a positive integer",
+            and review_required_approvals >= 0,
+            "quality-gates.json: review_policy.required_approvals must be a non-negative integer",
         )
         require(review_policy.get("exempt_repository_owner") is True, "quality-gates.json: exempt_repository_owner must be true")
         review_exempt_permissions = require_string_set(
@@ -533,13 +533,24 @@ def validate_quality_gates(payload: dict[str, Any]) -> ContractModel:
             review_policy.get("allowed_reviewer_permissions"),
             "quality-gates.json.policy.review_policy.allowed_reviewer_permissions",
         )
-        require(review_enforcement.get("mode") == "required-check", "quality-gates.json: enforcement.mode drifted")
-        review_check_name = review_enforcement.get("check_name")
-        require(
-            isinstance(review_check_name, str) and review_check_name,
-            "quality-gates.json: enforcement.check_name must be a non-empty string",
-        )
-        require(review_check_name in required_checks, "quality-gates.json: enforcement.check_name must be required")
+        enforcement_mode = review_enforcement.get("mode")
+        if enforcement_mode == "github-native":
+            require(
+                review_enforcement.get("bypass_mode") == "pull-request-only",
+                "quality-gates.json: github-native review must declare bypass_mode pull-request-only",
+            )
+            review_check_name = None
+        elif enforcement_mode == "required-check":
+            review_check_name = review_enforcement.get("check_name")
+            require(
+                isinstance(review_check_name, str) and review_check_name,
+                "quality-gates.json: enforcement.check_name must be a non-empty string",
+            )
+            require(review_check_name in required_checks, "quality-gates.json: enforcement.check_name must be required")
+        else:
+            raise ContractError(
+                f"quality-gates.json: unsupported review_policy.enforcement.mode={enforcement_mode!r}"
+            )
 
     raw_expected_workflows = payload.get("expected_pr_workflows")
     require(

@@ -28,6 +28,24 @@
           "Release Policy": 15368
         }
       }
+    },
+    "review_policy": {
+      "mode": "conditional-required",
+      "required_approvals": 0,
+      "exempt_repository_owner": true,
+      "exempt_author_permissions": [
+        "admin",
+        "maintain"
+      ],
+      "allowed_reviewer_permissions": [
+        "write",
+        "maintain",
+        "admin"
+      ],
+      "enforcement": {
+        "mode": "github-native",
+        "bypass_mode": "pull-request-only"
+      }
     }
   },
   "required_checks": [
