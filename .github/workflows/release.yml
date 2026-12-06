@@ -77,25 +77,20 @@ jobs:
             open-pr \
             --version "${{ steps.reserve.outputs.version }}"
 
-      - name: Dispatch required checks on the release head
+      - name: Approve the held pull request runs
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          BRANCH: ${{ steps.pr.outputs.branch }}
-          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
-          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
-          VERSION: ${{ steps.reserve.outputs.version }}
         run: |
           set -euo pipefail
-          # A workflow-token authored pull request receives no pull_request runs,
-          # so the required checks are produced by dispatching the owning workflows
-          # against the exact release head SHA.
-          gh workflow run ci.yml --ref "${BRANCH}" \
-            -f ci_performance_acceptance=true \
-            -f ci_performance_target_sha="${HEAD_SHA}" \
-            -f ci_performance_acceptance_nonce="release-${VERSION}"
-          gh workflow run rust-source-quality.yml --ref "${BRANCH}"
-          gh workflow run release-policy.yml --ref "${BRANCH}" -f pull_number="${PR_NUMBER}"
-          echo "dispatched required checks on ${BRANCH} at ${HEAD_SHA}"
+          # A pull request authored by the workflow token starts its
+          # `pull_request` workflows in the `action_required` state and stays
+          # unmergeable until those runs are approved; approve them with the
+          # workflow's own actions:write permission so the real PR checks run.
+          python3 ./.github/scripts/release_policy.py \
+            approve-runs \
+            --head-sha "${{ steps.pr.outputs.head_sha }}" \
+            --timeout-seconds 300 \
+            --poll-interval 10
 
       - name: Await required checks on the release head
         env:

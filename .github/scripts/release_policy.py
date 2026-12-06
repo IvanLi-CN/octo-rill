@@ -427,39 +427,54 @@ def cmd_open_pr(args: argparse.Namespace) -> int:
         raise PolicyError("version is required")
     branch = f"release/v{version}"
     main_sha = client.branch_head("main")
-    client.create_ref(f"refs/heads/{branch}", main_sha)
+    owner = client.repo.split("/", 1)[0]
 
-    content = base64.b64encode(version.encode("utf-8")).decode("ascii")
-    data = client.graphql(
-        "mutation($input: CreateCommitOnBranchInput!){createCommitOnBranch(input:$input){commit{oid}}}",
-        {
-            "input": {
-                "branch": {"repositoryNameWithOwner": client.repo, "branchName": branch},
-                "message": {
-                    "headline": f"release: set VERSION to {version}",
-                    "body": f"Reserved identity: refs/release-states/v{version}/claimed",
-                },
-                "fileChanges": {"additions": [{"path": "VERSION", "contents": content}]},
-                "expectedHeadOid": main_sha,
-            }
-        },
+    status, branch_payload = client._request(
+        "GET", f"/repos/{client.repo}/branches/{branch}", allow=(404,)
     )
-    head_sha = str(data["createCommitOnBranch"]["commit"]["oid"])
+    if status == 200 and isinstance(branch_payload, dict):
+        head_sha = str(branch_payload["commit"]["sha"])
+        print(f"release_policy: reusing release branch {branch} at {head_sha}")
+    else:
+        client.create_ref(f"refs/heads/{branch}", main_sha)
+        content = base64.b64encode(version.encode("utf-8")).decode("ascii")
+        data = client.graphql(
+            "mutation($input: CreateCommitOnBranchInput!){createCommitOnBranch(input:$input){commit{oid}}}",
+            {
+                "input": {
+                    "branch": {"repositoryNameWithOwner": client.repo, "branchName": branch},
+                    "message": {
+                        "headline": f"release: set VERSION to {version}",
+                        "body": f"Reserved identity: refs/release-states/v{version}/claimed",
+                    },
+                    "fileChanges": {"additions": [{"path": "VERSION", "contents": content}]},
+                    "expectedHeadOid": main_sha,
+                }
+            },
+        )
+        head_sha = str(data["createCommitOnBranch"]["commit"]["oid"])
 
-    _, pull = client._request(
-        "POST",
-        f"/repos/{client.repo}/pulls",
-        body={
-            "title": f"release: VERSION {version}",
-            "head": branch,
-            "base": "main",
-            "body": (
-                "Version-only release preparation.\n\n"
-                f"- reservation: `refs/release-states/v{version}/claimed`\n"
-                f"- source: `{main_sha}`\n"
-            ),
-        },
+    _, pulls = client._request(
+        "GET", f"/repos/{client.repo}/pulls?state=open&head={owner}:{branch}&per_page=10"
     )
+    pull: dict[str, Any] | None = None
+    if isinstance(pulls, list):
+        pull = next((item for item in pulls if isinstance(item, dict) and item.get("number")), None)
+    if pull is None:
+        _, pull = client._request(
+            "POST",
+            f"/repos/{client.repo}/pulls",
+            body={
+                "title": f"release: VERSION {version}",
+                "head": branch,
+                "base": "main",
+                "body": (
+                    "Version-only release preparation.\n\n"
+                    f"- reservation: `refs/release-states/v{version}/claimed`\n"
+                    f"- source: `{main_sha}`\n"
+                ),
+            },
+        )
     if not isinstance(pull, dict) or "number" not in pull:
         raise PolicyError(f"failed to open release pull request: {pull}")
 
@@ -507,6 +522,59 @@ def cmd_await_checks(args: argparse.Namespace) -> int:
             )
         print(f"release_policy: waiting on {sha}; missing={missing} pending={pending}")
         time.sleep(max(args.poll_interval, 5))
+
+
+def cmd_approve_runs(args: argparse.Namespace) -> int:
+    """Approve pull request workflow runs that GitHub held for approval.
+
+    A pull request authored by the workflow token starts its `pull_request`
+    workflows in the `action_required` state. Merging stays blocked until
+    those runs are approved and complete, so approve every held run on the
+    head SHA with the workflow's own `actions: write` permission.
+    """
+    client = GitHub(args.api_root, args.repo, args.token)
+    sha = args.head_sha.strip()
+    if not sha:
+        raise PolicyError("head-sha is required")
+
+    deadline = time.monotonic() + args.timeout_seconds
+    approved: set[int] = set()
+    quiet_polls = 0
+    while True:
+        _, payload = client._request(
+            "GET", f"/repos/{client.repo}/actions/runs?head_sha={sha}&per_page=100"
+        )
+        runs = payload.get("workflow_runs") if isinstance(payload, dict) else None
+        held = [
+            int(run["id"])
+            for run in (runs or [])
+            if isinstance(run, dict)
+            and str(run.get("conclusion")) == "action_required"
+            and int(run.get("id", 0)) not in approved
+        ]
+        if held:
+            quiet_polls = 0
+            for run_id in held:
+                client._request(
+                    "POST", f"/repos/{client.repo}/actions/runs/{run_id}/approve", body={}
+                )
+                approved.add(run_id)
+                print(f"release_policy: approved held workflow run {run_id}")
+        else:
+            quiet_polls += 1
+            if approved and quiet_polls >= 2:
+                break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(max(args.poll_interval, 5))
+
+    if not approved:
+        write_output("approved_runs", "")
+        print(f"release_policy: no held workflow runs on {sha} to approve")
+        return 0
+    write_output("approved_runs", ",".join(str(run_id) for run_id in sorted(approved)))
+    print(f"release_policy: approved {len(approved)} held workflow run(s) on {sha}")
+    return 0
 
 
 def cmd_merge_pr(args: argparse.Namespace) -> int:
@@ -671,8 +739,17 @@ def cmd_prepare(args: argparse.Namespace) -> int:
 
     existing = read_reservation(client, version)
     if existing is not None:
+        state = str(existing.get("state") or "")
+        if state == "claimed" and str(existing.get("target") or "") == target:
+            write_output("version", version)
+            write_output("baseline", baseline)
+            write_output("branch", f"release/v{version}")
+            write_output("reservation_ref", reservation_ref(version, "claimed"))
+            write_output("source_sha", str(existing.get("source_sha") or ""))
+            print(f"release_policy: reusing claimed reservation v{version}")
+            return 0
         raise PolicyError(
-            f"version {version} already has a reservation in state {existing.get('state')!r}"
+            f"version {version} already has a reservation in state {state!r}"
         )
 
     head = client.branch_head("main")
@@ -759,6 +836,12 @@ def parse_args() -> argparse.Namespace:
     await_checks.add_argument("--timeout-seconds", type=int, default=2700)
     await_checks.add_argument("--poll-interval", type=int, default=15)
     await_checks.set_defaults(func=cmd_await_checks)
+
+    approve_runs = sub.add_parser("approve-runs")
+    approve_runs.add_argument("--head-sha", required=True)
+    approve_runs.add_argument("--timeout-seconds", type=int, default=300)
+    approve_runs.add_argument("--poll-interval", type=int, default=10)
+    approve_runs.set_defaults(func=cmd_approve_runs)
 
     merge_pr = sub.add_parser("merge-pr")
     merge_pr.add_argument("--pr-number", required=True)

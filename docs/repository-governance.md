@@ -131,7 +131,7 @@ The dispatcher supplies exactly one input:
 - `release_target` (`patch`, `minor`, `major`, `X.Y.Z`, or `X.Y.Z-rc.N`) for a new release;
 - `recover_version` to retry an existing reservation identity.
 
-The workflow never reads pull request labels, PR counts, or merge order to choose a version. It resolves the target against the highest stable `vX.Y.Z` tag, writes a durable reservation under `refs/release-states/`, opens a `VERSION`-only pull request, explicitly dispatches the required checks for that exact head, merges it through the normal PR gate, builds and pushes one image, records the digest, creates the GitHub Release, and ends in the `released` state. Deployment is owner-attested and outside this workflow.
+The workflow never reads pull request labels, PR counts, or merge order to choose a version. It resolves the target against the highest stable `vX.Y.Z` tag, writes a durable reservation under `refs/release-states/`, opens a `VERSION`-only pull request, approves the held `pull_request` runs so the required checks execute for that exact head, merges it through the normal PR gate, builds and pushes one image, records the digest, creates the GitHub Release, and ends in the `released` state. Deployment is owner-attested and outside this workflow.
 
 ## Review policy
 
