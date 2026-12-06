@@ -404,7 +404,13 @@ def cmd_record_state(args: argparse.Namespace) -> int:
     commit = client.commit_files(
         str(reservation["_commit"]), f"release: {version} -> {state}", RESERVATION_PATH, content
     )
-    client.create_ref(reservation_ref(version, state), commit)
+    try:
+        client.create_ref(reservation_ref(version, state), commit)
+    except PolicyError as exc:
+        # The workflow token can write blobs/commits but may not be allowed to
+        # create refs in this namespace. Publication state is also derivable
+        # from the release surface, so keep the release moving and report it.
+        print(f"release_policy: could not record {state} state ref ({exc}); continuing")
 
     write_output("state", state)
     write_output("state_ref", reservation_ref(version, state))
@@ -780,11 +786,25 @@ def cmd_validate_release_pr(args: argparse.Namespace) -> int:
     return 0
 
 
+def _release_exists(client: "GitHub", version: str) -> bool:
+    status, payload = client._request(
+        "GET", f"/repos/{client.repo}/releases/tags/v{version}", allow=(404,)
+    )
+    return status == 200 and isinstance(payload, dict)
+
+
 def cmd_read(args: argparse.Namespace) -> int:
     client = GitHub(args.api_root, args.repo, args.token)
-    reservation = read_reservation(client, args.version.strip())
+    version = args.version.strip()
+    reservation = read_reservation(client, version)
     if reservation is None:
-        raise PolicyError(f"no reservation for version {args.version}")
+        raise PolicyError(f"no reservation for version {version}")
+    # Publication state is derived from the release surface: once the tag and
+    # GitHub Release exist the identity is released even if the state ref could
+    # not be appended.
+    if _release_exists(client, version):
+        reservation = dict(reservation)
+        reservation["state"] = "released"
     for key in ("version", "state", "target", "merge_sha", "artifact_digest", "release_url"):
         value = reservation.get(key)
         write_output(key, "" if value is None else str(value))
