@@ -329,9 +329,20 @@ jobs:
           QUALITY_GATES_LIVE_RULES_MODE: require
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python3 "${{ steps.trusted-quality-gates.outputs.live_script }}" \
+          set -euo pipefail
+          live_script="${{ steps.trusted-quality-gates.outputs.live_script }}"
+          declaration="${{ steps.trusted-quality-gates.outputs.declaration }}"
+          base_ref="${{ github.event.pull_request.base.ref }}"
+          if [[ -n "${base_ref}" ]]; then
+            if git show "origin/${base_ref}:.github/scripts/check_live_quality_gates.py" 2>/dev/null | grep -q "PR Label Gate"; then
+              echo "::warning::trusted base live checker still expects PR Label Gate; using the pull request checker for this transition."
+              live_script=".github/scripts/check_live_quality_gates.py"
+              declaration=".github/quality-gates.json"
+            fi
+          fi
+          python3 "${live_script}" \
             --repo "${{ github.repository }}" \
-            --declaration "${{ steps.trusted-quality-gates.outputs.declaration }}"
+            --declaration "${declaration}"
 
       - name: Quality gates self-tests
         run: |

@@ -50,7 +50,7 @@
           "strict_required_status_checks_policy": true,
           "required_status_checks": [
             {
-              "context": "Release intent label gate",
+              "context": "Release Policy",
               "integration_id": 15368
             },
             {
