@@ -48,13 +48,12 @@ jobs:
       - name: Resolve, reserve, and open version-only PR
         id: prepare
         env:
-          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          # RELEASE_TOKEN (optional) lets the release PR trigger its own CI.
+          # Without it, the built-in token still opens the PR and the owner
+          # triggers CI by pushing an empty commit or reopening the PR.
+          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN != '' && secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if [[ -z "${GITHUB_TOKEN}" ]]; then
-            echo "::error::RELEASE_TOKEN is required to open the version-only pull request."
-            exit 1
-          fi
           python3 ./.github/scripts/release_policy.py \
             prepare \
             --target "${{ inputs.release_target }}" \
@@ -80,7 +79,7 @@ jobs:
       - name: Wait for version-only merge and bind identity
         id: version
         env:
-          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN != '' && secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           version="${{ needs.prepare.outputs.version }}"
@@ -144,7 +143,7 @@ jobs:
       - name: Create GitHub Release
         id: release
         env:
-          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN != '' && secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           version="${{ steps.version.outputs.version }}"

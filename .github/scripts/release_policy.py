@@ -371,6 +371,13 @@ def cmd_record_state(args: argparse.Namespace) -> int:
     return 0
 
 
+def is_version_only_pr(changed_files: list[str], body: str) -> bool:
+    """A release PR changes only VERSION and declares its reservation."""
+    if changed_files != ["VERSION"]:
+        return False
+    return "refs/release-reservations/" in body
+
+
 def cmd_read(args: argparse.Namespace) -> int:
     client = GitHub(args.api_root, args.repo, args.token)
     reservation = read_reservation(client, args.version.strip())
@@ -394,10 +401,19 @@ def cmd_check_pr(args: argparse.Namespace) -> int:
     )
     files = payload or []
     changed = [str(item.get("filename")) for item in files]
-    if changed != ["VERSION"]:
-        raise PolicyError(f"version-only PR must change exactly VERSION, got {changed}")
 
+    # This check only governs version-only release PRs. Any other pull request
+    # passes trivially; product changes are governed by the other required checks.
+    pr_body = ""
     _, pull = client._request("GET", f"/repos/{client.repo}/pulls/{args.pr_number}")
+    pr_body = str(pull.get("body") or "")
+    if not is_version_only_pr(changed, pr_body):
+        print(
+            f"release_policy: PR #{args.pr_number} is not a version-only release PR; passing"
+        )
+        write_output("version_only", "false")
+        return 0
+
     head_sha = str(pull["head"]["sha"])
     content = client.read_file(head_sha, "VERSION")
     if content is None:
@@ -419,6 +435,7 @@ def cmd_check_pr(args: argparse.Namespace) -> int:
             "pull request base moved since reservation; rebase and re-run the policy check"
         )
 
+    write_output("version_only", "true")
     write_output("version", version)
     write_output("reservation_commit", str(reservation["_commit"]))
     print(f"release_policy: version-only PR #{args.pr_number} validated for v{version}")

@@ -54,9 +54,15 @@ except module.PolicyError:
 else:
     raise SystemExit("require_state accepted an unexpected state")
 
+# Version-only PR classification
+assert module.is_version_only_pr(["VERSION"], "reservation: refs/release-reservations/v2.96.2")
+assert not module.is_version_only_pr(["VERSION"], "no reservation mentioned")
+assert not module.is_version_only_pr(["src/main.rs"], "refs/release-reservations/v1.0.0")
+assert not module.is_version_only_pr(["VERSION", "Cargo.toml"], "refs/release-reservations/v1.0.0")
+
 # Version file is the only allowed PR change
 policy_text = policy_path.read_text()
-assert 'changed != ["VERSION"]' in policy_text, "policy must restrict version-only PRs to VERSION"
+assert "is_version_only_pr" in policy_text, "policy must classify version-only PRs"
 assert "refs/release-reservations/" in policy_text
 
 # Release workflow contract
