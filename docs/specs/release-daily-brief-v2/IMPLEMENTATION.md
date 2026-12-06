@@ -16,9 +16,9 @@
 
 日报生成不再依赖不可达的 `src/ai.rs`：V2 结构、canonical 校验、空态与润色规则在 `src/brief_content.rs`，两条引擎（legacy 与 PostgreSQL）共用同一实现；`src/ai.rs` 仍保留 SQLite 侧的快照写入与历史重算代码，其退役由 [sqlite-runtime-retirement](../sqlite-runtime-retirement/SPEC.md) 拥有。
 
-已知限制（已接受，尚未收敛）：
+实现口径：
 
-- `brief.refresh_content` 的候选扫描按 `updated_at` 最旧优先、单批最多 `REPAIR_BATCH × REPAIR_SCAN_FACTOR` 行，且不持游标：历史 backlog 会被排空，但排空之后新出现的"正文需要刷新"的快照只要不在最旧批次内就永远扫不到。收敛方式是加游标（参照 `migrations_pg/0024_polish_backfill_cursor.sql` 与 `PolishBackfillExecutor`）；`brief.history_recompute` 不受影响，其候选谓词本身会把已处理行移出集合。
+- `brief.refresh_content` 的候选扫描按 `created_at` 递增、单批最多 `REPAIR_BATCH × REPAIR_SCAN_FACTOR` 行，并以 `migrations_pg/0029_brief_refresh_cursor.sql` 的游标跨运行前进：一轮走到表尾后从头重开，被修复预算截断的一页只推进到本批已处理末行，不跳过未处理行。整轮耗时与候选表规模成正比（每次 lane 批 100 行候选、最多修复 25 条）。`created_at` 作游标键的原因是不会被原位刷新改变；`brief.history_recompute` 无游标，其候选谓词本身会把已处理行移出集合。
 - Release 的旧形态摘要变体（`smart`，payload 无 `reading`）已按 [ADR 0030](../../adr/0030-release-reading-v2-only.md) 退役：运行时不再写它（未终态的存量工作项在 admission 时置为 `superseded`），读侧不再回退到它。日报只按 V2 消费：原文未陈述变化的 Release 输出最简发布记录（无子要点、无处理标签），原文陈述了变化但结果无法消费时保留「阅读内容格式不兼容」。公告的 `smart` 是公告侧当前唯一产物，不随之退役。
 
 ## 文档更新（Docs to Update）
@@ -76,5 +76,6 @@ Web：
 ## 变更记录
 
 - 2026-12-07: Release 阅读内容只保留 V2（[ADR 0030](../../adr/0030-release-reading-v2-only.md)）：停止新增旧形态摘要变体、读侧不再回退，日报的“无有效变更信息”改由发布文本判据得出。
+- 2026-12-07: `brief.refresh_content` 改为游标扫描（`migrations_pg/0029_brief_refresh_cursor.sql`）：一轮走到表尾后从头重开，不再只覆盖最旧批次。
 - 2026-12-06: 日报生成迁入 PostgreSQL 原生引擎；内容合同抽到 `src/brief_content.rs` 双引擎共用；`## 获星与关注` 常驻并补空态；窗口/数据源/memberships/`generation_source` 词表与修复车道按 [ADR 0029](../../adr/0029-postgres-native-daily-brief.md) 收敛。
 - 2026-07-19: 日报 release 要点改为复用 `release_smart`，低信息 release 不再生成伪摘要，历史 brief refresh 继续原位修复。

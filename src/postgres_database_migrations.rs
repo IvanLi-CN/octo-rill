@@ -140,7 +140,7 @@ mod tests {
 
     #[test]
     fn postgres_migrator_has_an_independent_baseline() {
-        assert_eq!(MIGRATOR.iter().count(), 28);
+        assert_eq!(MIGRATOR.iter().count(), 29);
         assert_eq!(MIGRATOR.iter().next().expect("baseline").version, 1);
         let content = MIGRATOR
             .iter()
@@ -620,5 +620,22 @@ mod tests {
                 .sql
                 .contains("DROP INDEX IF EXISTS public.idx_briefs_user_window_unique")
         );
+    }
+
+    /// The refresh cursor is created forward-only with a seeded row, so applying
+    /// it to a database that already has it changes nothing.
+    #[test]
+    fn brief_refresh_cursor_migration_is_forward_only() {
+        let migration = MIGRATOR
+            .iter()
+            .find(|migration| migration.version == 29)
+            .expect("brief refresh cursor migration");
+        assert!(
+            migration
+                .sql
+                .contains("CREATE TABLE IF NOT EXISTS public.brief_refresh_cursor")
+        );
+        assert!(migration.sql.contains("ON CONFLICT (id) DO NOTHING"));
+        assert!(migration.sql.contains("last_created_at text"));
     }
 }

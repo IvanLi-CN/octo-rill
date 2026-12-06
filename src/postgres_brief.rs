@@ -158,6 +158,7 @@ struct StoredBriefRow {
     date: String,
     effective_time_zone: Option<String>,
     content_markdown: String,
+    created_at: String,
 }
 
 fn brief_id_for(user_id: &str, key_date: NaiveDate) -> String {
@@ -236,7 +237,7 @@ fn stored_window(stored: &StoredBriefRow) -> Option<DailyWindow> {
 
 async fn load_stored_brief(pool: &PgPool, brief_id: &str) -> Result<Option<StoredBriefRow>> {
     sqlx::query_as::<_, StoredBriefRow>(
-        "SELECT id, user_id, date, effective_time_zone, content_markdown FROM public.briefs WHERE id = $1",
+        "SELECT id, user_id, date, effective_time_zone, content_markdown, created_at::text AS created_at FROM public.briefs WHERE id = $1",
     )
     .bind(brief_id)
     .fetch_optional(pool)
@@ -907,10 +908,15 @@ async fn regenerate_stored(
     }
 }
 
-fn repair_candidates_query(predicate: &str) -> String {
+/// One page of the history recompute sweep.
+///
+/// Its candidate set shrinks as rows are processed, so ordering by `updated_at`
+/// is enough for progress and no cursor is needed.
+fn history_candidates_query(predicate: &str) -> String {
     format!(
         r#"
-        SELECT id, user_id, date, effective_time_zone, content_markdown
+        SELECT id, user_id, date, effective_time_zone, content_markdown,
+               created_at::text AS created_at
         FROM public.briefs
         WHERE {predicate}
         ORDER BY updated_at ASC, id ASC
@@ -919,8 +925,80 @@ fn repair_candidates_query(predicate: &str) -> String {
     )
 }
 
+/// One page of the refresh sweep, ordered by the cursor.
+///
+/// `created_at` is the progress key because it never changes: a repaired snapshot
+/// keeps it, so the work a page triggers cannot invalidate the cursor. The value
+/// and the comparison both go through text, so a migrated schema and an imported
+/// one whose brief timestamps are text behave the same.
+fn refresh_candidates_query(predicate: &str) -> String {
+    format!(
+        r#"
+        SELECT id, user_id, date, effective_time_zone, content_markdown,
+               created_at::text AS created_at
+        FROM public.briefs
+        WHERE {predicate}
+          AND pg_input_is_valid(created_at::text, 'timestamptz')
+          AND ($1::text IS NULL OR (created_at::text::timestamptz, id) > ($1::text::timestamptz, $2))
+        ORDER BY created_at::text::timestamptz ASC, id ASC
+        LIMIT $3
+        "#
+    )
+}
+
+async fn load_refresh_cursor(pool: &PgPool) -> Result<(Option<String>, String)> {
+    let row = sqlx::query_as::<_, (Option<String>, String)>(
+        "SELECT last_created_at, last_brief_id FROM public.brief_refresh_cursor WHERE id = 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .context("read PostgreSQL brief refresh cursor")?;
+    Ok(row.unwrap_or((None, String::new())))
+}
+
+async fn store_refresh_cursor(pool: &PgPool, cursor: Option<&(String, String)>) -> Result<()> {
+    let (created_at, brief_id) = match cursor {
+        Some((created_at, brief_id)) => (Some(created_at.as_str()), brief_id.as_str()),
+        None => (None, ""),
+    };
+    sqlx::query(
+        "INSERT INTO public.brief_refresh_cursor (id, last_created_at, last_brief_id, last_run_at, updated_at) VALUES (1, $1, $2, now(), now()) ON CONFLICT (id) DO UPDATE SET last_created_at = EXCLUDED.last_created_at, last_brief_id = EXCLUDED.last_brief_id, last_run_at = EXCLUDED.last_run_at, updated_at = EXCLUDED.updated_at",
+    )
+    .bind(created_at)
+    .bind(brief_id)
+    .execute(pool)
+    .await
+    .context("store PostgreSQL brief refresh cursor")?;
+    Ok(())
+}
+
+/// Cursor to store after one page.
+///
+/// `None` restarts the pass from the oldest row. The cursor only advances past
+/// rows this run finished with, so a page cut short by the repair budget leaves
+/// its remaining rows to the next run instead of skipping them.
+fn next_refresh_cursor(
+    examined: usize,
+    page_limit: i64,
+    stopped_at_batch: bool,
+    last_examined: Option<(String, String)>,
+) -> Option<(String, String)> {
+    if examined == 0 {
+        return None;
+    }
+    if stopped_at_batch || examined as i64 == page_limit {
+        return last_examined;
+    }
+    None
+}
+
 /// `brief.refresh_content`: regenerate stored snapshots whose body no longer
 /// satisfies the V2 content contract.
+///
+/// The candidate predicate cannot shrink as rows are examined — "needs refresh"
+/// is the Rust-side V2 canonical contract — so the lane walks the table behind a
+/// cursor instead of re-reading its oldest page every run. A pass that reaches the
+/// end of the table restarts from the oldest row on the next run.
 pub(crate) async fn refresh_content_batch(
     pool: &PgPool,
     defaults: &BriefDefaults,
@@ -929,32 +1007,41 @@ pub(crate) async fn refresh_content_batch(
     let predicate = format!(
         "generation_source NOT IN ('{LEGACY}', '{HISTORY_RECOMPUTE_FAILED}', '{CONTENT_REFRESH_FAILED}') AND content_markdown <> ''"
     );
-    let candidates = sqlx::query_as::<_, StoredBriefRow>(&repair_candidates_query(&predicate))
-        .bind(REPAIR_BATCH * REPAIR_SCAN_FACTOR)
+    let page_limit = REPAIR_BATCH * REPAIR_SCAN_FACTOR;
+    let (after_created_at, after_id) = load_refresh_cursor(pool).await?;
+    let candidates = sqlx::query_as::<_, StoredBriefRow>(&refresh_candidates_query(&predicate))
+        .bind(after_created_at.as_deref())
+        .bind(after_id.as_str())
+        .bind(page_limit)
         .fetch_all(pool)
         .await
         .context("load PostgreSQL brief refresh candidates")?;
+    let examined = candidates.len();
     let mut repaired = 0usize;
+    let mut last_examined: Option<(String, String)> = None;
+    let mut stopped_at_batch = false;
     for stored in candidates {
         if repaired as i64 >= REPAIR_BATCH {
+            stopped_at_batch = true;
             break;
         }
-        if !brief_content::brief_content_needs_refresh(&stored.content_markdown) {
-            continue;
-        }
-        if regenerate_stored(
-            pool,
-            defaults,
-            &stored,
-            CONTENT_REFRESH,
-            CONTENT_REFRESH_FAILED,
-            fallback_model,
-        )
-        .await?
+        if brief_content::brief_content_needs_refresh(&stored.content_markdown)
+            && regenerate_stored(
+                pool,
+                defaults,
+                &stored,
+                CONTENT_REFRESH,
+                CONTENT_REFRESH_FAILED,
+                fallback_model,
+            )
+            .await?
         {
             repaired += 1;
         }
+        last_examined = Some((stored.created_at.clone(), stored.id.clone()));
     }
+    let cursor = next_refresh_cursor(examined, page_limit, stopped_at_batch, last_examined);
+    store_refresh_cursor(pool, cursor.as_ref()).await?;
     Ok(repaired)
 }
 
@@ -968,7 +1055,7 @@ pub(crate) async fn recompute_history_batch(
     let predicate = format!(
         "(generation_source IN ('{LEGACY}', '{HISTORY_RECOMPUTE_FAILED}') OR window_start_utc IS NULL OR window_end_utc IS NULL OR effective_time_zone IS NULL OR effective_local_boundary IS NULL)"
     );
-    let candidates = sqlx::query_as::<_, StoredBriefRow>(&repair_candidates_query(&predicate))
+    let candidates = sqlx::query_as::<_, StoredBriefRow>(&history_candidates_query(&predicate))
         .bind(REPAIR_BATCH * REPAIR_SCAN_FACTOR)
         .fetch_all(pool)
         .await
@@ -1016,6 +1103,23 @@ mod tests {
             brief_id_for("user-a", key_date("2026-12-05")),
             "user-a:2026-12-05"
         );
+    }
+
+    #[test]
+    fn the_refresh_cursor_advances_only_past_finished_rows() {
+        let last = Some((
+            "2026-12-05 00:00:00+00".to_owned(),
+            "user-a:2026-12-05".to_owned(),
+        ));
+        // A pass that reached the end of the table starts over from the oldest
+        // row instead of remembering where it stopped.
+        assert!(next_refresh_cursor(0, 100, false, None).is_none());
+        assert!(next_refresh_cursor(30, 100, false, last.clone()).is_none());
+        // A full page, or a page cut short by the repair budget, resumes after
+        // the last row this run finished with.
+        assert_eq!(next_refresh_cursor(100, 100, false, last.clone()), last);
+        assert_eq!(next_refresh_cursor(30, 100, true, last.clone()), last);
+        assert!(next_refresh_cursor(30, 100, true, None).is_none());
     }
 
     #[test]
@@ -1467,6 +1571,13 @@ mod tests {
                 ordinal integer NOT NULL,
                 created_at timestamptz NOT NULL,
                 PRIMARY KEY (brief_id, release_id)
+            );
+            CREATE TABLE public.brief_refresh_cursor (
+                id bigint PRIMARY KEY CHECK (id = 1),
+                last_created_at text,
+                last_brief_id text NOT NULL DEFAULT '',
+                last_run_at timestamptz,
+                updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             CREATE TABLE public.content_result_projections (
                 id text,
