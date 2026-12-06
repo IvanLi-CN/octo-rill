@@ -622,6 +622,8 @@ pub(super) struct RealtimeTasksQuery {
     task_type: Option<String>,
     exclude_task_type: Option<String>,
     task_group: Option<String>,
+    /// Consumer group key, from the queue view's drill-down.
+    consumer_group: Option<String>,
     page: Option<i64>,
     page_size: Option<i64>,
 }
@@ -632,6 +634,7 @@ struct TaskFilters {
     task_type: String,
     exclude_task_type: String,
     task_group: String,
+    consumer_group: String,
 }
 
 #[derive(Debug, FromRow)]
@@ -738,6 +741,7 @@ pub(super) async fn realtime_tasks(
         task_type: query.task_type.unwrap_or_default(),
         exclude_task_type: query.exclude_task_type.unwrap_or_default(),
         task_group: query.task_group.unwrap_or_else(|| "all".to_owned()),
+        consumer_group: query.consumer_group.unwrap_or_default(),
     };
     match load_realtime_tasks(&state.runtime.pool, &filters, page_size, offset).await {
         Ok((items, total)) => Json(json!({
@@ -806,6 +810,15 @@ fn push_task_filters(query: &mut QueryBuilder<'_, Postgres>, filters: &TaskFilte
     }
     if let Some(task_types) = task_group_task_types(&filters.task_group) {
         push_in_list(query, " AND task_type IN ", task_types.into_iter());
+    }
+    if !filters.consumer_group.is_empty() && filters.consumer_group != "all" {
+        // An unknown group resolves to an empty list: fail closed rather than
+        // listing work the caller did not ask for.
+        let task_types = admin_job_groups::consumer_group_claim_types(&filters.consumer_group);
+        query
+            .push(" AND task_type = ANY(")
+            .push_bind(task_types)
+            .push(")");
     }
 }
 
@@ -2508,6 +2521,17 @@ async fn load_llm_event_batch(pool: &PgPool, cursor: &StreamCursor) -> Vec<LlmSt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn realtime_list_accepts_a_consumer_group_filter() {
+        let query: RealtimeTasksQuery = serde_json::from_value(json!({"consumer_group": "polish"}))
+            .expect("consumer group filter parses");
+        assert_eq!(query.consumer_group.as_deref(), Some("polish"));
+
+        let unfiltered: RealtimeTasksQuery =
+            serde_json::from_value(json!({})).expect("an unfiltered query parses");
+        assert!(unfiltered.consumer_group.is_none());
+    }
 
     #[test]
     fn queue_view_groups_job_rows_and_drops_ungrouped_types() {

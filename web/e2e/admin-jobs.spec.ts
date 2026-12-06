@@ -758,7 +758,53 @@ async function installAdminJobsMocks(
 				failed_24h: 1,
 				succeeded_24h: 3,
 				generated_at: "2026-03-01T00:00:00Z",
-				queues: [],
+				queues: [
+					{
+						key: "star",
+						label: "星标与账号采集",
+						concurrency: 1,
+						oldest_wait_seconds: 20,
+						failed_24h: 0,
+						sources: [
+							{
+								source: "job_tasks",
+								state: "ok",
+								awaiting_plan: null,
+								queued: 1,
+								running: 1,
+								awaiting_session: null,
+								blocked: null,
+							},
+						],
+					},
+					{
+						key: "polish",
+						label: "润色",
+						concurrency: 1,
+						oldest_wait_seconds: 90,
+						failed_24h: 1,
+						sources: [
+							{
+								source: "job_tasks",
+								state: "ok",
+								awaiting_plan: null,
+								queued: 1,
+								running: 0,
+								awaiting_session: null,
+								blocked: null,
+							},
+							{
+								source: "content_work_items",
+								state: "unavailable",
+								awaiting_plan: null,
+								queued: 0,
+								running: 0,
+								awaiting_session: null,
+								blocked: null,
+							},
+						],
+					},
+				],
 			});
 		}
 
@@ -1953,7 +1999,12 @@ test("admin can manage jobs center", async ({ page }) => {
 	await expect(
 		page.getByRole("navigation", { name: "管理员导航" }),
 	).toBeVisible();
-	await expect(page.getByRole("heading", { name: "任务总览" })).toBeVisible();
+	await expect(page.getByRole("heading", { name: "队列深度" })).toBeVisible();
+	await expect(
+		page.getByRole("button", { name: "润色 待派发 1" }),
+	).toBeVisible();
+	// A source the server cannot read is named, never summed as zero.
+	await expect(page.getByText("1 个来源不可用")).toBeVisible();
 	await expect(realtimeTab).toHaveAttribute("aria-selected", "true");
 	await expect(
 		page.getByRole("combobox", { name: "实时异步任务状态筛选" }),
@@ -2240,6 +2291,12 @@ test("admin can manage jobs center", async ({ page }) => {
 	await llmCallCardAgain.getByRole("button", { name: "详情" }).click();
 	await page.getByRole("button", { name: "关闭", exact: true }).click();
 	await expect(llmSheet).not.toBeVisible();
+
+	// The queue view drills into the job list with the consumer group applied.
+	await page.getByRole("button", { name: "润色 待派发 1" }).click();
+	await expect(page.getByText("消费组：润色")).toBeVisible();
+	await page.getByRole("button", { name: "清除消费组筛选" }).click();
+	await expect(page.getByText("消费组：润色")).toHaveCount(0);
 });
 
 test("admin task interval drafts validate only when saved", async ({

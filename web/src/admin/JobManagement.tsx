@@ -77,6 +77,10 @@ import {
 	parsePlanTaskResult,
 } from "./planTaskRenderers";
 import { Badge } from "@/components/ui/badge";
+import {
+	JobQueueOverview,
+	type QueueSegmentState,
+} from "@/admin/JobQueueOverview";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -2143,6 +2147,7 @@ export function JobManagement({
 	const [overviewLoading, setOverviewLoading] = useState(false);
 
 	const [statusFilter, setStatusFilter] = useState<RealtimeStatusFilter>("all");
+	const [consumerGroupFilter, setConsumerGroupFilter] = useState<string>("");
 	const [tasks, setTasks] = useState<AdminRealtimeTaskItem[]>([]);
 	const [taskTotal, setTaskTotal] = useState(0);
 	const [taskPage, setTaskPage] = useState(1);
@@ -2706,7 +2711,7 @@ export function JobManagement({
 
 	const loadRealtimeTasks = useCallback(
 		async (options?: LoadOptions) => {
-			const requestKey = `${statusFilter}:${taskPage}`;
+			const requestKey = `${statusFilter}:${consumerGroupFilter}:${taskPage}`;
 			if (
 				shouldReuseInitialListRequest(
 					tasksLoadedOnceRef.current,
@@ -2728,6 +2733,9 @@ export function JobManagement({
 				const params = new URLSearchParams();
 				params.set("status", statusFilter);
 				params.set("task_group", "realtime");
+				if (consumerGroupFilter) {
+					params.set("consumer_group", consumerGroupFilter);
+				}
 				params.set("page", String(taskPage));
 				params.set("page_size", String(TASK_PAGE_SIZE));
 				const res = await apiGetAdminRealtimeTasks(params);
@@ -2749,7 +2757,7 @@ export function JobManagement({
 				}
 			}
 		},
-		[statusFilter, taskPage],
+		[statusFilter, consumerGroupFilter, taskPage],
 	);
 
 	const loadPlanTasks = useCallback(async () => {
@@ -4173,6 +4181,38 @@ export function JobManagement({
 		[loadAll],
 	);
 
+	const onQueueDrilldown = useCallback(
+		(groupKey: string, segment: QueueSegmentState) => {
+			// Provider and configuration blocks live in the content work items, not
+			// in the job list: that segment opens the content tab with its own
+			// polish-status filter instead of an empty task filter.
+			if (segment === "blocked" && groupKey === "polish") {
+				navigateAdminJobsRoute({
+					primaryTab: "ai_records",
+					taskDrawerRoute: null,
+					drawerFromTab: null,
+					aiRecordFilters: {
+						...DEFAULT_AI_RECORD_ROUTE_FILTERS,
+						polishStatus: ["blocked_config", "deferred_provider"],
+					},
+				});
+				return;
+			}
+			if (segment !== "queued" && segment !== "running") {
+				return;
+			}
+			setConsumerGroupFilter(groupKey);
+			setStatusFilter(segment);
+			setTaskPage(1);
+			navigateAdminJobsRoute({
+				primaryTab: "realtime",
+				taskDrawerRoute: null,
+				drawerFromTab: null,
+			});
+		},
+		[navigateAdminJobsRoute],
+	);
+
 	const streamLabel =
 		streamStatus === "connected"
 			? "SSE 已连接"
@@ -4190,42 +4230,11 @@ export function JobManagement({
 
 	return (
 		<div className="space-y-4">
-			<Card className="border-0 bg-transparent shadow-none sm:border sm:bg-card sm:shadow-sm">
-				<CardHeader className="px-0 pb-3 sm:px-6 sm:pb-6">
-					<CardTitle>任务总览</CardTitle>
-				</CardHeader>
-				<CardContent
-					className="grid grid-cols-3 gap-2 px-4 pb-4 pt-0 sm:grid-cols-2 sm:gap-3 sm:px-6 sm:pb-6 lg:grid-cols-3"
-					data-testid="job-overview-metrics"
-				>
-					<div className="min-w-0 px-1 py-1 sm:rounded-lg sm:border sm:bg-card/70 sm:p-3">
-						<p className="truncate text-[10px] text-muted-foreground leading-tight sm:text-xs">
-							队列中
-						</p>
-						<p className="mt-0.5 truncate text-base font-semibold sm:mt-1 sm:text-xl">
-							{formatCount(overview?.queued)}
-						</p>
-					</div>
-					<div className="min-w-0 px-1 py-1 sm:rounded-lg sm:border sm:bg-card/70 sm:p-3">
-						<p className="truncate text-[10px] text-muted-foreground leading-tight sm:text-xs">
-							运行中
-						</p>
-						<p className="mt-0.5 truncate text-base font-semibold sm:mt-1 sm:text-xl">
-							{formatCount(overview?.running)}
-						</p>
-					</div>
-					<div className="min-w-0 px-1 py-1 sm:rounded-lg sm:border sm:bg-card/70 sm:p-3">
-						<p className="truncate text-[10px] text-muted-foreground leading-tight sm:text-xs">
-							<span className="sm:hidden">近24h成/败</span>
-							<span className="hidden sm:inline">近24h 成功 / 失败</span>
-						</p>
-						<p className="mt-0.5 truncate text-base font-semibold sm:mt-1 sm:text-xl">
-							{formatCount(overview?.succeeded_24h)} /{" "}
-							{formatCount(overview?.failed_24h)}
-						</p>
-					</div>
-				</CardContent>
-			</Card>
+			<JobQueueOverview
+				queues={overview?.queues ?? null}
+				loading={overviewLoading}
+				onDrilldown={onQueueDrilldown}
+			/>
 
 			<Tabs
 				value={tab}
@@ -4319,17 +4328,41 @@ export function JobManagement({
 						</CardHeader>
 						<CardContent className="space-y-4">
 							<div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-								<FilterSelect
-									value={statusFilter}
-									onValueChange={(nextValue) => {
-										setTaskPage(1);
-										setStatusFilter(nextValue);
-									}}
-									options={REALTIME_STATUS_FILTER_OPTIONS}
-									placeholder="状态筛选"
-									ariaLabel="实时异步任务状态筛选"
-									className="w-full sm:w-[220px]"
-								/>
+								<div className="flex flex-wrap items-center gap-2">
+									<FilterSelect
+										value={statusFilter}
+										onValueChange={(nextValue) => {
+											setTaskPage(1);
+											setStatusFilter(nextValue);
+										}}
+										options={REALTIME_STATUS_FILTER_OPTIONS}
+										placeholder="状态筛选"
+										ariaLabel="实时异步任务状态筛选"
+										className="w-full sm:w-[220px]"
+									/>
+									{consumerGroupFilter ? (
+										<Badge
+											variant="outline"
+											className="gap-1 border-sky-300 bg-sky-100/80 text-sky-900 dark:border-sky-500/60 dark:bg-sky-500/20 dark:text-sky-100"
+										>
+											消费组：
+											{overview?.queues?.find(
+												(queue) => queue.key === consumerGroupFilter,
+											)?.label ?? consumerGroupFilter}
+											<button
+												type="button"
+												aria-label="清除消费组筛选"
+												className="text-sky-900/70 hover:text-sky-900 dark:text-sky-100/70 dark:hover:text-sky-100"
+												onClick={() => {
+													setConsumerGroupFilter("");
+													setTaskPage(1);
+												}}
+											>
+												×
+											</button>
+										</Badge>
+									) : null}
+								</div>
 								<span className="text-muted-foreground text-xs">
 									共 {formatCount(taskTotal)} 个任务 · 当前用户 #{currentUserId}
 								</span>
