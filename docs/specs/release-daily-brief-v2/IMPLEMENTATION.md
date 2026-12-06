@@ -19,7 +19,7 @@
 已知限制（已接受，尚未收敛）：
 
 - `brief.refresh_content` 的候选扫描按 `updated_at` 最旧优先、单批最多 `REPAIR_BATCH × REPAIR_SCAN_FACTOR` 行，且不持游标：历史 backlog 会被排空，但排空之后新出现的"正文需要刷新"的快照只要不在最旧批次内就永远扫不到。收敛方式是加游标（参照 `migrations_pg/0024_polish_backfill_cursor.sql` 与 `PolishBackfillExecutor`）；`brief.history_recompute` 不受影响，其候选谓词本身会把已处理行移出集合。
-- 旧形态润色结果（`smart`，payload 无 `reading`）仍在被新增：`admit_release_polish` 对每条 Release 都投 `smart`，仅当原文陈述变化时才追加受众变体。日报按 V2-only 消费它：原文未陈述变化的 Release 输出最简发布记录（无子要点、无处理标签），原文陈述了变化但结果无法消费时保留「阅读内容格式不兼容」。是否让无变化的 Release 也返回结构化 `outcome = "insufficient"`（从而使 `smart` 可进入退役评估）是内容管道的契约决定，本主题未裁定。
+- Release 的旧形态摘要变体（`smart`，payload 无 `reading`）已按 [ADR 0030](../../adr/0030-release-reading-v2-only.md) 退役：运行时不再写它（未终态的存量工作项在 admission 时置为 `superseded`），读侧不再回退到它。日报只按 V2 消费：原文未陈述变化的 Release 输出最简发布记录（无子要点、无处理标签），原文陈述了变化但结果无法消费时保留「阅读内容格式不兼容」。公告的 `smart` 是公告侧当前唯一产物，不随之退役。
 
 ## 文档更新（Docs to Update）
 
@@ -51,6 +51,7 @@ None
 - [x] M6: 日报 release 要点复用 `release_smart` 的 valuable / compare fallback 语义，低信息 release 不再补伪摘要。
 - [x] M7: related links 改为裸 GitHub URL canonical contract；共享 Markdown 覆盖 compare、编码 ref、行号片段、自定义标题与长外链。
 - [x] M8: 日报生成迁入 PostgreSQL 原生引擎（`src/postgres_brief.rs`）：窗口、真实数据源（`repo_releases` + `user_release_visible_repos`）、smart 投影复用、社交章节与空态、memberships 同事务写入；`brief.refresh_content` / `brief.history_recompute` 成为 PG 执行器与调度 lane；整篇润色接入 `brief_polishing` 全局 pipeline；`generation_source` 词表单点化并由迁移 CHECK 约束。
+- [x] M9: Release 阅读内容收敛为 V2-only（[ADR 0030](../../adr/0030-release-reading-v2-only.md)）：admission 不再投旧形态摘要变体并回收未终态的存量工作，受众变体集合不再回退到它；“无有效变更信息”由发布文本的同一判据得出，不再挂处理标签。
 
 ## 验证结果
 
@@ -74,5 +75,6 @@ Web：
 
 ## 变更记录
 
+- 2026-12-07: Release 阅读内容只保留 V2（[ADR 0030](../../adr/0030-release-reading-v2-only.md)）：停止新增旧形态摘要变体、读侧不再回退，日报的“无有效变更信息”改由发布文本判据得出。
 - 2026-12-06: 日报生成迁入 PostgreSQL 原生引擎；内容合同抽到 `src/brief_content.rs` 双引擎共用；`## 获星与关注` 常驻并补空态；窗口/数据源/memberships/`generation_source` 词表与修复车道按 [ADR 0029](../../adr/0029-postgres-native-daily-brief.md) 收敛。
 - 2026-07-19: 日报 release 要点改为复用 `release_smart`，低信息 release 不再生成伪摘要，历史 brief refresh 继续原位修复。

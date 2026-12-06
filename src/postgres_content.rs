@@ -89,12 +89,12 @@ const POLISH_PIPELINES: [&str; 2] = ["polishing", BRIEF_POLISH_PIPELINE];
 /// for, so a cold repository cannot create an unbounded provider burst.
 ///
 /// This bounds *Releases*, not work items. A Release that states a change is
-/// admitted with its whole variant set (`smart` plus both reading audiences),
-/// so counting inserted rows would let ~8 Releases exhaust the budget and starve
-/// every later Release in the batch of its reading variants. Such a truncated
-/// Release cannot catch up on a later sync either: its existing `smart` row does
-/// not block the missing variants, but every later sync applies the same cap
-/// again. See `admit_release_polish` for the residual gap this leaves.
+/// admitted with its whole reading variant set, so counting inserted rows would
+/// let ~12 Releases exhaust the budget and starve every later Release in the
+/// batch of its reading variants. Such a truncated Release cannot catch up on a
+/// later sync either: its existing variant row does not block the missing ones,
+/// but every later sync applies the same cap again. See `admit_release_polish`
+/// for the residual gap this leaves.
 pub(crate) const POLISH_ADMISSION_CAP: usize = 25;
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -2270,6 +2270,16 @@ pub(crate) async fn admit_release_polish(
     // past the cap would otherwise be re-examined on every sync.
     let mut admitted = 0usize;
     let mut considered = 0usize;
+    // The legacy single-summary variant is retired: no new work for it may be
+    // produced, so work that is still queued for it is retired before the batch
+    // runs and the worker cannot mint another summary projection.
+    let retire_ids: Vec<String> = release_ids.iter().map(i64::to_string).collect();
+    sqlx::query(
+        "UPDATE public.content_work_items SET status = 'superseded', failure_class = NULL, next_retry_at = NULL, retry_expires_at = NULL, retry_after_at = NULL, finished_at = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = now() WHERE canonical_resource_type = 'release' AND canonical_resource_id = ANY($1) AND pipeline = 'polishing' AND variant = 'smart' AND status IN ('queued', 'running', 'deferred_provider', 'blocked_config')",
+    )
+    .bind(&retire_ids)
+    .execute(pool)
+    .await?;
     for release_id in release_ids {
         if considered >= POLISH_ADMISSION_CAP {
             break;
@@ -2277,7 +2287,10 @@ pub(crate) async fn admit_release_polish(
         let Some(source) = load_release_polish_source(pool, *release_id).await? else {
             continue;
         };
-        let mut variants: Vec<&str> = vec!["smart"];
+        // The reading variants are the whole contract: one work item per reading
+        // audience for a source that states a change, and none for a source that
+        // does not.
+        let mut variants: Vec<&str> = Vec::new();
         if source.actionable {
             variants.push(translations::RELEASE_READING_PUBLIC_VARIANT);
             variants.push(translations::RELEASE_READING_AUTHORIZED_VARIANT);
@@ -2702,10 +2715,7 @@ mod tests {
             .await?;
 
             let admitted = admit_release_polish(&pool, &[42], "m1", false).await?;
-            assert_eq!(
-                admitted, 3,
-                "smart plus the two audience reading variants are admitted"
-            );
+            assert_eq!(admitted, 2, "both reading variants are admitted");
             let admitted_again = admit_release_polish(&pool, &[42], "m1", false).await?;
             assert_eq!(admitted_again, 0, "an active work item is not re-admitted");
 
@@ -2715,41 +2725,42 @@ mod tests {
                 api_key: "test-key".to_owned(),
             };
             let http = Client::new();
-            let claim = claim_next(&pool, "m1")
-                .await?
-                .expect("queued polishing work is claimable");
-            assert_eq!(claim.work.pipeline, "polishing");
-            assert_eq!(claim.work.variant, "smart");
-            execute(&pool, &http, &ai, &claim).await?;
-            // The audience reading variants are admitted beside the legacy
-            // contract and run through the same worker: public first, then
-            // authorized.
-            let public_claim = claim_next(&pool, "m1")
-                .await?
-                .expect("public reading work is claimable");
-            assert_eq!(public_claim.work.pipeline, "polishing");
+            // Both reading variants run through the same worker. Their claim
+            // order is not part of the contract, so the set is collected first.
+            let mut claimed = Vec::new();
+            for _ in 0..2 {
+                let claim = claim_next(&pool, "m1")
+                    .await?
+                    .expect("reading work is claimable");
+                assert_eq!(claim.work.pipeline, "polishing");
+                execute(&pool, &http, &ai, &claim).await?;
+                claimed.push(claim);
+            }
+            let mut claimed_variants: Vec<String> = claimed
+                .iter()
+                .map(|claim| claim.work.variant.clone())
+                .collect();
+            claimed_variants.sort();
             assert_eq!(
-                public_claim.work.variant,
-                translations::RELEASE_READING_PUBLIC_VARIANT
+                claimed_variants,
+                vec![
+                    translations::RELEASE_READING_AUTHORIZED_VARIANT.to_owned(),
+                    translations::RELEASE_READING_PUBLIC_VARIANT.to_owned(),
+                ]
             );
-            execute(&pool, &http, &ai, &public_claim).await?;
-            let authorized_claim = claim_next(&pool, "m1")
-                .await?
-                .expect("authorized reading work is claimable");
-            assert_eq!(
-                authorized_claim.work.variant,
-                translations::RELEASE_READING_AUTHORIZED_VARIANT
-            );
-            execute(&pool, &http, &ai, &authorized_claim).await?;
-            for published in [&public_claim, &authorized_claim] {
+            for claim in &claimed {
                 let published_status: String = sqlx::query_scalar(
                     "SELECT status FROM public.content_work_items WHERE id = $1",
                 )
-                .bind(&published.work.id)
+                .bind(&claim.work.id)
                 .fetch_one(&pool)
                 .await?;
                 assert_eq!(published_status, "ready");
             }
+            let claim = claimed
+                .iter()
+                .find(|claim| claim.work.variant == translations::RELEASE_READING_PUBLIC_VARIANT)
+                .expect("the public reading variant is claimed");
 
             let (status, attempt_count): (String, i32) = sqlx::query_as(
                 "SELECT status, attempt_count FROM public.content_work_items WHERE id = $1",
@@ -2761,13 +2772,13 @@ mod tests {
             assert_eq!(attempt_count, 1);
 
             let payload: String = sqlx::query_scalar(
-                "SELECT payload_json FROM public.content_current_result_projections p JOIN public.content_work_identities i ON i.id = p.identity_id WHERE i.variant = 'smart'",
+                "SELECT payload_json FROM public.content_current_result_projections p JOIN public.content_work_identities i ON i.id = p.identity_id WHERE i.variant = $1",
             )
+            .bind(translations::RELEASE_READING_PUBLIC_VARIANT)
             .fetch_one(&pool)
             .await?;
             let payload: Value = serde_json::from_str(&payload)?;
-            assert_eq!(payload["title_zh"], json!("é¡¹ç›® v1 å‘å¸ƒ"));
-            assert_eq!(payload["summary_md"], json!("- æ–°å¢žäº†å¹¶å‘Œå¤„ç†"));
+            assert_eq!(payload["reading"]["outcome"], json!("changes"));
 
             let events: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM public.content_attempt_events WHERE work_item_id = $1",
@@ -2829,7 +2840,7 @@ mod tests {
             .await?;
             let admitted_text = admit_release_polish(&pool, &[46], "m1", false).await?;
             assert_eq!(
-                admitted_text, 3,
+                admitted_text, 2,
                 "admission tolerates the imported bigint cache_hit column for every variant"
             );
             sqlx::query(
@@ -3917,7 +3928,7 @@ mod tests {
         release_id: i64,
     ) -> anyhow::Result<Vec<String>> {
         let mut variants: Vec<String> = sqlx::query_scalar(
-            "SELECT variant FROM public.content_work_items WHERE canonical_resource_type = 'release' AND canonical_resource_id = $1 AND pipeline = 'polishing' ORDER BY variant",
+            "SELECT variant FROM public.content_work_items WHERE canonical_resource_type = 'release' AND canonical_resource_id = $1 AND pipeline = 'polishing' AND status NOT IN ('cancelled', 'superseded') ORDER BY variant",
         )
         .bind(release_id.to_string())
         .fetch_all(pool)
@@ -3943,18 +3954,18 @@ mod tests {
             let admitted = admit_release_polish(&pool, &ids, "m1", false).await?;
             assert_eq!(
                 admitted,
-                POLISH_ADMISSION_CAP * 3,
-                "the cap bounds Releases, so the full considered batch inserts three variants each"
+                POLISH_ADMISSION_CAP * 2,
+                "the cap bounds Releases, so the full considered batch inserts both reading variants each"
             );
 
-            // Considered Releases each have all three variants; the rest have
+            // Considered Releases each have both variants; the rest have
             // nothing. A variant-counting cap would leave the last considered
             // Release with a partial set instead.
             for id in ids.iter().take(POLISH_ADMISSION_CAP) {
                 let variants = polished_variants(&pool, *id).await?;
                 assert_eq!(
                     variants,
-                    vec!["smart", "smart_authorized", "smart_public"],
+                    vec!["smart_authorized", "smart_public"],
                     "considered Release {id} must keep its whole variant set"
                 );
             }
@@ -3980,11 +3991,11 @@ mod tests {
         result
     }
 
-    /// An existing `smart` row must not block the audience variants: admission
-    /// is per variant, and a truncated Release has to be able to catch up.
+    /// An outstanding legacy summary must not block the reading variants, and
+    /// the retirement must leave it superseded rather than extend it.
     #[tokio::test]
     #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
-    async fn polish_admits_audience_variants_when_smart_already_exists() -> anyhow::Result<()> {
+    async fn polish_retires_legacy_summary_and_admits_reading_variants() -> anyhow::Result<()> {
         let (admin, pool, database, _) = create_admission_database().await?;
         let result = async {
             insert_changed_release(&pool, 9_100, "v1").await?;
@@ -4034,18 +4045,21 @@ mod tests {
             assert_eq!(inserted, 1, "the truncated Release starts with smart only");
             assert_eq!(polished_variants(&pool, 9_100).await?, vec!["smart"]);
 
-            // The next sync must fill in the missing audiences. `smart` itself
-            // contributes zero, so the return value counts only the new rows.
+            // The next sync must admit the reading variants and retire the
+            // summary, which contributes zero to the insert count.
             let admitted = admit_release_polish(&pool, &[9_100], "m1", false).await?;
-            assert_eq!(
-                admitted, 2,
-                "an existing smart row must not block the audience variants"
-            );
+            assert_eq!(admitted, 2, "both reading variants are admitted");
             assert_eq!(
                 polished_variants(&pool, 9_100).await?,
-                vec!["smart", "smart_authorized", "smart_public"],
-                "the truncated Release catches up to its full variant set"
+                vec!["smart_authorized", "smart_public"],
+                "the reading variants replace the retired summary"
             );
+            let retired: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.content_work_items WHERE canonical_resource_type = 'release' AND canonical_resource_id = '9100' AND pipeline = 'polishing' AND variant = 'smart' AND status = 'superseded'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(retired, 1, "the outstanding summary is retired, not extended");
             Ok::<_, anyhow::Error>(())
         }
         .await;

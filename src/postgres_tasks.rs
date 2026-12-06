@@ -2661,6 +2661,8 @@ mod tests {
 
     /// A Release stored with a stated change, plus the `smart`-only polishing
     /// work an older admission left behind.
+    /// A Release left with a queued pre-retirement summary and no reading
+    /// variant, the backlog shape the sweep exists to repair.
     async fn seed_smart_only_release(pool: &PgPool, release_id: i64) -> anyhow::Result<()> {
         sqlx::query(
             "INSERT INTO public.repo_releases (release_id, repo_id, html_url, tag_name, name, body, updated_at) VALUES ($1, 7, $2, $3, $4, $5, '2026-11-24T00:00:00Z')",
@@ -2673,7 +2675,7 @@ mod tests {
         .execute(pool)
         .await?;
         sqlx::query(
-            "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, created_at, updated_at) VALUES ($1, 'release', $2, 'polishing', 'smart', 'zh-CN', 'seeded', 'content-processing.v1', 'postgres-default', '{}', 'seeded', 'ready', 1, now()::text, now()::text)",
+            "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, created_at, updated_at) VALUES ($1, 'release', $2, 'polishing', 'smart', 'zh-CN', 'seeded', 'content-processing.v1', 'postgres-default', '{}', 'seeded', 'queued', 0, now()::text, now()::text)",
         )
         .bind(format!("smart-{release_id}"))
         .bind(release_id.to_string())
@@ -2684,6 +2686,8 @@ mod tests {
 
     /// A Release whose published text states no change: admission offers it only
     /// `smart`, so it stays eligible for the sweep forever.
+    /// A Release left with a queued pre-retirement summary and no reading
+    /// variant, the backlog shape the sweep exists to repair.
     async fn seed_smart_only_release_without_stated_change(
         pool: &PgPool,
         release_id: i64,
@@ -2698,7 +2702,7 @@ mod tests {
         .execute(pool)
         .await?;
         sqlx::query(
-            "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, created_at, updated_at) VALUES ($1, 'release', $2, 'polishing', 'smart', 'zh-CN', 'seeded', 'content-processing.v1', 'postgres-default', '{}', 'seeded', 'ready', 1, now()::text, now()::text)",
+            "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, created_at, updated_at) VALUES ($1, 'release', $2, 'polishing', 'smart', 'zh-CN', 'seeded', 'content-processing.v1', 'postgres-default', '{}', 'seeded', 'queued', 0, now()::text, now()::text)",
         )
         .bind(format!("smart-{release_id}"))
         .bind(release_id.to_string())
@@ -2709,7 +2713,7 @@ mod tests {
 
     async fn polish_variants_for(pool: &PgPool, release_id: i64) -> anyhow::Result<Vec<String>> {
         let mut variants: Vec<String> = sqlx::query_scalar(
-            "SELECT variant FROM public.content_work_items WHERE canonical_resource_type = 'release' AND canonical_resource_id = $1 AND pipeline = 'polishing'",
+            "SELECT variant FROM public.content_work_items WHERE canonical_resource_type = 'release' AND canonical_resource_id = $1 AND pipeline = 'polishing' AND status NOT IN ('cancelled', 'superseded')",
         )
         .bind(release_id.to_string())
         .fetch_all(pool)
@@ -2766,16 +2770,22 @@ mod tests {
             assert_eq!(
                 summary["admitted"],
                 json!(6),
-                "two new variants per Release"
+                "both reading variants per Release"
             );
             assert_eq!(summary["complete"], json!(true));
             for release_id in [101_i64, 102, 103] {
                 assert_eq!(
                     polish_variants_for(&pool, release_id).await?,
-                    vec!["smart", "smart_authorized", "smart_public"],
-                    "Release {release_id} must gain both audience variants"
+                    vec!["smart_authorized", "smart_public"],
+                    "Release {release_id} must gain both reading variants"
                 );
             }
+            let retired: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.content_work_items WHERE canonical_resource_type = 'release' AND pipeline = 'polishing' AND variant = 'smart' AND status = 'superseded'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(retired, 3, "the legacy summary work is retired, not extended");
 
             // Second run: nothing left to do, and it says so.
             let repeat: Value = serde_json::from_str(&executor.execute(&backfill_task()).await?)?;
@@ -2821,9 +2831,10 @@ mod tests {
             let ids: Vec<i64> = (0..total).map(|index| 200 + index as i64).collect();
             for release_id in &ids {
                 // The stored text states no change, so admission legitimately
-                // leaves this Release with `smart` only and it stays a candidate.
-                // This is the shape that exercises the cursor: a shrinking
-                // candidate set would hide a missing cursor.
+                // leaves this Release with no reading variant at all: its legacy
+                // summary is retired and it stays a candidate. This is the shape
+                // that exercises the cursor: a shrinking candidate set would
+                // hide a missing cursor.
                 seed_smart_only_release_without_stated_change(&pool, *release_id).await?;
             }
 

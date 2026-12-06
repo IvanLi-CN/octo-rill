@@ -418,24 +418,23 @@ fn summary_state_from_projection(
 
 /// Content state of one Release, resolved from the projection and the text.
 ///
-/// The admission rule offers no reading work for a Release whose published text
-/// states no change, so the retained `smart` summary is its only artifact. The
-/// answer the content contract asks for on that Release is "no valuable change"
-/// — the compact release record without bullets — and not a processing label.
-/// A stored result that carries a `reading` object but cannot be parsed keeps
-/// its real processing fact.
+/// Reading work is admitted only for a Release whose published text states a
+/// change, so a Release that states none has no reading result at all. The
+/// answer the content contract asks for on it is "no valuable change" — the
+/// compact release record without bullets — and not a processing label. A Release
+/// whose text does state a change keeps the real state of its result.
 fn summary_state_for(
     release: &BriefReleaseRow,
-    state: &postgres_content_overlay::PolishingState,
+    state: Option<&postgres_content_overlay::PolishingState>,
 ) -> BriefReleaseSummaryState {
-    let mapped = summary_state_from_projection(Some(state));
-    if matches!(mapped, BriefReleaseSummaryState::Incompatible)
-        && state.payload.get("reading").is_none()
-        && !postgres_content::published_release_states_a_change(
-            release.title(),
-            &release.normalized_body(),
-        )
-    {
+    let mapped = summary_state_from_projection(state);
+    if matches!(
+        mapped,
+        BriefReleaseSummaryState::Unavailable | BriefReleaseSummaryState::Incompatible
+    ) && !postgres_content::published_release_states_a_change(
+        release.title(),
+        &release.normalized_body(),
+    ) {
         return BriefReleaseSummaryState::NoValue;
     }
     mapped
@@ -563,7 +562,7 @@ async fn load_summary_states(
         let mut summary = None;
         for variant in variants.get(&release.repo_id).copied().unwrap_or(&[]) {
             if let Some(state) = ready_state(release.release_id, variant) {
-                summary = Some(summary_state_for(release, state));
+                summary = Some(summary_state_for(release, Some(state)));
                 break;
             }
             let pending = pending_hashes
@@ -576,7 +575,7 @@ async fn load_summary_states(
                     ))
                 });
             if let Some(state) = pending {
-                summary = Some(summary_state_for(release, state));
+                summary = Some(summary_state_for(release, Some(state)));
                 break;
             }
         }
@@ -587,7 +586,9 @@ async fn load_summary_states(
             {
                 BriefReleaseSummaryState::Pending
             } else {
-                BriefReleaseSummaryState::Unavailable
+                // Nothing is stored for this Release at all; the published text
+                // decides whether that means "handled, no change" or "not ready".
+                summary_state_for(release, None)
             }
         });
         summary_states.insert(release.release_id, state);
