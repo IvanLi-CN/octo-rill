@@ -12,7 +12,6 @@ mod ai;
 mod api;
 #[allow(dead_code)]
 mod api_keys;
-#[allow(dead_code)]
 mod brief_content;
 #[allow(dead_code)]
 mod briefs;

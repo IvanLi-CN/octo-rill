@@ -712,7 +712,6 @@ pub(crate) fn preserves_release_detail_presence(source: &str, candidate: &str) -
         })
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn brief_content_needs_refresh(markdown: &str) -> bool {
     let trimmed = markdown.trim();
     let stripped = strip_outer_markdown_fence(markdown);
