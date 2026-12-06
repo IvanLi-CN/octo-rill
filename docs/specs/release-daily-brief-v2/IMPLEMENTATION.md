@@ -16,6 +16,11 @@
 
 日报生成不再依赖不可达的 `src/ai.rs`：V2 结构、canonical 校验、空态与润色规则在 `src/brief_content.rs`，两条引擎（legacy 与 PostgreSQL）共用同一实现；`src/ai.rs` 仍保留 SQLite 侧的快照写入与历史重算代码，其退役由 [sqlite-runtime-retirement](../sqlite-runtime-retirement/SPEC.md) 拥有。
 
+已知限制（已接受，尚未收敛）：
+
+- `brief.refresh_content` 的候选扫描按 `updated_at` 最旧优先、单批最多 `REPAIR_BATCH × REPAIR_SCAN_FACTOR` 行，且不持游标：历史 backlog 会被排空，但排空之后新出现的"正文需要刷新"的快照只要不在最旧批次内就永远扫不到。收敛方式是加游标（参照 `migrations_pg/0024_polish_backfill_cursor.sql` 与 `PolishBackfillExecutor`）；`brief.history_recompute` 不受影响，其候选谓词本身会把已处理行移出集合。
+- 旧形态润色结果（`smart`，payload 无 `reading`）仍在被新增：`admit_release_polish` 对每条 Release 都投 `smart`，仅当原文陈述变化时才追加受众变体。日报按 V2-only 消费它：原文未陈述变化的 Release 输出最简发布记录（无子要点、无处理标签），原文陈述了变化但结果无法消费时保留「阅读内容格式不兼容」。是否让无变化的 Release 也返回结构化 `outcome = "insufficient"`（从而使 `smart` 可进入退役评估）是内容管道的契约决定，本主题未裁定。
+
 ## 文档更新（Docs to Update）
 
 - `docs/product.md`: 日报内容结构改为 `项目更新 + 获星与关注`
