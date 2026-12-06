@@ -45,12 +45,9 @@ jobs:
           ref: main
           fetch-depth: 1
 
-      - name: Resolve, reserve, and open version-only PR
+      - name: Reserve the release version
         id: prepare
         env:
-          # No extra credential. GITHUB_TOKEN opens the release PR; GitHub does
-          # not run pull_request workflows for such PRs, so this workflow
-          # validates and merges it itself.
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
@@ -59,14 +56,29 @@ jobs:
             --target "${{ inputs.release_target }}" \
             --owner "${{ github.actor }}"
 
+      - name: Report the required owner action
+        run: |
+          set -euo pipefail
+          {
+            echo "### Release reserved"
+            echo ""
+            echo "- version: \`${{ steps.prepare.outputs.version }}\`"
+            echo "- reservation: \`${{ steps.prepare.outputs.reservation_ref }}\`"
+            echo "- source SHA: \`${{ steps.prepare.outputs.source_sha }}\`"
+            echo ""
+            echo "Next: create a pull request that only adds \`VERSION\` with the value"
+            echo "\`${{ steps.prepare.outputs.version }}\`, then re-dispatch this workflow"
+            echo "with \`recover_version=${{ steps.prepare.outputs.version }}\` after it merges."
+          } >> "$GITHUB_STEP_SUMMARY"
+
   publish:
     name: Publish release
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    needs: [prepare]
+    if: ${{ inputs.recover_version != '' }}
     outputs:
-      version: ${{ steps.version.outputs.version }}
-      merge_sha: ${{ steps.version.outputs.merge_sha }}
+      version: ${{ steps.identity.outputs.version }}
+      merge_sha: ${{ steps.identity.outputs.merge_sha }}
       digest: ${{ steps.image.outputs.digest }}
       release_url: ${{ steps.release.outputs.url }}
     steps:
@@ -76,43 +88,44 @@ jobs:
           ref: main
           fetch-depth: 0
 
-      - name: Validate the version-only pull request
+      - name: Bind the merged release identity
+        id: identity
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          version="${{ inputs.recover_version }}"
+          main_sha="$(git rev-parse HEAD)"
+
           python3 ./.github/scripts/release_policy.py \
-            validate-release-pr \
-            --version "${{ needs.prepare.outputs.version }}" \
-            --pr-number "${{ needs.prepare.outputs.pr_number }}"
+            read --version "${version}" >/dev/null
 
-      - name: Merge the version-only pull request and bind identity
-        id: version
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          version="${{ needs.prepare.outputs.version }}"
-          pr_number="${{ needs.prepare.outputs.pr_number }}"
-
-          gh pr merge "$pr_number" --merge --delete-branch
-          merge_sha="$(gh pr view "$pr_number" --json mergeCommit --jq .mergeCommit.oid)"
-          if [[ -z "${merge_sha}" || "${merge_sha}" == "null" ]]; then
-            echo "::error::release PR #$pr_number did not merge"
+          state="$(python3 ./.github/scripts/release_policy.py read --version "${version}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])')"
+          merge_sha="$(git log -1 --format=%H -- VERSION)"
+          cat VERSION | tr -d '[:space:]' | grep -Fxq "${version}" || {
+            echo "::error::main VERSION does not equal ${version}"
+            exit 1
+          }
+          if [[ "${main_sha}" != "${merge_sha}" ]]; then
+            echo "::error::main HEAD ${main_sha} is not the merge that set VERSION (${merge_sha})"
             exit 1
           fi
 
-          git fetch --no-tags origin main >/dev/null 2>&1
-          if [[ "$(git rev-parse origin/main)" != "${merge_sha}" ]]; then
-            echo "::error::main moved past the release merge; refusing to publish."
-            exit 1
-          fi
+          case "${state}" in
+            claimed)
+              python3 ./.github/scripts/release_policy.py \
+                record-state --version "${version}" --state bound --merge-sha "${merge_sha}"
+              ;;
+            bound)
+              ;;
+            *)
+              echo "::error::reservation for ${version} is in state ${state}, not claimed or bound"
+              exit 1
+              ;;
+          esac
 
-          python3 ./.github/scripts/release_policy.py \
-            record-state --version "$version" --state bound --merge-sha "$merge_sha"
-
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "merge_sha=$merge_sha" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "merge_sha=${merge_sha}" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
@@ -124,7 +137,7 @@ jobs:
         id: image
         run: |
           set -euo pipefail
-          version="${{ steps.version.outputs.version }}"
+          version="${{ steps.identity.outputs.version }}"
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           docker buildx build \
@@ -145,8 +158,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          version="${{ steps.version.outputs.version }}"
-          merge_sha="${{ steps.version.outputs.merge_sha }}"
+          version="${{ steps.identity.outputs.version }}"
+          merge_sha="${{ steps.identity.outputs.merge_sha }}"
           digest="${{ steps.image.outputs.digest }}"
           prerelease_flag=""
           case "$version" in
