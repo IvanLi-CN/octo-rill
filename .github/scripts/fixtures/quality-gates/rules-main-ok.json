@@ -80,10 +80,6 @@
             {
               "context": "Build (Release)",
               "integration_id": 15368
-            },
-            {
-              "context": "Review Policy Gate",
-              "integration_id": 15368
             }
           ]
         }

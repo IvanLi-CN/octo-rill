@@ -54,19 +54,6 @@ grep -q "strict_required_status_checks_policy" "$fixtures_dir/.status-check-poli
 grep -q "required_status_check integrations drift" "$fixtures_dir/.status-check-policy-drift.log"
 rm -f "$fixtures_dir/.status-check-policy-drift.log"
 
-if python3 "$script" \
-  --mode require \
-  --repo IvanLi-CN/octo-rill \
-  --declaration "$declaration" \
-  --rules-file "$fixtures_dir/rules-main-review-policy-legacy-source.json" \
-  --branch main >/dev/null 2>"$fixtures_dir/.legacy-source.log"; then
-  echo "expected legacy review-policy source fixture to fail" >&2
-  exit 1
-fi
-
-grep -q "Review Policy Gate: expected one of" "$fixtures_dir/.legacy-source.log"
-rm -f "$fixtures_dir/.legacy-source.log"
-
 bypass_rules="$fixtures_dir/.rules-main-bypass-actors.json"
 python3 - <<'PY' "$fixtures_dir/rules-main-ok.json" "$bypass_rules"
 import json
