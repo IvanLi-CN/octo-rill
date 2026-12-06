@@ -36,7 +36,6 @@ use crate::{
     postgres_content,
     postgres_content_overlay::{self, OverlayState, PolishingStateKey},
     translation_types::ReleaseReadingResult,
-    translations::{RELEASE_READING_AUTHORIZED_VARIANT, RELEASE_READING_PUBLIC_VARIANT},
 };
 
 /// Generation sources this engine writes. The vocabulary is defined once in
@@ -54,7 +53,12 @@ const REPAIR_BATCH: i64 = 25;
 /// A repair batch scans a bounded candidate page before filtering in Rust.
 const REPAIR_SCAN_FACTOR: i64 = 4;
 const RELEASE_LIMIT: i64 = 300;
-const SCHEDULED_API_SOURCE: &str = "api.briefs.generate";
+
+/// Task source the HTTP handler writes for an explicit user request.
+///
+/// It is the only signal that separates a manual brief from a scheduled one, so
+/// the producer and this engine share the constant instead of the literal.
+pub(crate) const API_GENERATE_TASK_SOURCE: &str = "api.briefs.generate";
 
 /// Defaults resolved from the configuration at startup.
 #[derive(Debug, Clone)]
@@ -389,14 +393,11 @@ fn summary_state_from_projection(
     }
 }
 
-/// Resolve the reading variant the brief owner may read for one repository.
-fn audience_variant(audience: postgres_content_overlay::ReleaseAudience) -> &'static str {
-    match audience {
-        postgres_content_overlay::ReleaseAudience::Public => RELEASE_READING_PUBLIC_VARIANT,
-        postgres_content_overlay::ReleaseAudience::Authorized => RELEASE_READING_AUTHORIZED_VARIANT,
-    }
-}
-
+/// Resolve the reading state of every Release in one window.
+///
+/// Each Release is read through the same ordered audience variant set the feed
+/// and the release detail use, so an authorized brief owner keeps the retained
+/// `smart` fallback instead of being told a projection that exists is missing.
 async fn load_summary_states(
     pool: &PgPool,
     user_id: &str,
@@ -408,25 +409,30 @@ async fn load_summary_states(
     }
     let overlay = OverlayState::load(pool).await;
 
-    // One audience lookup per repository, not per release.
-    let mut audiences = HashMap::<i64, &'static str>::new();
+    // One audience lookup per repository, not per release. The variant set comes
+    // from the reading contract instead of being re-derived here.
+    let mut variants = HashMap::<i64, &'static [&'static str]>::new();
     for repo_id in releases
         .iter()
         .map(|release| release.repo_id)
-        .collect::<std::collections::HashSet<_>>()
+        .collect::<HashSet<_>>()
     {
         let audience = postgres_content_overlay::release_audience(pool, user_id, repo_id)
             .await
             .with_context(|| format!("resolve release audience for repo {repo_id}"))?;
-        audiences.insert(repo_id, audience_variant(audience));
+        variants.insert(repo_id, audience.polishing_variants());
     }
 
     let specs = releases
         .iter()
         .filter_map(|release| {
-            audiences
+            variants
                 .get(&release.repo_id)
-                .map(|variant| (release.release_id, (*variant).to_owned()))
+                .map(|set| (release.release_id, *set))
+        })
+        .flat_map(|(release_id, set)| {
+            set.iter()
+                .map(move |variant| (release_id, (*variant).to_owned()))
         })
         .collect::<Vec<_>>();
     let hashes = postgres_content::load_release_smart_requests(pool, &specs)
@@ -444,33 +450,45 @@ async fn load_summary_states(
         postgres_content_overlay::read_polishing_states(pool, overlay, "release", &state_specs)
             .await
             .context("read Release reading states for brief")?;
+    let ready_state =
+        |release_id: i64, variant: &str| -> Option<&postgres_content_overlay::PolishingState> {
+            let hash = hashes.get(&(release_id, variant.to_owned()))?;
+            states.get(&(release_id.to_string(), variant.to_owned(), hash.clone()))
+        };
 
-    // Submit missing work for the Releases whose identity has no work item yet.
-    // A submission is reported as pending for this run; the next run consumes
-    // the ready projection.
+    // Only a Release whose whole variant set answers with nothing is asked for
+    // work, and then only for its primary variant: a retained older variant is
+    // content this reading contract cannot consume, not a request for a provider
+    // call. A submission is reported as pending for this run; the next run
+    // consumes the ready projection.
     let mut pending_hashes = HashMap::<(i64, String), String>::new();
     let mut admitted = 0usize;
-    for (release_id, variant) in &specs {
-        let key = (*release_id, variant.clone());
-        let Some(source_hash) = hashes.get(&key) else {
+    for release in releases {
+        let Some(set) = variants.get(&release.repo_id) else {
             continue;
         };
-        if states.contains_key(&(release_id.to_string(), variant.clone(), source_hash.clone())) {
+        if set
+            .iter()
+            .any(|variant| ready_state(release.release_id, variant).is_some())
+        {
             continue;
         }
         if admitted >= SMART_ADMISSION_CAP {
             continue;
         }
+        let Some(primary) = set.first() else {
+            continue;
+        };
         if let Some(admitted_hash) = postgres_content::admit_release_smart_request(
             pool,
-            *release_id,
-            variant,
+            release.release_id,
+            primary,
             fallback_model,
         )
         .await
-        .with_context(|| format!("admit Release reading work for {release_id}"))?
+        .with_context(|| format!("admit Release reading work for {}", release.release_id))?
         {
-            pending_hashes.insert(key, admitted_hash);
+            pending_hashes.insert((release.release_id, (*primary).to_owned()), admitted_hash);
             admitted += 1;
         }
     }
@@ -493,33 +511,38 @@ async fn load_summary_states(
     }
 
     let mut summary_states = HashMap::new();
-    for (release_id, variant) in &specs {
-        let mut state = hashes
-            .get(&(*release_id, variant.clone()))
-            .and_then(|hash| {
-                states
-                    .get(&(release_id.to_string(), variant.clone(), hash.clone()))
-                    .cloned()
-            })
-            .map(|state| summary_state_from_projection(Some(&state)));
-        if state.is_none() {
-            state = pending_hashes
-                .get(&(*release_id, variant.clone()))
-                .and_then(|hash| {
-                    pending_states
-                        .get(&(release_id.to_string(), variant.clone(), hash.clone()))
-                        .cloned()
-                        .map(|state| summary_state_from_projection(Some(&state)))
-                });
-        }
-        let state = match state {
-            Some(state) => state,
-            None if pending_hashes.contains_key(&(*release_id, variant.clone())) => {
-                BriefReleaseSummaryState::Pending
+    for release in releases {
+        let mut summary = None;
+        for variant in variants.get(&release.repo_id).copied().unwrap_or(&[]) {
+            if let Some(state) = ready_state(release.release_id, variant) {
+                summary = Some(summary_state_from_projection(Some(state)));
+                break;
             }
-            None => BriefReleaseSummaryState::Unavailable,
-        };
-        summary_states.insert(*release_id, state);
+            let pending = pending_hashes
+                .get(&(release.release_id, (*variant).to_owned()))
+                .and_then(|hash| {
+                    pending_states.get(&(
+                        release.release_id.to_string(),
+                        (*variant).to_owned(),
+                        hash.clone(),
+                    ))
+                });
+            if let Some(state) = pending {
+                summary = Some(summary_state_from_projection(Some(state)));
+                break;
+            }
+        }
+        let state = summary.unwrap_or_else(|| {
+            if pending_hashes
+                .keys()
+                .any(|(release_id, _)| *release_id == release.release_id)
+            {
+                BriefReleaseSummaryState::Pending
+            } else {
+                BriefReleaseSummaryState::Unavailable
+            }
+        });
+        summary_states.insert(release.release_id, state);
     }
     Ok(summary_states)
 }
@@ -755,7 +778,7 @@ pub(crate) async fn generate_from_task(
     fallback_model: &str,
 ) -> Result<BriefOutcome> {
     let (window_source, window) = resolve_window(pool, defaults, user_id, task.payload).await?;
-    let generation_source = if task.source == SCHEDULED_API_SOURCE {
+    let generation_source = if task.source == API_GENERATE_TASK_SOURCE {
         MANUAL
     } else {
         SCHEDULED
@@ -1104,6 +1127,98 @@ mod tests {
             .await?;
             assert_eq!(created_after, created_at);
 
+            // The scheduler payload is the engine's input contract: seed the due
+            // hour slot, enqueue through the real lane, then feed the enqueued
+            // payload straight back in.
+            sqlx::query(
+                "INSERT INTO public.daily_brief_hour_slots (hour_utc, enabled, updated_at) VALUES (22, 1, '2026-12-05T00:00:00Z')",
+            )
+            .execute(&pool)
+            .await?;
+            let lane_now =
+                chrono::DateTime::parse_from_rfc3339("2026-12-05T22:30:00Z")?.with_timezone(&Utc);
+            let lane_defaults = crate::postgres_scheduler::SchedulerDefaults {
+                time_zone: "UTC".to_owned(),
+                local_time: NaiveTime::from_hms_opt(6, 0, 0).expect("06:00 is valid"),
+            };
+            assert_eq!(
+                crate::postgres_scheduler::enqueue_daily_brief_slot_if_due(
+                    &pool,
+                    &lane_defaults,
+                    lane_now,
+                )
+                .await?
+                .len(),
+                1,
+                "the due local hour enqueues exactly one daily slot"
+            );
+            assert!(
+                crate::postgres_scheduler::enqueue_daily_brief_slot_if_due(
+                    &pool,
+                    &lane_defaults,
+                    lane_now,
+                )
+                .await?
+                .is_empty(),
+                "a claimed hour slot is not dispatched twice"
+            );
+            let enqueued: Value = serde_json::from_str(
+                &sqlx::query_scalar::<_, String>(
+                    "SELECT payload_json FROM public.job_tasks WHERE task_type = 'brief.daily_slot'",
+                )
+                .fetch_one(&pool)
+                .await?,
+            )?;
+            assert_eq!(enqueued["key_date"], json!("2026-12-05"));
+            assert_eq!(enqueued["time_zone"], json!("Asia/Shanghai"));
+            assert_eq!(
+                enqueued["window_start_utc"],
+                json!("2026-12-04T16:00:00+00:00")
+            );
+            let from_lane = generate_from_task(
+                &pool,
+                BriefTask {
+                    source: "scheduler",
+                    payload: &enqueued,
+                },
+                &defaults(),
+                "user-brief",
+                "",
+            )
+            .await?;
+            assert_eq!(from_lane.key_date, "2026-12-05");
+            assert_eq!(from_lane.brief_id, outcome.brief_id);
+
+            // No social activity in the window still emits the section with its
+            // empty state; the brief never silently drops a required chapter.
+            sqlx::query("DELETE FROM public.social_activity_events")
+                .execute(&pool)
+                .await?;
+            let quiet = generate_from_task(
+                &pool,
+                BriefTask {
+                    source: "scheduler",
+                    payload: &payload,
+                },
+                &defaults(),
+                "user-brief",
+                "",
+            )
+            .await?;
+            assert_eq!(quiet.social_events, 0);
+            let quiet_markdown: String =
+                sqlx::query_scalar("SELECT content_markdown FROM public.briefs WHERE id = $1")
+                    .bind(&quiet.brief_id)
+                    .fetch_one(&pool)
+                    .await?;
+            assert!(
+                quiet_markdown.contains(&format!(
+                    "## 获星与关注\n\n{}\n",
+                    brief_content::EMPTY_SOCIAL_ACTIVITY
+                )),
+                "an empty window still emits the social section: {quiet_markdown}"
+            );
+
             // A legacy-format body in the same window is repaired in place.
             sqlx::query(
                 "UPDATE public.briefs SET content_markdown = '## 项目更新\n', generation_source = $2 WHERE id = $1",
@@ -1179,7 +1294,36 @@ mod tests {
             CREATE TABLE public.admin_runtime_settings (
                 id bigint PRIMARY KEY,
                 daily_brief_schedule_local_time text NOT NULL DEFAULT '06:00',
-                llm_models_json text NOT NULL DEFAULT ''
+                llm_models_json text NOT NULL DEFAULT '',
+                sync_auto_fetch_interval_minutes bigint,
+                sync_auto_fetch_effective_at text,
+                star_sync_delta_interval_minutes bigint,
+                retry_recent_failures_interval_minutes bigint,
+                webhook_push_audit_interval_days bigint
+            );
+            CREATE TABLE public.daily_brief_hour_slots (
+                hour_utc bigint PRIMARY KEY CHECK (hour_utc >= 0 AND hour_utc <= 23),
+                enabled bigint NOT NULL DEFAULT 1,
+                last_dispatch_at text,
+                updated_at text NOT NULL
+            );
+            CREATE TABLE public.job_tasks (
+                id text PRIMARY KEY,
+                task_type text NOT NULL,
+                status text NOT NULL,
+                source text NOT NULL,
+                requested_by text,
+                payload_json text NOT NULL,
+                cancel_requested bigint NOT NULL DEFAULT 0,
+                created_at timestamptz NOT NULL,
+                updated_at timestamptz NOT NULL
+            );
+            CREATE TABLE public.job_task_events (
+                id text PRIMARY KEY,
+                task_id text NOT NULL REFERENCES public.job_tasks(id) ON DELETE CASCADE,
+                event_type text NOT NULL,
+                payload_json text NOT NULL,
+                created_at timestamptz NOT NULL
             );
             CREATE TABLE public.repo_releases (
                 id text PRIMARY KEY,

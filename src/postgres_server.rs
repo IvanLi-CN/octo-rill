@@ -2801,9 +2801,10 @@ async fn generate_brief(
     let now = Utc::now();
     let payload = json!({"user_id": user_id});
     match sqlx::query(
-        "INSERT INTO public.job_tasks (id, task_type, status, source, requested_by, payload_json, created_at, updated_at) VALUES ($1, 'brief.generate', 'queued', 'api.briefs.generate', $2, $3, $4, $4)",
+        "INSERT INTO public.job_tasks (id, task_type, status, source, requested_by, payload_json, created_at, updated_at) VALUES ($1, 'brief.generate', 'queued', $2, $3, $4, $5, $5)",
     )
     .bind(&task_id)
+    .bind(crate::postgres_brief::API_GENERATE_TASK_SOURCE)
     .bind(&user_id)
     .bind(payload.to_string())
     .bind(now)
