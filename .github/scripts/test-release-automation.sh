@@ -45,7 +45,8 @@ assert module.EXPLICIT_PRERELEASE_RE.match("2.96.2-rc.1")
 assert not module.EXPLICIT_PRERELEASE_RE.match("2.96.2-rc.0")
 
 # Reservation ref naming and state machine
-assert module.reservation_ref("2.96.2") == "refs/release-reservations/v2.96.2"
+assert module.reservation_ref("2.96.2") == "refs/release-states/v2.96.2/claimed"
+assert module.reservation_ref("2.96.2", "bound") == "refs/release-states/v2.96.2/bound"
 assert module.STATES == ("claimed", "bound", "released", "deployed", "abandoned")
 try:
     module.require_state({"state": "bound"}, ("claimed",), "test")
@@ -55,15 +56,17 @@ else:
     raise SystemExit("require_state accepted an unexpected state")
 
 # Version-only PR classification
-assert module.is_version_only_pr(["VERSION"], "reservation: refs/release-reservations/v2.96.2")
+assert module.is_version_only_pr(["VERSION"], "reservation: refs/release-states/v2.96.2")
 assert not module.is_version_only_pr(["VERSION"], "no reservation mentioned")
-assert not module.is_version_only_pr(["src/main.rs"], "refs/release-reservations/v1.0.0")
-assert not module.is_version_only_pr(["VERSION", "Cargo.toml"], "refs/release-reservations/v1.0.0")
+assert not module.is_version_only_pr(["src/main.rs"], "refs/release-states/v1.0.0")
+assert not module.is_version_only_pr(["VERSION", "Cargo.toml"], "refs/release-states/v1.0.0")
 
 # Version file is the only allowed PR change
 policy_text = policy_path.read_text()
 assert "is_version_only_pr" in policy_text, "policy must classify version-only PRs"
-assert "refs/release-reservations/" in policy_text
+assert "refs/release-states/" in policy_text
+# state refs are append-only: never patch an existing ref
+assert "update_ref" not in policy_text, "state refs must never be patched"
 
 # Release workflow contract
 text = release_path.read_text()

@@ -157,7 +157,7 @@ jobs:
             "" \
             "- canonical_version: \`${version}\`" \
             "- merge_sha: \`${merge_sha}\`" \
-            "- reservation: \`refs/release-reservations/v${version}\`" \
+            "- reservation: \`refs/release-states/v${version}/<state>\`" \
             "- image: \`ghcr.io/${GITHUB_REPOSITORY,,}@${digest}\`")"
           url="$(gh release create "v${version}" \
             --target "$merge_sha" \

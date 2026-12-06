@@ -3,7 +3,11 @@
   "policy": "manual-version-release-delivery",
   "target": {
     "field": "release_target",
-    "symbolic": ["patch", "minor", "major"],
+    "symbolic": [
+      "patch",
+      "minor",
+      "major"
+    ],
     "explicit_stable": "semver",
     "explicit_prerelease": "semver-rc",
     "prerelease_pattern": "^\\d+\\.\\d+\\.\\d+-rc\\.[1-9]\\d*$",
@@ -18,12 +22,20 @@
     "fallback": "none"
   },
   "reservation": {
-    "ref_prefix": "refs/release-reservations/",
+    "ref_prefix": "refs/release-states/",
     "format": "json",
     "atomic": "create_ref",
     "allow_update": false,
     "allow_delete": false,
-    "states": ["claimed", "bound", "released", "deployed", "abandoned"]
+    "states": [
+      "claimed",
+      "bound",
+      "released",
+      "deployed",
+      "abandoned"
+    ],
+    "ref_shape": "refs/release-states/v<version>/<state>",
+    "append_only": true
   },
   "version_file": "VERSION",
   "release_pr": {
@@ -49,7 +61,10 @@
     "policy": "semver-change-governance",
     "enforcement": "informational",
     "target_gate": false,
-    "record_location": ["pr_description", "reservation"]
+    "record_location": [
+      "pr_description",
+      "reservation"
+    ]
   },
   "notification": {
     "workflow": "IvanLi-CN/oidrune/.github/workflows/notify.yml",
