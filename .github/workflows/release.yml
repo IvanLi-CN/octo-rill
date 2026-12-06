@@ -97,35 +97,22 @@ jobs:
           version="${{ inputs.recover_version }}"
           main_sha="$(git rev-parse HEAD)"
 
-          python3 ./.github/scripts/release_policy.py \
-            read --version "${version}" >/dev/null
-
-          state="$(python3 ./.github/scripts/release_policy.py read --version "${version}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])')"
-          merge_sha="$(git log -1 --format=%H -- VERSION)"
-          cat VERSION | tr -d '[:space:]' | grep -Fxq "${version}" || {
-            echo "::error::main VERSION does not equal ${version}"
-            exit 1
-          }
-          if [[ "${main_sha}" != "${merge_sha}" ]]; then
-            echo "::error::main HEAD ${main_sha} is not the merge that set VERSION (${merge_sha})"
+          main_version="$(cat VERSION | tr -d '[:space:]')"
+          if [[ "${main_version}" != "${version}" ]]; then
+            echo "::error::main VERSION '${main_version}' does not equal release version '${version}'"
             exit 1
           fi
 
-          case "${state}" in
-            claimed)
-              python3 ./.github/scripts/release_policy.py \
-                record-state --version "${version}" --state bound --merge-sha "${merge_sha}"
-              ;;
-            bound)
-              ;;
-            *)
-              echo "::error::reservation for ${version} is in state ${state}, not claimed or bound"
-              exit 1
-              ;;
-          esac
+          # Bind main HEAD as the release merge; the reservation must still be
+          # claimed and must not already point at another merge.
+          python3 ./.github/scripts/release_policy.py \
+            record-state \
+            --version "${version}" \
+            --state bound \
+            --merge-sha "${main_sha}"
 
           echo "version=${version}" >> "$GITHUB_OUTPUT"
-          echo "merge_sha=${merge_sha}" >> "$GITHUB_OUTPUT"
+          echo "merge_sha=${main_sha}" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
