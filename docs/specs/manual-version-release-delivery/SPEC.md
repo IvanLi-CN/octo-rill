@@ -117,7 +117,7 @@ reservation ref 是 append-only：更新与删除必须被规则禁止；保护�
 3. workflow 用 `GITHUB_TOKEN` 创建 `release/v<version>` 分支与 PR。
    - commit 通过 `createCommitOnBranch` 生成 GitHub 签名提交，满足 required signatures。
    - 不引入任何额外 secret、PAT 或 GitHub App。
-   - `GITHUB_TOKEN` 创建的 PR 不触发 `pull_request` workflow（GitHub 硬限制）；因此 workflow 对 PR head **显式 dispatch** 其 required checks（`ci.yml`、`rust-source-quality.yml`、`release-policy.yml`），等它们在同一个 SHA 上真实跑完并通过后，再用 workflow token 合并。
+   - `GITHUB_TOKEN` 创建的 PR 会触发 `pull_request` 运行，但 GitHub 把它们挂成 `action_required`；因此 workflow 用自身的 `actions: write` **批准**这些挂起的运行，等它们在同一个 SHA 上真实跑完并通过后，再用 workflow token 合并。
    - required checks 只接受真实完成的结果；不伪造、不隐藏失败。
 4. PR 只包含 `VERSION` 变更；body 包含 reservation ID、target、canonical version 与 compatibility 摘要。
 5. 启用受保护的 auto-merge；required checks 通过后合并。
@@ -274,7 +274,7 @@ PR required checks：
 - 门禁所有者对 ruleset 变更的明确授权。
 - `Actions permissions` 的 `Allow GitHub Actions to create and approve pull requests` 开启：workflow 需要写 `GITHUB_TOKEN` 以创建 reservation ref。
 - 不要求任何额外 secret、PAT 或 GitHub App。
-- workflow 用 `GITHUB_TOKEN` 自动创建发版 PR，并对 PR head 显式 dispatch required checks；不依赖 workflow 版 review gate。
+- workflow 用 `GITHUB_TOKEN` 自动创建发版 PR，并批准 GitHub 挂起的 `pull_request` 运行以产生 required checks；不依赖 workflow 版 review gate。
 - 创建与保护 `refs/release-states/*` 的权限。
 - 部署 attestation 的授权提交者（由 owner 指定，若采用该阶段）。
 - SemVer governance 的 review/批准者。
