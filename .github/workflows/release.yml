@@ -143,17 +143,20 @@ jobs:
             echo "- pull request: ${{ steps.pr.outputs.pr_url }}"
             echo "- merge SHA: \`${{ steps.merge.outputs.merge_sha }}\`"
             echo ""
-            echo "Next: dispatch this workflow with \`recover_version=${{ steps.reserve.outputs.version }}\` to publish."
+            echo "Publishing continues automatically in the publish job."
           } >> "$GITHUB_STEP_SUMMARY"
 
   publish:
     name: Publish release
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    needs: [prepare]
     permissions:
       contents: write
       packages: write
-    if: ${{ inputs.recover_version != '' }}
+    if: ${{ always() && (inputs.recover_version != '' || needs.prepare.result == 'success') }}
+    env:
+      RELEASE_VERSION: ${{ inputs.recover_version != '' && inputs.recover_version || needs.prepare.outputs.version }}
     outputs:
       version: ${{ steps.identity.outputs.version }}
       merge_sha: ${{ steps.identity.outputs.merge_sha }}
@@ -172,7 +175,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          version="${{ inputs.recover_version }}"
+          version="${RELEASE_VERSION}"
           main_sha="$(git rev-parse HEAD)"
 
           main_version="$(cat VERSION | tr -d '[:space:]')"
