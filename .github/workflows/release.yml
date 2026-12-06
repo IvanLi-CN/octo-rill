@@ -77,43 +77,26 @@ jobs:
             open-pr \
             --version "${{ steps.reserve.outputs.version }}"
 
-      - name: Approve the held pull request runs
+      - name: Finalize the release pull request
+        id: merge
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           # A pull request authored by the workflow token starts its
           # `pull_request` workflows in the `action_required` state and stays
-          # unmergeable until those runs are approved; approve them with the
-          # workflow's own actions:write permission so the real PR checks run.
+          # unmergeable until those runs are approved. Approve them with the
+          # workflow's own actions:write permission, wait for the real required
+          # checks, sync the branch when it is behind the protected base, then
+          # merge.
           python3 ./.github/scripts/release_policy.py \
-            approve-runs \
-            --head-sha "${{ steps.pr.outputs.head_sha }}" \
-            --timeout-seconds 300 \
-            --poll-interval 10
-
-      - name: Await required checks on the release head
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          python3 ./.github/scripts/release_policy.py \
-            await-checks \
-            --head-sha "${{ steps.pr.outputs.head_sha }}" \
+            finalize-pr \
+            --pr-number "${{ steps.pr.outputs.pr_number }}" \
             --checks "${REQUIRED_CHECKS}" \
             --timeout-seconds 2400 \
-            --poll-interval 15
-
-      - name: Merge the release pull request
-        id: merge
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          python3 ./.github/scripts/release_policy.py \
-            merge-pr \
-            --pr-number "${{ steps.pr.outputs.pr_number }}" \
-            --head-sha "${{ steps.pr.outputs.head_sha }}"
+            --approve-timeout-seconds 300 \
+            --poll-interval 15 \
+            --max-rounds 3
 
       - name: Record bound release identity
         env:
