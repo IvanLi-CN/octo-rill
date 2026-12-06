@@ -661,6 +661,28 @@ def wait_for_checks(
         time.sleep(max(poll_interval, 5))
 
 
+def rerun_failed_runs(client: "GitHub", sha: str) -> int:
+    """Re-run workflow runs that concluded in failure on this head SHA."""
+    _, payload = client._request(
+        "GET", f"/repos/{client.repo}/actions/runs?head_sha={sha}&per_page=100"
+    )
+    runs = payload.get("workflow_runs") if isinstance(payload, dict) else None
+    reran = 0
+    for run in runs or []:
+        if not isinstance(run, dict) or str(run.get("conclusion")) != "failure":
+            continue
+        run_id = int(run["id"])
+        client._request(
+            "POST",
+            f"/repos/{client.repo}/actions/runs/{run_id}/rerun",
+            body={},
+            allow=(403, 409),
+        )
+        reran += 1
+        print(f"release_policy: re-ran failed workflow run {run_id}")
+    return reran
+
+
 def cmd_finalize_pr(args: argparse.Namespace) -> int:
     """Approve held runs, wait for checks, sync the branch and merge."""
     client = GitHub(args.api_root, args.repo, args.token)
@@ -675,7 +697,19 @@ def cmd_finalize_pr(args: argparse.Namespace) -> int:
             raise PolicyError(f"release PR #{pr_number} is closed")
         head_sha = str(pull["head"]["sha"])
         approve_held_runs(client, head_sha, args.approve_timeout_seconds, args.poll_interval)
-        wait_for_checks(client, head_sha, required, args.timeout_seconds, args.poll_interval)
+        try:
+            wait_for_checks(client, head_sha, required, args.timeout_seconds, args.poll_interval)
+        except PolicyError as exc:
+            # A required check may have concluded before a fix landed on the
+            # trusted base; the release workflows read their scripts from the
+            # base branch, so re-running the failed runs re-evaluates them with
+            # the current trusted code. A genuinely broken revision fails again
+            # and the loop eventually gives up.
+            reran = rerun_failed_runs(client, head_sha)
+            if reran:
+                print(f"release_policy: re-ran {reran} failed run(s); retrying ({exc})")
+                continue
+            raise
 
         _, pull = client._request("GET", f"/repos/{client.repo}/pulls/{pr_number}")
         mergeable_state = str(pull.get("mergeable_state") or "")
