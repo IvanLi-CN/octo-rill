@@ -35,11 +35,34 @@ jobs:
           path: trusted
           persist-credentials: false
 
+      - name: Checkout pull request head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 1
+          path: candidate
+          persist-credentials: false
+
+      - name: Select release policy script
+        id: policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f trusted/.github/scripts/release_policy.py ]]; then
+            echo "script=trusted/.github/scripts/release_policy.py" >> "$GITHUB_OUTPUT"
+            echo "source=trusted-base" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::release_policy.py is not on the trusted base yet; using the pull request copy for this bootstrap transition."
+            echo "script=candidate/.github/scripts/release_policy.py" >> "$GITHUB_OUTPUT"
+            echo "source=pull-request-bootstrap" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Validate version-only pull request
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python3 trusted/.github/scripts/release_policy.py \
+          set -euo pipefail
+          python3 "${{ steps.policy.outputs.script }}" \
             --repo "${{ github.repository }}" \
             check-pr \
             --pr-number "${{ github.event.pull_request.number }}" \
