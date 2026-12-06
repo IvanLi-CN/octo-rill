@@ -381,6 +381,51 @@ def is_version_only_pr(changed_files: list[str], body: str) -> bool:
     return "refs/release-reservations/" in body
 
 
+def cmd_validate_release_pr(args: argparse.Namespace) -> int:
+    """Validate a release PR that this workflow created itself.
+
+    `GITHUB_TOKEN`-created pull requests never receive pull_request workflows,
+    so the release workflow re-runs the same checks here before merging.
+    """
+    client = GitHub(args.api_root, args.repo, args.token)
+    version = args.version.strip()
+    pr_number = args.pr_number.strip()
+    if not version or not pr_number:
+        raise PolicyError("version and pr-number are required")
+
+    _, pull = client._request("GET", f"/repos/{client.repo}/pulls/{pr_number}")
+    if pull.get("state") != "open":
+        raise PolicyError(f"release PR #{pr_number} is {pull.get('state')!r}, not open")
+
+    _, files = client._request(
+        "GET", f"/repos/{client.repo}/pulls/{pr_number}/files?per_page=100"
+    )
+    changed = [str(item.get("filename")) for item in (files or [])]
+    if changed != ["VERSION"]:
+        raise PolicyError(f"release PR #{pr_number} must only change VERSION, got {changed}")
+
+    head_sha = str(pull["head"]["sha"])
+    content = client.read_file(head_sha, "VERSION")
+    if content is None:
+        raise PolicyError("VERSION is missing from the release pull request")
+    if content.strip() != version:
+        raise PolicyError(
+            f"release PR VERSION {content.strip()!r} does not match {version!r}"
+        )
+
+    reservation = read_reservation(client, version)
+    if reservation is None:
+        raise PolicyError(f"no reservation for v{version}")
+    require_state(reservation, ("claimed",), "release PR")
+    if reservation.get("version") != version:
+        raise PolicyError("reservation version does not match VERSION")
+
+    write_output("head_sha", head_sha)
+    write_output("reservation_commit", str(reservation["_commit"]))
+    print(f"release_policy: release PR #{pr_number} validated for v{version}")
+    return 0
+
+
 def cmd_read(args: argparse.Namespace) -> int:
     client = GitHub(args.api_root, args.repo, args.token)
     reservation = read_reservation(client, args.version.strip())
@@ -590,6 +635,11 @@ def parse_args() -> argparse.Namespace:
     prepare.add_argument("--target", required=True)
     prepare.add_argument("--owner", default=os.environ.get("GITHUB_ACTOR", ""))
     prepare.set_defaults(func=cmd_prepare)
+
+    validate_release = sub.add_parser("validate-release-pr")
+    validate_release.add_argument("--pr-number", required=True)
+    validate_release.add_argument("--version", required=True)
+    validate_release.set_defaults(func=cmd_validate_release_pr)
 
     check = sub.add_parser("check-pr")
     check.add_argument("--pr-number", required=True)

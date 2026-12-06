@@ -48,10 +48,10 @@ jobs:
       - name: Resolve, reserve, and open version-only PR
         id: prepare
         env:
-          # RELEASE_TOKEN (optional) lets the release PR trigger its own CI.
-          # Without it, the built-in token still opens the PR and the owner
-          # triggers CI by pushing an empty commit or reopening the PR.
-          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN != '' && secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          # No extra credential. GITHUB_TOKEN opens the release PR; GitHub does
+          # not run pull_request workflows for such PRs, so this workflow
+          # validates and merges it itself.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           python3 ./.github/scripts/release_policy.py \
@@ -76,35 +76,34 @@ jobs:
           ref: main
           fetch-depth: 0
 
-      - name: Wait for version-only merge and bind identity
+      - name: Validate the version-only pull request
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 ./.github/scripts/release_policy.py \
+            validate-release-pr \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --pr-number "${{ needs.prepare.outputs.pr_number }}"
+
+      - name: Merge the version-only pull request and bind identity
         id: version
         env:
-          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN != '' && secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           version="${{ needs.prepare.outputs.version }}"
           pr_number="${{ needs.prepare.outputs.pr_number }}"
 
-          deadline=$(( $(date +%s) + 1800 ))
-          while :; do
-            state="$(gh pr view "$pr_number" --json state,mergeCommit --jq '.state + " " + (.mergeCommit.oid // "-")')"
-            pr_state="${state%% *}"
-            merge_sha="${state##* }"
-            if [[ "$pr_state" == "MERGED" && "$merge_sha" != "-" ]]; then
-              break
-            fi
-            if [[ "$pr_state" == "CLOSED" ]]; then
-              echo "::error::version-only PR #$pr_number was closed without merging."
-              exit 1
-            fi
-            if (( $(date +%s) > deadline )); then
-              echo "::error::timed out waiting for PR #$pr_number to merge."
-              exit 1
-            fi
-            sleep 15
-          done
+          gh pr merge "$pr_number" --merge --delete-branch
+          merge_sha="$(gh pr view "$pr_number" --json mergeCommit --jq .mergeCommit.oid)"
+          if [[ -z "${merge_sha}" || "${merge_sha}" == "null" ]]; then
+            echo "::error::release PR #$pr_number did not merge"
+            exit 1
+          fi
 
-          if [[ "$(git rev-parse main)" != "$merge_sha" ]]; then
+          git fetch --no-tags origin main >/dev/null 2>&1
+          if [[ "$(git rev-parse origin/main)" != "${merge_sha}" ]]; then
             echo "::error::main moved past the release merge; refusing to publish."
             exit 1
           fi
@@ -143,7 +142,7 @@ jobs:
       - name: Create GitHub Release
         id: release
         env:
-          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN != '' && secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           version="${{ steps.version.outputs.version }}"
