@@ -337,10 +337,20 @@ def cmd_record_state(args: argparse.Namespace) -> int:
             raise PolicyError("cannot abandon a merged identity")
         if reservation.get("artifact_digest") or reservation.get("release_url"):
             raise PolicyError("cannot abandon a published identity")
-    if new_state == "bound" and not args.merge_sha:
-        raise PolicyError("bound state requires --merge-sha")
-    if new_state == "released" and not (args.artifact_digest and args.release_url):
-        raise PolicyError("released state requires --artifact-digest and --release-url")
+    if new_state == "bound":
+        if not args.merge_sha:
+            raise PolicyError("bound state requires --merge-sha")
+        if current_state != "claimed":
+            raise PolicyError(
+                f"can only bind a claimed reservation, found {current_state!r}"
+            )
+        if reservation.get("merge_sha"):
+            raise PolicyError("reservation already bound to a merge commit")
+    if new_state == "released":
+        if not (args.artifact_digest and args.release_url):
+            raise PolicyError("released state requires --artifact-digest and --release-url")
+        if current_state not in ("claimed", "bound"):
+            raise PolicyError(f"cannot publish from state {current_state!r}")
     if new_state == "deployed" and not args.deploy_receipt:
         raise PolicyError("deployed state requires --deploy-receipt")
 
