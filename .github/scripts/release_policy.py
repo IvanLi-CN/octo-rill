@@ -797,10 +797,13 @@ def cmd_check_pr(args: argparse.Namespace) -> int:
         raise PolicyError("reservation version does not match VERSION")
     require_state(reservation, ("claimed",), "version-only PR")
 
-    merge_base_check = reservation.get("source_sha")
-    if merge_base_check and pull["base"]["sha"] != merge_base_check:
+    # The reservation records the source SHA seen at reserve time, but the
+    # release unit is bound to the final merge SHA. The base branch may move
+    # while the version-only pull request is open, so only the base ref and the
+    # VERSION-only diff are enforced here.
+    if pull["base"]["ref"] != args.base:
         raise PolicyError(
-            "pull request base moved since reservation; rebase and re-run the policy check"
+            f"pull request base {pull['base']['ref']!r} is not {args.base!r}"
         )
 
     write_output("version_only", "true")
@@ -815,10 +818,9 @@ def cmd_check_pr(args: argparse.Namespace) -> int:
 def cmd_prepare(args: argparse.Namespace) -> int:
     """Reserve the next canonical version.
 
-    This step only writes the reservation and prints the resulting branch and
-    pull request instructions for a human. It never opens a pull request,
-    because a GITHUB_TOKEN-authored pull request receives no checks and cannot
-    satisfy the branch ruleset.
+    Idempotent for retries: an existing `claimed` reservation for the same
+    target is reused instead of failing, so a release attempt that stopped
+    before the merge can be re-dispatched with the same target.
     """
     client = GitHub(args.api_root, args.repo, args.token)
     target = args.target.strip()
