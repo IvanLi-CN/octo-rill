@@ -75,6 +75,9 @@ jobs:
     name: Publish release
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    permissions:
+      contents: write
+      packages: write
     if: ${{ inputs.recover_version != '' }}
     outputs:
       version: ${{ steps.identity.outputs.version }}
@@ -88,7 +91,7 @@ jobs:
           ref: main
           fetch-depth: 0
 
-      - name: Bind the merged release identity
+      - name: Verify the reserved release identity
         id: identity
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -103,13 +106,15 @@ jobs:
             exit 1
           fi
 
-          # Bind main HEAD as the release merge; the reservation must still be
-          # claimed and must not already point at another merge.
-          python3 ./.github/scripts/release_policy.py \
-            record-state \
-            --version "${version}" \
-            --state bound \
-            --merge-sha "${main_sha}"
+          # The reservation ref records intent. Publication state is derived
+          # from the release tag and GitHub Release, so publishing never writes
+          # a ref and needs no credential beyond the workflow token.
+          state="$(python3 ./.github/scripts/release_policy.py read --version "${version}" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])')"
+          if [[ "${state}" != "claimed" ]]; then
+            echo "::error::reservation for ${version} is in state ${state}, expected claimed"
+            exit 1
+          fi
 
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "merge_sha=${main_sha}" >> "$GITHUB_OUTPUT"
@@ -164,7 +169,4 @@ jobs:
             --title "v${version}" \
             --notes "$body" \
             ${prerelease_flag} )"
-          python3 ./.github/scripts/release_policy.py \
-            record-state --version "$version" --state released \
-            --artifact-digest "$digest" --release-url "$url"
           echo "url=$url" >> "$GITHUB_OUTPUT"
