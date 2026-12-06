@@ -114,9 +114,31 @@ struct BriefReleaseRow {
     full_name: String,
     tag_name: String,
     name: Option<String>,
+    body: Option<String>,
     html_url: String,
     published_at: Option<String>,
     is_prerelease: i64,
+}
+
+impl BriefReleaseRow {
+    /// The title the content pipeline uses for this Release.
+    fn title(&self) -> &str {
+        self.name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| self.tag_name.trim())
+    }
+
+    /// The body the content pipeline hashes and judges, normalized the same way.
+    fn normalized_body(&self) -> String {
+        self.body
+            .as_deref()
+            .unwrap_or_default()
+            .replace("\r\n", "\n")
+            .trim()
+            .to_owned()
+    }
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -278,6 +300,7 @@ async fn load_window_releases(
             sr.full_name,
             r.tag_name,
             r.name,
+            r.body,
             r.html_url,
             COALESCE(r.published_at, r.created_at, r.updated_at) AS published_at,
             r.is_prerelease
@@ -391,6 +414,31 @@ fn summary_state_from_projection(
         "failed" | "cancelled" | "superseded" => BriefReleaseSummaryState::Failed,
         _ => BriefReleaseSummaryState::Incompatible,
     }
+}
+
+/// Content state of one Release, resolved from the projection and the text.
+///
+/// The admission rule offers no reading work for a Release whose published text
+/// states no change, so the retained `smart` summary is its only artifact. The
+/// answer the content contract asks for on that Release is "no valuable change"
+/// — the compact release record without bullets — and not a processing label.
+/// A stored result that carries a `reading` object but cannot be parsed keeps
+/// its real processing fact.
+fn summary_state_for(
+    release: &BriefReleaseRow,
+    state: &postgres_content_overlay::PolishingState,
+) -> BriefReleaseSummaryState {
+    let mapped = summary_state_from_projection(Some(state));
+    if matches!(mapped, BriefReleaseSummaryState::Incompatible)
+        && state.payload.get("reading").is_none()
+        && !postgres_content::published_release_states_a_change(
+            release.title(),
+            &release.normalized_body(),
+        )
+    {
+        return BriefReleaseSummaryState::NoValue;
+    }
+    mapped
 }
 
 /// Resolve the reading state of every Release in one window.
@@ -515,7 +563,7 @@ async fn load_summary_states(
         let mut summary = None;
         for variant in variants.get(&release.repo_id).copied().unwrap_or(&[]) {
             if let Some(state) = ready_state(release.release_id, variant) {
-                summary = Some(summary_state_from_projection(Some(state)));
+                summary = Some(summary_state_for(release, state));
                 break;
             }
             let pending = pending_hashes
@@ -528,7 +576,7 @@ async fn load_summary_states(
                     ))
                 });
             if let Some(state) = pending {
-                summary = Some(summary_state_from_projection(Some(state)));
+                summary = Some(summary_state_for(release, state));
                 break;
             }
         }
@@ -576,13 +624,7 @@ fn build_repos(
                     };
                     ReleaseRendered {
                         release_id: release.release_id,
-                        title: release
-                            .name
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|value| !value.is_empty())
-                            .unwrap_or(release.tag_name.as_str())
-                            .to_owned(),
+                        title: release.title().to_owned(),
                         html_url: release.html_url.clone(),
                         published_at: release.published_at.clone().unwrap_or_default(),
                         is_prerelease: release.is_prerelease != 0,
@@ -1034,6 +1076,25 @@ mod tests {
             create_brief_schema(&pool).await?;
             seed_brief_user(&pool).await?;
 
+            // A Release whose published text states no change keeps only the
+            // retained summary projection, seeded here through the same source
+            // hash the pipeline computes.
+            let legacy_hash = crate::postgres_content::load_release_smart_requests(
+                &pool,
+                &[(9003_i64, "smart".to_owned())],
+            )
+            .await?
+            .remove(&(9003_i64, "smart".to_owned()))
+            .expect("the retained summary identity has a source hash");
+            sqlx::query(
+                "INSERT INTO public.content_result_projections (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, payload_json, updated_at) VALUES ('p-legacy', 'release', '9003', 'polishing', 'smart', 'zh-CN', $1, $2, $3, now())",
+            )
+            .bind(&legacy_hash)
+            .bind(crate::content_processing::GLOBAL_PROTOCOL_VERSION)
+            .bind(json!({"title_zh": "v9.0.0", "summary_md": "- 旧摘要"}).to_string())
+            .execute(&pool)
+            .await?;
+
             let payload = json!({
                 "user_id": "user-brief",
                 "key_date": "2026-12-05",
@@ -1053,7 +1114,7 @@ mod tests {
             )
             .await?;
             assert_eq!(outcome.key_date, "2026-12-05");
-            assert_eq!(outcome.releases, 1, "only the in-window release is briefed");
+            assert_eq!(outcome.releases, 2, "both in-window releases are briefed");
             assert_eq!(outcome.generation_source, SCHEDULED);
 
             let (date, start, end, zone, boundary, source, markdown): (
@@ -1094,7 +1155,24 @@ mod tests {
             .bind(&outcome.brief_id)
             .fetch_all(&pool)
             .await?;
-            assert_eq!(memberships, vec![9001]);
+            assert_eq!(memberships, vec![9003, 9001], "newest first");
+
+            // A Release with no valuable change keeps its compact record: the
+            // retained summary is neither turned into bullets nor reported as a
+            // contract incompatibility, and it appears on the line as a plain
+            // release link.
+            let retained_line = markdown
+                .lines()
+                .find(|line| line.contains("/acme/legacy/releases/tag/v9.0.0"))
+                .expect("a no-change Release keeps its main line");
+            assert!(
+                !retained_line.contains("阅读内容"),
+                "a no-change Release carries no processing label: {retained_line}"
+            );
+            assert!(
+                !markdown.contains("旧摘要"),
+                "the brief must not reuse the retained markdown summary: {markdown}"
+            );
 
             // The same window rewritten in place keeps the snapshot identity.
             let created_at: String = sqlx::query_scalar(
@@ -1267,9 +1345,11 @@ mod tests {
             INSERT INTO public.users (id, daily_brief_time_zone) VALUES ('user-brief', 'Asia/Shanghai');
             INSERT INTO public.admin_runtime_settings (id, daily_brief_schedule_local_time, llm_models_json) VALUES (1, '06:00', '');
             INSERT INTO public.test_visible_repos (user_id, repo_id, full_name) VALUES ('user-brief', 42, 'acme/rocket');
+            INSERT INTO public.test_visible_repos (user_id, repo_id, full_name, is_private) VALUES ('user-brief', 43, 'acme/legacy', 1);
             INSERT INTO public.repo_releases (id, repo_id, release_id, tag_name, name, body, html_url, published_at, is_prerelease, is_draft, updated_at) VALUES
                 ('rel-9001', 42, 9001, 'v1.0.0', 'v1.0.0', 'fix: retry keeps the queue', 'https://github.com/acme/rocket/releases/tag/v1.0.0', '2026-12-05T02:00:00Z', 0, 0, '2026-12-05T02:00:00Z'),
-                ('rel-9002', 42, 9002, 'v1.1.0', 'v1.1.0', 'next window', 'https://github.com/acme/rocket/releases/tag/v1.1.0', '2026-12-06T02:00:00Z', 0, 0, '2026-12-06T02:00:00Z');
+                ('rel-9002', 42, 9002, 'v1.1.0', 'v1.1.0', 'next window', 'https://github.com/acme/rocket/releases/tag/v1.1.0', '2026-12-06T02:00:00Z', 0, 0, '2026-12-06T02:00:00Z'),
+                ('rel-9003', 43, 9003, 'v9.0.0', 'v9.0.0', '完整变更日志', 'https://github.com/acme/legacy/releases/tag/v9.0.0', '2026-12-05T04:00:00Z', 0, 0, '2026-12-05T04:00:00Z');
             INSERT INTO public.social_activity_events (id, user_id, kind, repo_id, repo_full_name, actor_github_user_id, actor_login, occurred_at, created_at) VALUES
                 ('star-1', 'user-brief', 'repo_star_received', 42, 'acme/rocket', 7, 'alice', '2026-12-05T03:00:00Z', '2026-12-05T03:00:00Z');
             "#,
