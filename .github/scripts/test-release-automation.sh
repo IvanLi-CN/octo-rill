@@ -81,6 +81,20 @@ assert "record-state --version" in text
 assert "--state bound" in text
 assert "--state released" in text
 
+# No duplicate definitions may shadow the real implementations
+name_counts = {}
+for line in policy_text.splitlines():
+    if line.startswith("def "):
+        name = line[4:].split("(")[0]
+        name_counts[name] = name_counts.get(name, 0) + 1
+duplicates = sorted(n for n, c in name_counts.items() if c > 1)
+assert not duplicates, f"duplicate function definitions: {duplicates}"
+
+# prepare must never create branches or pull requests
+prepare_body = policy_text.split("def cmd_prepare(")[1].split("\ndef ")[0]
+for forbidden in ("refs/heads/", "/pulls"):
+    assert forbidden not in prepare_body, f"cmd_prepare must not perform {forbidden}"
+
 # Removed legacy surfaces
 for removed in (
     repo_root / ".github" / "workflows" / "label-gate.yml",
