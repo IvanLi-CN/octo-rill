@@ -322,7 +322,7 @@ jobs:
           if [[ -n "${base_declaration}" ]]; then
             if printf '%s' "${base_declaration}" | grep -q "Release intent label gate"; then
               use_pr_contract=true
-            elif printf '%s' "${base_declaration}" | grep -q '"review_policy"' && [[ ! -f .github/workflows/review-policy.yml ]]; then
+            elif printf '%s' "${base_declaration}" | grep -q '"required-check"' && [[ ! -f .github/workflows/review-policy.yml ]]; then
               use_pr_contract=true
             fi
           fi
@@ -356,7 +356,7 @@ jobs:
             if [[ -n "${base_declaration}" ]]; then
               if printf '%s' "${base_declaration}" | grep -q "Release intent label gate"; then
                 use_pr_declaration=true
-              elif printf '%s' "${base_declaration}" | grep -q '"review_policy"' && [[ ! -f .github/workflows/review-policy.yml ]]; then
+              elif printf '%s' "${base_declaration}" | grep -q '"required-check"' && [[ ! -f .github/workflows/review-policy.yml ]]; then
                 use_pr_declaration=true
               fi
             fi

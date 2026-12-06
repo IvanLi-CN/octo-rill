@@ -22,9 +22,8 @@ env:
   PLATFORMS: linux/amd64
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   # Required checks of the protected main branch that a version-only release
-  # pull request must satisfy. They are produced by explicitly dispatching the
-  # owning workflows against the release branch head, because a workflow-token
-  # authored pull request never receives pull_request runs.
+  # pull request must satisfy. They are produced by approving the pull_request
+  # runs GitHub holds for a workflow-token authored pull request.
   REQUIRED_CHECKS: "Release Policy,Rust Source Quality,Lint & Checks,Backend Tests,Frontend E2E,Worktree Bootstrap Smoke (ubuntu-latest),Worktree Bootstrap Smoke (macos-latest),Build (Release)"
 
 concurrency:
@@ -240,7 +239,7 @@ jobs:
             "" \
             "- canonical_version: \`${version}\`" \
             "- merge_sha: \`${merge_sha}\`" \
-            "- reservation: \`refs/release-states/v${version}/bound\`" \
+            "- reservation: \`refs/release-states/v${version}/claimed\`" \
             "- image: \`ghcr.io/${GITHUB_REPOSITORY,,}@${digest}\`")"
           url="$(gh release create "v${version}" \
             --target "$merge_sha" \
