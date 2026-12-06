@@ -9,6 +9,12 @@ on:
       - synchronize
       - ready_for_review
       - edited
+  workflow_dispatch:
+    inputs:
+      pull_number:
+        description: Release pull request number to validate
+        required: true
+        type: string
 
 concurrency:
   group: release-policy-${{ github.event.action == 'edited' && format('metadata-{0}', github.run_id) || github.event.pull_request.number || github.run_id }}
@@ -26,11 +32,14 @@ jobs:
     name: Release Policy
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    env:
+      PULL_NUMBER: ${{ github.event.pull_request.number || inputs.pull_number }}
+      BASE_REF: ${{ github.event.pull_request.base.ref || 'main' }}
     steps:
       - name: Checkout trusted base
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.ref }}
+          ref: ${{ env.BASE_REF }}
           fetch-depth: 1
           path: trusted
           persist-credentials: false
@@ -38,7 +47,6 @@ jobs:
       - name: Checkout pull request head
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 1
           path: candidate
           persist-credentials: false
@@ -65,5 +73,5 @@ jobs:
           python3 "${{ steps.policy.outputs.script }}" \
             --repo "${{ github.repository }}" \
             check-pr \
-            --pr-number "${{ github.event.pull_request.number }}" \
-            --base "${{ github.event.pull_request.base.ref }}"
+            --pr-number "${PULL_NUMBER}" \
+            --base "${BASE_REF}"
