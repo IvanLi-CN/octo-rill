@@ -1,0 +1,175 @@
+# 管理员任务中心的消费组划分与队列视图
+
+本主题覆盖两件事：把 `job_tasks` 的消费从单一 FIFO 消费者改成按消费组的独立消费循环，以及把任务中心顶部的统计换成能回答“哪条链路堵、堵在哪一步”的视图。上游决定见 [ADR 0029](../../adr/0029-task-consumer-groups-and-factory-replanning.md)。
+
+## 术语边界
+
+本主题引入“消费组”作为任务消费的划分单位。它与三个既有概念不同，任何实现与文档都不得把它们混用：
+
+- **消费组**（本主题）：`star` / `release` / `brief` / `polish` / `ops`。回答“哪些任务类型共用一个消费循环与一份并发额度”。
+- **`task_group`**（既存）：任务中心列表的筛选维度，取值 `sync` / `briefs` / `operations`，语义不变。
+- **`AdminJobTaskLane`**（既存代码）：任务的入队方式，取值 `Scheduled` / `UserSync` / `Realtime`。
+
+原因：`lane` 在仓库里已经指代阅读模式（feed 的 `原文 / 润色`，见 `docs/product.md`）与入队方式，本主题不再复用它。
+
+## 背景 / 问题陈述
+
+- `job_tasks` 只有一个消费者：`run_registered_until_shutdown` 在进程内只被 spawn 一次（`src/postgres_server.rs:681`），250ms 轮询、每 tick claim 一条、按 `created_at` 全局 FIFO（`src/postgres_jobs.rs:307`）。一次润色或其他长任务执行期间，全部同步任务停在原地。唯一的隔离是 `sync.subscriptions` 与 `retry.recent_failures` 的 claim 特判（`src/postgres_jobs.rs:320`）。
+- 任务中心顶部的三个数字（队列中 / 运行中 / 近 24h 成功 / 失败）混合了瞬时计数与 24 小时计数，也混合了全部链路，看不出哪条链路积压、积压发生在排队还是等待上游退避。
+- 待办实际分散在多个来源：`job_tasks`（派发与生命周期）、`content_work_items`（内容准入与投影账本）、`repo_release_work_items`（仓库刷新账本）、`star_sync_epochs`（星标对账进度）。只看 `job_tasks.status` 会把“还没编排”与“已派发待执行”混成一个数字。
+
+## 目标 / 非目标
+
+### Goals
+
+- 每个消费组拥有独立的消费循环与并发，长任务不再阻塞其他消费组。
+- 任务中心顶部按消费组 × 队列来源展示“待编排 / 待派发 / 执行中 / 等待会话 / 阻塞”，并在同一行给出近 24 小时失败量。
+- 消费组声明、消费循环、观测分组共用同一份声明源，避免出现第二份清单。
+
+### Non-goals
+
+- 不实现任务工厂的编排策略本身（装箱、上下文长度分组、任务包成员选择），只定义其对外契约与观测位。
+- 不实现日报生成器的内容修复，该工作见 issue #462。
+- 不合并 `job_tasks` 与 `content_work_items` 的存储。
+- 不新增 LLM 队列；模型访问只由 LLM 调度器按会话授权。
+- 不改动内容输出契约与 prompt 结构。
+- 不改动阅读模式的 lane 选择器与 `AdminJobTaskLane` 的入队语义。
+
+## 范围（Scope）
+
+### In scope
+
+- 后端：`src/postgres_worker.rs`、`src/postgres_jobs.rs`、`src/admin_job_groups.rs`、`src/postgres_content.rs`、`src/postgres_admin_jobs.rs`。
+- 后端：新增会话实体与其限流查询，`llm_calls` 关联会话。
+- 迁移：`migrations_pg/` 新增会话表与必要索引；`content_work_items` 不再写入重试语义字段。
+- 前端：`web/src/admin/JobManagement.tsx` 顶部统计区、`web/src/api.ts` 类型与请求、demo fixtures 与 Storybook。
+- 自动化测试：Rust 单测 + Playwright 管理页用例。
+
+### Out of scope
+
+- 任务详情的既有渲染与 LLM 调用详情页。
+- 计划任务手动触发入口的交互。
+- 退役 SQLite 运行时的任何改动。
+
+## 需求（Requirements）
+
+### MUST
+
+- REQ-CONSUMER-001：消费组必须是单一声明源。消费循环的 task_type 白名单、`GET /api/admin/jobs/overview` 的分组、前端图例三者都从 `src/admin_job_groups.rs` 的同一声明派生，不得各存一份清单。
+- REQ-CONSUMER-002：每个消费组由独立的 claim 循环消费，循环之间不共享进度。claim 仍使用现有的事务与 `FOR UPDATE SKIP LOCKED` 语义，隔离通过白名单实现，而不是通过新的调度算法。
+- REQ-CONSUMER-003：每个消费组的并发数来自 `admin_runtime_settings` 的既有旋钮，不新增并行的第二套配置项；`repo_release_worker_concurrency` 在 PostgreSQL 运行时必须真正成为 `release` 组的并发来源，而不是只参与新鲜度估算。
+- REQ-CONSUMER-004：任务失败不再产生“待重跑的任务”。失败只写一条资格记录（最早可再编排时间与尝试次数），由任务工厂在下一个时机按目标状态重新编排；`available_at` 继续只表达“延迟可运行”。
+- REQ-CONSUMER-005：`content_work_items` 不再写入 `next_retry_at` / `retry_expires_at` / `deferred_provider` / `blocked_config` 作为重试决策；迁移期内读取端可兼容历史行，但不得双写。
+- REQ-CONSUMER-006：会话是一等实体。会话在开始时固定模型，会话期间不更换；`llm_calls` 必须能归因到所属会话与所属任务。
+- REQ-CONSUMER-007：LLM 调度器按“模型 × 并行会话数”限流，且限额在多实例部署下不随实例数放大；调度器不持有等待派发的会话。
+- REQ-CONSUMER-008：取不到会话槽位的任务进入明确的 `awaiting_session` 状态并释放执行并发名额，不得占用“执行中”名额空转。
+- REQ-CONSUMER-009：`sync.notifications`、`sync.all`、`sync.access_refresh` 归入 `star` 组；复合任务保持单一任务类型，不拆分为多个入队单位。
+- REQ-CONSUMER-010：`translation.generate`（用户按需润色）与工厂派发的润色任务共用同一执行路径、并发与失败语义；按需请求只作为准入理由，不引入第二条执行路径。
+- REQ-CONSUMER-011：实现与文档必须为三个维度使用不同名称：消费组、列表筛选维度 `task_group`、入队方式（现有 `AdminJobTaskLane`）。不得新增以 `lane` 命名的消费分组类型。
+- REQ-OBS-001：`GET /api/admin/jobs/overview` 必须按消费组与队列来源分组返回计数，并对每个消费组返回近 24 小时失败量；顶层 `queued` / `running` 在迁移期内保留。
+- REQ-OBS-002：任务中心顶部必须按消费组展示五段队列深度（待编排 / 待派发 / 执行中 / 等待会话 / 阻塞），并提供全局合计。
+- REQ-OBS-003：现有三张 KPI 卡必须删除，不得与新口径并存。
+- REQ-OBS-004：图表中每个可点击单元必须能下钻到已按消费组与状态筛选的任务列表。
+- REQ-OBS-005：观测必须区分“没有工作”与“数据不可用”。任一来源查询失败时必须显式标记该来源不可用，不得以 0 代替。
+- REQ-OBS-006：日报必须在队列视图中作为一等分组可见：既包含已派发的日报任务（待派发 / 执行中 / 等待会话），也包含“已到期但仍无可见当日日报”的用户欠账（待编排）。欠账判定必须复用 `brief_snapshot_is_visible` 的可见性规则，不得在 SQL 里另写一份近似口径。
+- REQ-OBS-007：日报欠账只统计已过期仍未生成的部分；本地生成时间尚未到达的用户不计入待编排。
+- REQ-OBS-008：移除 `overview` 中前端从未使用的 `enabled_scheduled_slots` / `total_scheduled_slots`，并同步更新 demo fixtures 与端到端 mock。
+
+### SHOULD
+
+- 每个消费组显示最老等待时长，使“堵但没在动”与“堵但仍在消化”可区分。
+- 移动端折叠为每消费组一行紧凑摘要，五段深度以最小宽度保留序关系。
+
+## 接口契约（Interfaces & Contracts）
+
+### 消费组声明
+
+消费组的 key、标签与 task_type 集合在 `src/admin_job_groups.rs` 声明，映射如下。
+
+| 消费组 | 标签 | task_type | 备注 |
+| --- | --- | --- | --- |
+| `star` | 星标与账号采集 | `sync.starred`、`sync.notifications`、`sync.all`、`sync.access_refresh` | `sync.all` / `sync.access_refresh` 是内部串行的复合任务，保留为单个任务，不拆分 |
+| `release` | Release 同步与仓库刷新 | `sync.releases`、`sync.repo_release` | 仓库刷新账本为 `repo_release_work_items` |
+| `brief` | 日报 | `brief.daily_slot`、`brief.generate` | `brief.daily_slot` 只做槽位派发，不承载内容生成；日报必须在队列视图中始终可见 |
+| `polish` | 润色 | `translation.generate`、`polish.backfill` | 用户按需请求与工厂派发共用同一执行路径与并发；按需请求是工厂的一种准入理由 |
+| `ops` | 运维 | `webhook.push.manage`、`webhook.push.reconcile`、`retry.recent_failures`、`release.reading_backfill` | 失败重试与回填属运维域 |
+
+### 队列来源
+
+每个消费组的观测由一到多个来源组成，来源之间不合并成一个数字。
+
+| 消费组 | 来源 |
+| --- | --- |
+| `star` | `job_tasks`（`sync.starred` 等）；`star_sync_epochs` 未收口的 epoch |
+| `release` | `job_tasks`（`sync.releases`、`sync.repo_release`）；`repo_release_work_items`；`repo_release_sync_state.backoff_until` |
+| `brief` | `job_tasks`（`brief.*`）；已到期但仍无可见当日日报的用户欠账；`briefs` 中失败或降级的快照 |
+| `polish` | `job_tasks`（`translation.generate`、`polish.backfill`）；`content_work_items`（`pipeline='polishing'`） |
+| `ops` | `job_tasks`（Webhook 与回填类） |
+
+### `GET /api/admin/jobs/overview`（Modify）
+
+```json
+{
+  "queued": 0,
+  "running": 1,
+  "failed_24h": 2,
+  "succeeded_24h": 8,
+  "generated_at": "2026-12-07T00:00:00Z",
+  "queues": [
+    {
+      "key": "polish",
+      "label": "润色",
+      "concurrency": 5,
+      "oldest_wait_seconds": 320,
+      "failed_24h": 1,
+      "sources": [
+        { "source": "job_tasks", "state": "ok", "awaiting_plan": 0, "queued": 3, "running": 1, "awaiting_session": 2, "blocked": 0 },
+        { "source": "content_work_items", "state": "ok", "awaiting_plan": 12, "queued": 5, "running": 3, "awaiting_session": 0, "blocked": 1 }
+      ]
+    }
+  ]
+}
+```
+
+- `queues[].key` 取值即消费组 key；`queues` 是消费组维度的队列深度，与列表筛选维度 `task_group` 无关。
+- `sources[].state` 取值为 `ok` 或 `unavailable`；`unavailable` 时该来源的计数不得以 0 解释（REQ-OBS-005）。
+- `awaiting_plan` 由任务工厂的资格查询提供；工厂尚未落地的消费组返回 `null` 并在前端显示为“未接入”，不得显示为 0。
+
+### 数据与存储（internal / Modify）
+
+- 新增会话表（会话 id、固定模型、状态、所属任务与工作项、起止时间），索引按 `(model, status)` 支持限流计数。
+- `llm_calls` 增加会话关联列；历史行为空的调用继续可读。
+- `content_work_items` 的既有重试列保留可读，但写入端停止写入。
+
+## 观测呈现
+
+- 每个消费组一行水平堆叠条，分段顺序为 待编排 → 待派发 → 执行中 → 等待会话 → 阻塞；行右侧显示近 24 小时失败量与最老等待时长。
+- 顶部第一行为全局合计；删除现有三张 KPI 卡。
+- 颜色沿用任务中心既有状态色（排队=琥珀、进行中=天蓝、失败=红），新增分段使用中性色以避免与状态色混淆。
+- 点击分段下钻到已筛选的列表视图；筛选参数走既有任务路由状态。
+
+## 验收
+
+- VER-CONSUMER-ISOLATION：一条长任务（例如润色）执行期间，`sync.starred` 仍能被 claim 并完成；用固定夹具在同一进程内验证。
+- VER-CONSUMER-CONFIG：修改 `repo_release_worker_concurrency` 后，`release` 组的并发循环数随之变化且无需重启。
+- VER-CONSUMER-NORETRY：任务失败后 `job_tasks` 不出现自动重试行；同一工作只能由工厂的下一次编排重新进入队列，且任务包成员可与上次不同。
+- VER-CONSUMER-COMPOSITE：`sync.all` 与 `sync.access_refresh` 保持单一任务类型并归入 `star` 组；`/api/me/resume` 与仪表盘同步入口语义不变。
+- VER-CONSUMER-ONDEMAND：用户按需润色请求与工厂派发的润色任务在同一消费组并发下执行，不存在第二条执行路径与第二套失败语义。
+- VER-CONSUMER-NAMING：代码与文档中不存在以 `lane` 命名的消费分组；阅读 lane 与 `AdminJobTaskLane` 的既有语义保持不变。
+- VER-SESSION-PIN：同一会话内的全部 `llm_calls` 具有相同模型；模型失败并进入冷却后，会话不切换到 fallback 模型。
+- VER-SESSION-LIMIT：并行会话数达到模型限额时，新任务进入 `awaiting_session`，且限额在启动多个实例时保持一致。
+- VER-OBS-OVERVIEW：`overview` 返回按消费组与来源分组的计数；来源查询失败时该来源标记为 `unavailable` 而不是 0。
+- VER-OBS-DRILLDOWN：点击任一分段后列表筛选与分段口径一致。
+- VER-OBS-NO-LEGACY-KPI：任务中心顶部不再渲染原三张 KPI 卡，相关端到端断言同步更新。
+- VER-OBS-BRIEF-VISIBLE：日报在队列视图中始终可见；已到期但仍无可见当日日报的用户计入待编排，而已生成但被仪表盘可见性规则隐藏的历史行不得计入。
+- VER-OBS-BRIEF-DUE：本地生成时间尚未到达的用户不计入日报待编排。
+- VER-OBS-SLOTS-REMOVED：`overview` 不再返回 `enabled_scheduled_slots` / `total_scheduled_slots`，前端与 mock 无残留引用。
+
+## Related ADRs
+
+- [ADR 0029: 任务消费组与内容工作项双轨，失败由任务工厂重编排](../../adr/0029-task-consumer-groups-and-factory-replanning.md)
+- [ADR 0023: PostgreSQL 运行时权威](../../adr/0023-postgresql-runtime-authority.md)
+- [ADR 0024: PostgreSQL 内容处理运行时](../../adr/0024-postgres-content-processing-runtime.md)
+- [管理员任务中心（二期）](../admin-job-center-phase2/SPEC.md)
+- [管理员任务中心：LLM 调度观测与调用排障](../admin-llm-scheduler-observability/SPEC.md)
+- issue #462：日报生成在 PostgreSQL 运行时的内容修复
