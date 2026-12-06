@@ -335,75 +335,6 @@ def cmd_reserve(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_record_state(args: argparse.Namespace) -> int:
-    client = GitHub(args.api_root, args.repo, args.token)
-    version = args.version.strip()
-    reservation = read_reservation(client, version)
-    if reservation is None:
-        raise PolicyError(f"no reservation for version {version}")
-
-    current_state = str(reservation.get("state"))
-    if current_state in TERMINAL_STATES:
-        raise PolicyError(f"reservation for {version} is terminal ({current_state})")
-
-    new_state = args.state.strip()
-    if new_state not in STATES:
-        raise PolicyError(f"invalid state {new_state!r}")
-    if new_state == "abandoned":
-        if reservation.get("merge_sha"):
-            raise PolicyError("cannot abandon a merged identity")
-        if reservation.get("artifact_digest") or reservation.get("release_url"):
-            raise PolicyError("cannot abandon a published identity")
-    if new_state == "bound":
-        if not args.merge_sha:
-            raise PolicyError("bound state requires --merge-sha")
-        if current_state != "claimed":
-            raise PolicyError(
-                f"can only bind a claimed reservation, found {current_state!r}"
-            )
-        if reservation.get("merge_sha"):
-            raise PolicyError("reservation already bound to a merge commit")
-    if new_state == "released":
-        if not (args.artifact_digest and args.release_url):
-            raise PolicyError("released state requires --artifact-digest and --release-url")
-        if current_state not in ("claimed", "bound"):
-            raise PolicyError(f"cannot publish from state {current_state!r}")
-    if new_state == "deployed" and not args.deploy_receipt:
-        raise PolicyError("deployed state requires --deploy-receipt")
-
-    updated = dict(reservation)
-    updated.pop("_ref", None)
-    updated.pop("_commit", None)
-    updated["state"] = new_state
-    updated["updated_at"] = now_rfc3339()
-    updated["attempts"] = int(updated.get("attempts") or 0) + 1
-    if args.merge_sha:
-        updated["merge_sha"] = args.merge_sha
-    if args.artifact_digest:
-        updated["artifact_digest"] = args.artifact_digest
-    if args.release_url:
-        updated["release_url"] = args.release_url
-    if args.deploy_receipt:
-        updated["deploy_receipt"] = args.deploy_receipt
-    if args.compatibility:
-        updated["compatibility"] = json.loads(args.compatibility)
-
-    content = json.dumps(updated, indent=2, sort_keys=True) + "\n"
-    parent = str(reservation["_commit"])
-    commit = client.commit_files(
-        parent, f"release: {version} -> {new_state}", RESERVATION_PATH, content
-    )
-    # State refs are append-only: each transition adds a new ref and no
-    # existing ref is ever patched. A job token cannot update refs created by
-    # another workflow run, so creation is the only portable write.
-    client.create_ref(reservation_ref(version, new_state), commit)
-
-    write_output("reservation_commit", commit)
-    write_output("state", new_state)
-    print(f"release_policy: {version} -> {new_state}")
-    return 0
-
-
 def is_version_only_pr(changed_files: list[str], body: str) -> bool:
     """A release PR changes only VERSION and declares its reservation."""
     if changed_files != ["VERSION"]:
@@ -614,16 +545,6 @@ def parse_args() -> argparse.Namespace:
     reserve.add_argument("--target", required=True)
     reserve.add_argument("--owner", default=os.environ.get("GITHUB_ACTOR", ""))
     reserve.set_defaults(func=cmd_reserve)
-
-    record = sub.add_parser("record-state")
-    record.add_argument("--version", required=True)
-    record.add_argument("--state", required=True)
-    record.add_argument("--merge-sha", default="")
-    record.add_argument("--artifact-digest", default="")
-    record.add_argument("--release-url", default="")
-    record.add_argument("--deploy-receipt", default="")
-    record.add_argument("--compatibility", default="")
-    record.set_defaults(func=cmd_record_state)
 
     read = sub.add_parser("read")
     read.add_argument("--version", required=True)

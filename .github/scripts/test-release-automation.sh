@@ -80,9 +80,6 @@ assert "release_backfill.py" not in text
 for label_prefix in ("type:patch", "type:minor", "type:major", "type:docs", "type:skip", "channel:stable", "channel:rc"):
     assert label_prefix not in text, f"release workflow must not read PR label {label_prefix}"
 assert "release_policy.py" in text
-assert "record-state --version" in text
-assert "--state bound" in text
-assert "--state released" in text
 
 # No duplicate definitions may shadow the real implementations
 name_counts = {}
