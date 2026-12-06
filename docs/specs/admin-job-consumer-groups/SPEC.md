@@ -123,8 +123,8 @@
       "oldest_wait_seconds": 320,
       "failed_24h": 1,
       "sources": [
-        { "source": "job_tasks", "state": "ok", "awaiting_plan": 0, "queued": 3, "running": 1, "awaiting_session": 2, "blocked": 0 },
-        { "source": "content_work_items", "state": "ok", "awaiting_plan": 12, "queued": 5, "running": 3, "awaiting_session": 0, "blocked": 1 }
+        { "source": "job_tasks", "state": "ok", "awaiting_plan": null, "queued": 3, "running": 1, "awaiting_session": null, "blocked": null },
+        { "source": "content_work_items", "state": "ok", "awaiting_plan": null, "queued": 5, "running": 3, "awaiting_session": null, "blocked": 1 }
       ]
     }
   ]
@@ -132,8 +132,11 @@
 ```
 
 - `queues[].key` 取值即消费组 key；`queues` 是消费组维度的队列深度，与列表筛选维度 `task_group` 无关。
+- `queues[].concurrency` 在设置读取失败时为 `null`，前端显示为 `—`，不得回退成 1 冒充已生效的并发。
 - `sources[].state` 取值为 `ok` 或 `unavailable`；`unavailable` 时该来源的计数不得以 0 解释（REQ-OBS-005）。
 - `awaiting_plan` 由任务工厂的资格查询提供；工厂尚未落地的消费组返回 `null` 并在前端显示为“未接入”，不得显示为 0。
+- `awaiting_session` 与 `blocked` 同理：该状态尚未由运行时产生时返回 `null`。`blocked` 在 `content_work_items` 来源上已可用，计入 `blocked_config` 与 `deferred_provider`。
+- `repo_release_backoff` 来源把退避窗内的仓库计为 `queued`：它们的刷新工作已知且在等待，而不是未接入。
 
 ### 数据与存储（internal / Modify）
 
