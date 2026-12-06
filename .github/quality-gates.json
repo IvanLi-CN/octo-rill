@@ -16,7 +16,7 @@
       "require_merge_queue": false,
       "required_reviewers": [],
       "required_status_checks": {
-        "strict": true,
+        "strict": false,
         "integrations": {
           "Rust Source Quality": 15368,
           "Lint & Checks": 15368,
