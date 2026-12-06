@@ -114,8 +114,9 @@ reservation ref 是 append-only：更新与删除必须被规则禁止；保护�
 2. 从 `main` 创建 `release/v<version>` 分支，只修改 `VERSION`：
    - stable：`X.Y.Z`
    - prerelease：`X.Y.Z-rc.N`
-3. 使用 workflow 自身的 `GITHUB_TOKEN` 创建分支与 PR；commit 必须 signed。
-   - 由 `GITHUB_TOKEN` 创建的 PR 不会触发 `pull_request` workflow（GitHub 硬限制），因此 release workflow 自己执行同一套校验：diff 只含 `VERSION`、`VERSION` 与 reservation 一致、reservation 仍为 `claimed`，然后以正常 merge 合并。
+3. 发版 PR 由 owner 创建，而不是 workflow。
+   - `GITHUB_TOKEN` 创建的 PR 不触发 `pull_request` workflow（GitHub 硬限制），无法获得 required checks；`Review Policy Gate` 也无法豁免 `github-actions[bot]` 作者。
+   - 因此 workflow 只负责 reservation；owner 在 `release/v<version>` 分支上提交只含 `VERSION` 的 PR 并正常合并。
    - 不引入任何额外 secret、PAT 或 GitHub App。
 4. PR 只包含 `VERSION` 变更；body 包含 reservation ID、target、canonical version 与 compatibility 摘要。
 5. 启用受保护的 auto-merge；required checks 通过后合并。
@@ -270,7 +271,9 @@ PR required checks：
 ## Owner prerequisites
 
 - 门禁所有者对 ruleset 变更的明确授权。
-- 仓库允许 `GITHUB_TOKEN` 创建 pull request（`Actions permissions` 的 PR 创建开关）；不要求任何额外 secret、PAT 或 GitHub App。
+- `Actions permissions` 的 `Allow GitHub Actions to create and approve pull requests` 开启：workflow 需要写 `GITHUB_TOKEN` 以创建 reservation ref。
+- 不要求任何额外 secret、PAT 或 GitHub App。
+- owner 以本人身份创建发版 PR，以满足 required checks 与 `Review Policy Gate`。
 - 创建与保护 `refs/release-reservations/*` 的权限。
 - 部署 attestation 的授权提交者（由 owner 指定，若采用该阶段）。
 - SemVer governance 的 review/批准者。
