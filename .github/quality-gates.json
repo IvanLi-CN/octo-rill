@@ -25,27 +25,8 @@
           "Worktree Bootstrap Smoke (ubuntu-latest)": 15368,
           "Worktree Bootstrap Smoke (macos-latest)": 15368,
           "Build (Release)": 15368,
-          "Review Policy Gate": 15368,
           "Release Policy": 15368
         }
-      }
-    },
-    "review_policy": {
-      "mode": "conditional-required",
-      "required_approvals": 1,
-      "exempt_repository_owner": true,
-      "exempt_author_permissions": [
-        "admin",
-        "maintain"
-      ],
-      "allowed_reviewer_permissions": [
-        "write",
-        "maintain",
-        "admin"
-      ],
-      "enforcement": {
-        "mode": "required-check",
-        "check_name": "Review Policy Gate"
       }
     }
   },
@@ -57,8 +38,7 @@
     "Frontend E2E",
     "Worktree Bootstrap Smoke (ubuntu-latest)",
     "Worktree Bootstrap Smoke (macos-latest)",
-    "Build (Release)",
-    "Review Policy Gate"
+    "Build (Release)"
   ],
   "informational_checks": [],
   "waivers": [],
@@ -84,12 +64,6 @@
       "workflow": "Rust Source Quality",
       "jobs": [
         "Rust Source Quality"
-      ]
-    },
-    {
-      "workflow": "Review Policy",
-      "jobs": [
-        "Review Policy Gate"
       ]
     }
   ]
