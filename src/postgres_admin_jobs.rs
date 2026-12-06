@@ -127,28 +127,414 @@ pub(super) async fn overview(
         .bind(legacy_task_types())
         .fetch_one(pool)
         .await?;
-        let slots = sqlx::query_as::<_, (i64, i64)>(
-            "SELECT COUNT(*) FILTER (WHERE enabled = 1), COUNT(*) FROM public.daily_brief_hour_slots",
-        )
-        .fetch_one(pool)
-        .await?;
-        Ok::<_, sqlx::Error>((queued, running, failed_24h, succeeded_24h, slots.0, slots.1))
+        Ok::<_, sqlx::Error>((queued, running, failed_24h, succeeded_24h))
     }
     .await;
     match counts {
-        Ok((queued, running, failed_24h, succeeded_24h, enabled_slots, total_slots)) => {
+        Ok((queued, running, failed_24h, succeeded_24h)) => {
+            let now = Utc::now();
+            let queues = collect_queue_view(pool, &state, since, now).await;
             Json(json!({
                 "queued": queued,
                 "running": running,
                 "failed_24h": failed_24h,
                 "succeeded_24h": succeeded_24h,
-                "enabled_scheduled_slots": enabled_slots,
-                "total_scheduled_slots": total_slots,
+                "generated_at": now.to_rfc3339(),
+                "queues": queues,
             }))
             .into_response()
         }
         Err(error) => database_error(error, "admin jobs overview"),
     }
+}
+
+/// One queue-depth source for a single consumer group.
+#[derive(Debug, Serialize)]
+struct AdminJobQueueSource {
+    source: &'static str,
+    /// `ok` or `unavailable`. An unavailable source's counts are meaningless:
+    /// readers must not treat them as "no work".
+    state: &'static str,
+    /// Set once a task factory can report eligible-but-unplanned work.
+    awaiting_plan: Option<i64>,
+    queued: i64,
+    running: i64,
+    /// Set once the runtime produces that state.
+    awaiting_session: Option<i64>,
+    blocked: Option<i64>,
+}
+
+impl AdminJobQueueSource {
+    fn ok(source: &'static str) -> Self {
+        Self {
+            source,
+            state: "ok",
+            awaiting_plan: None,
+            queued: 0,
+            running: 0,
+            awaiting_session: None,
+            blocked: None,
+        }
+    }
+
+    fn unavailable(source: &'static str) -> Self {
+        Self {
+            state: "unavailable",
+            ..Self::ok(source)
+        }
+    }
+}
+
+/// Queue depth for one consumer group, in the shape the job center renders.
+#[derive(Debug, Serialize)]
+struct AdminJobQueueView {
+    key: &'static str,
+    label: &'static str,
+    /// `None` when the persisted setting could not be read.
+    concurrency: Option<usize>,
+    oldest_wait_seconds: Option<i64>,
+    failed_24h: i64,
+    sources: Vec<AdminJobQueueSource>,
+}
+
+/// Job-task depth per consumer group.
+#[derive(Debug, Default, Clone)]
+struct ConsumerGroupTaskCounts {
+    queued: i64,
+    running: i64,
+    oldest_queued: Option<DateTime<Utc>>,
+}
+
+const STAR_EPOCH_STATUS_SQL: &str = "SELECT status, COUNT(*)::bigint FROM public.star_sync_epochs \
+     WHERE status IN ('queued', 'running') GROUP BY status";
+const RELEASE_WORK_ITEM_STATUS_SQL: &str = "SELECT status, COUNT(*)::bigint FROM public.repo_release_work_items \
+     WHERE status IN ('pending', 'running', 'deferred') GROUP BY status";
+const CONTENT_WORK_STATUS_SQL: &str = "SELECT status, COUNT(*)::bigint FROM public.content_work_items \
+     WHERE pipeline = 'polishing' \
+       AND status IN ('queued', 'running', 'blocked_config', 'deferred_provider') \
+     GROUP BY status";
+
+/// Asset the queue view for every declared consumer group.
+///
+/// Each source keeps its own availability: a failing side query must not turn
+/// the whole view into zeros.
+async fn collect_queue_view(
+    pool: &PgPool,
+    state: &PostgresServerState,
+    since: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Vec<AdminJobQueueView> {
+    let job_tasks = load_group_task_counts(pool).await;
+    let failures = load_group_24h_failures(pool, since).await;
+    let epochs = load_status_counts(pool, STAR_EPOCH_STATUS_SQL).await;
+    let release_items = load_status_counts(pool, RELEASE_WORK_ITEM_STATUS_SQL).await;
+    let backoff = load_repo_release_backoff(pool).await;
+    let content = load_status_counts(pool, CONTENT_WORK_STATUS_SQL).await;
+    let brief_backlog = load_brief_backlog(
+        pool,
+        state.auth_ext.default_daily_brief_time_zone.as_str(),
+        state.auth_ext.default_daily_brief_local_time,
+        now,
+    )
+    .await;
+    let job_tasks_ok = job_tasks.is_ok() && failures.is_ok();
+
+    let mut views = Vec::new();
+    for group in admin_job_groups::consumer_groups() {
+        let counts = job_tasks
+            .as_ref()
+            .ok()
+            .and_then(|map| map.get(group.key))
+            .cloned()
+            .unwrap_or_default();
+        let failed_24h = failures
+            .as_ref()
+            .ok()
+            .and_then(|map| map.get(group.key).copied())
+            .unwrap_or(0);
+        let mut sources = Vec::new();
+        if job_tasks_ok {
+            let mut job_source = AdminJobQueueSource::ok("job_tasks");
+            job_source.queued = counts.queued;
+            job_source.running = counts.running;
+            sources.push(job_source);
+        } else {
+            sources.push(AdminJobQueueSource::unavailable("job_tasks"));
+        }
+        match group.key {
+            "star" => sources.push(status_source(
+                "star_sync_epochs",
+                &epochs,
+                "queued",
+                "running",
+                &[],
+            )),
+            "release" => {
+                sources.push(status_source(
+                    "repo_release_work_items",
+                    &release_items,
+                    "pending",
+                    "running",
+                    &["deferred"],
+                ));
+                sources.push(backoff_source(&backoff));
+            }
+            "brief" => sources.push(backlog_source(&brief_backlog)),
+            "polish" => sources.push(status_source(
+                "content_work_items",
+                &content,
+                "queued",
+                "running",
+                // A configuration or provider block is not runnable work: it
+                // waits on a condition, not on a claim slot.
+                &["blocked_config", "deferred_provider"],
+            )),
+            _ => {}
+        }
+        views.push(AdminJobQueueView {
+            key: group.key,
+            label: group.label,
+            concurrency: crate::postgres_worker::desired_loop_count(pool, group).await,
+            oldest_wait_seconds: counts
+                .oldest_queued
+                .map(|oldest| (now - oldest).num_seconds().max(0)),
+            failed_24h,
+            sources,
+        });
+    }
+    views
+}
+
+fn status_source(
+    source: &'static str,
+    counts: &Result<HashMap<String, i64>, sqlx::Error>,
+    queued_key: &str,
+    running_key: &str,
+    blocked_keys: &[&str],
+) -> AdminJobQueueSource {
+    let Ok(counts) = counts else {
+        return AdminJobQueueSource::unavailable(source);
+    };
+    let mut entry = AdminJobQueueSource::ok(source);
+    entry.queued = counts.get(queued_key).copied().unwrap_or(0);
+    entry.running = counts.get(running_key).copied().unwrap_or(0);
+    if !blocked_keys.is_empty() {
+        entry.blocked = Some(
+            blocked_keys
+                .iter()
+                .map(|key| counts.get(*key).copied().unwrap_or(0))
+                .sum(),
+        );
+    }
+    entry
+}
+
+fn backoff_source(backoff: &Result<i64, sqlx::Error>) -> AdminJobQueueSource {
+    match backoff {
+        Ok(total) => {
+            // Repositories inside a durable backoff window: their refresh work
+            // is known and waiting, which is what "queued" means here.
+            let mut entry = AdminJobQueueSource::ok("repo_release_backoff");
+            entry.queued = *total;
+            entry
+        }
+        Err(_) => AdminJobQueueSource::unavailable("repo_release_backoff"),
+    }
+}
+
+fn backlog_source(backlog: &Result<i64, sqlx::Error>) -> AdminJobQueueSource {
+    match backlog {
+        Ok(total) => {
+            let mut entry = AdminJobQueueSource::ok("briefs_backlog");
+            entry.queued = *total;
+            entry
+        }
+        Err(_) => AdminJobQueueSource::unavailable("briefs_backlog"),
+    }
+}
+
+async fn load_group_task_counts(
+    pool: &PgPool,
+) -> Result<HashMap<&'static str, ConsumerGroupTaskCounts>, sqlx::Error> {
+    let rows = sqlx::query_as::<_, (String, String, i64, Option<DateTime<Utc>>)>(
+        "SELECT task_type, status, COUNT(*)::bigint, MIN(created_at)
+         FROM public.job_tasks
+         WHERE status IN ('queued', 'running')
+         GROUP BY task_type, status",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(merge_group_task_counts(rows))
+}
+
+/// Fold `(task_type, status, total, oldest_created_at)` rows into group depth.
+///
+/// A type outside every group is imported history: readable in the job center,
+/// but never current queue depth.
+fn merge_group_task_counts(
+    rows: Vec<(String, String, i64, Option<DateTime<Utc>>)>,
+) -> HashMap<&'static str, ConsumerGroupTaskCounts> {
+    let mut counts: HashMap<&'static str, ConsumerGroupTaskCounts> = HashMap::new();
+    for (task_type, status, total, oldest) in rows {
+        let Some(group) = admin_job_groups::consumer_group_for_task_type(&task_type) else {
+            continue;
+        };
+        let entry = counts.entry(group.key).or_default();
+        match status.as_str() {
+            "queued" => {
+                entry.queued += total;
+                entry.oldest_queued = match (entry.oldest_queued, oldest) {
+                    (Some(current), Some(candidate)) => Some(current.min(candidate)),
+                    (None, Some(candidate)) => Some(candidate),
+                    (current, None) => current,
+                };
+            }
+            "running" => entry.running += total,
+            _ => {}
+        }
+    }
+    counts
+}
+
+async fn load_group_24h_failures(
+    pool: &PgPool,
+    since: DateTime<Utc>,
+) -> Result<HashMap<&'static str, i64>, sqlx::Error> {
+    let rows = sqlx::query_as::<_, (String, i64)>(
+        "SELECT task_type, COUNT(*)::bigint
+         FROM public.job_tasks
+         WHERE status = 'failed' AND finished_at IS NOT NULL AND finished_at >= $1
+         GROUP BY task_type",
+    )
+    .bind(since)
+    .fetch_all(pool)
+    .await?;
+    Ok(merge_group_failures(rows))
+}
+
+fn merge_group_failures(rows: Vec<(String, i64)>) -> HashMap<&'static str, i64> {
+    let mut failed: HashMap<&'static str, i64> = HashMap::new();
+    for (task_type, total) in rows {
+        let Some(group) = admin_job_groups::consumer_group_for_task_type(&task_type) else {
+            continue;
+        };
+        *failed.entry(group.key).or_insert(0) += total;
+    }
+    failed
+}
+
+async fn load_status_counts(
+    pool: &PgPool,
+    sql: &'static str,
+) -> Result<HashMap<String, i64>, sqlx::Error> {
+    let rows = sqlx::query_as::<_, (String, i64)>(sql)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().collect())
+}
+
+async fn load_repo_release_backoff(pool: &PgPool) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*)::bigint FROM public.repo_release_sync_state
+         WHERE backoff_until IS NOT NULL
+           AND pg_input_is_valid(backoff_until, 'timestamptz')
+           AND backoff_until::timestamptz > now()",
+    )
+    .fetch_one(pool)
+    .await
+}
+
+/// Users whose local brief window has closed without a visible snapshot.
+///
+/// Visibility goes through `briefs::brief_snapshot_is_visible`, the same rule
+/// the dashboard applies: a second SQL-side approximation would let the queue
+/// view count rows the dashboard hides. A window that has not closed yet is not
+/// a backlog, and never a disabled hour slot's business: those users are owed a
+/// brief whether or not a slot is currently enabled.
+async fn load_brief_backlog(
+    pool: &PgPool,
+    default_time_zone: &str,
+    default_local_time: chrono::NaiveTime,
+    now: DateTime<Utc>,
+) -> Result<i64, sqlx::Error> {
+    let schedule = sqlx::query_scalar::<_, String>(
+        "SELECT daily_brief_schedule_local_time FROM public.admin_runtime_settings WHERE id = 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    let local_time = schedule
+        .as_deref()
+        .and_then(|raw| crate::briefs::parse_daily_brief_local_time(raw).ok())
+        .unwrap_or(default_local_time);
+    let users = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT id, daily_brief_time_zone FROM public.users
+         WHERE is_disabled = 0 AND paused_at IS NULL
+         ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut owed = 0_i64;
+    for (user_id, time_zone) in users {
+        let preferences = crate::briefs::DailyBriefPreferences {
+            local_time,
+            time_zone: crate::briefs::resolve_daily_brief_time_zone(
+                default_time_zone,
+                time_zone.as_deref(),
+            ),
+        };
+        let Ok(key_date) = crate::briefs::key_date_for_now(&preferences, now) else {
+            continue;
+        };
+        let Ok(window) = crate::briefs::compute_daily_window_for_key_date(&preferences, key_date)
+        else {
+            continue;
+        };
+        if window.end_utc > now {
+            continue;
+        }
+        let key_date_text = key_date.to_string();
+        let row = sqlx::query_as::<
+            _,
+            (
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                String,
+                String,
+            ),
+        >(
+            "SELECT window_start_utc::text, window_end_utc::text, effective_time_zone,
+                    effective_local_boundary, generation_source, updated_at::text
+             FROM public.briefs
+             WHERE user_id = $1 AND date = $2
+             ORDER BY updated_at DESC, id DESC
+             LIMIT 1",
+        )
+        .bind(&user_id)
+        .bind(&key_date_text)
+        .fetch_optional(pool)
+        .await?;
+        let visible = row.is_some_and(
+            |(start, end, zone, boundary, generation_source, updated_at)| {
+                crate::briefs::brief_snapshot_is_visible(
+                    &key_date_text,
+                    start.as_deref(),
+                    end.as_deref(),
+                    zone.as_deref(),
+                    boundary.as_deref(),
+                    &generation_source,
+                    &updated_at,
+                    &preferences,
+                    now,
+                )
+            },
+        );
+        if !visible {
+            owed += 1;
+        }
+    }
+    Ok(owed)
 }
 
 // ------------------------------------------------------- plan task catalogue
@@ -2122,6 +2508,59 @@ async fn load_llm_event_batch(pool: &PgPool, cursor: &StreamCursor) -> Vec<LlmSt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_view_groups_job_rows_and_drops_ungrouped_types() {
+        let now = Utc::now();
+        let rows = vec![
+            (
+                "sync.starred".to_owned(),
+                "queued".to_owned(),
+                2_i64,
+                Some(now - chrono::Duration::seconds(30)),
+            ),
+            (
+                "sync.notifications".to_owned(),
+                "queued".to_owned(),
+                1_i64,
+                Some(now - chrono::Duration::seconds(90)),
+            ),
+            (
+                "sync.starred".to_owned(),
+                "running".to_owned(),
+                1_i64,
+                Some(now),
+            ),
+            (
+                "sync.subscriptions".to_owned(),
+                "queued".to_owned(),
+                5_i64,
+                Some(now),
+            ),
+        ];
+        let counts = merge_group_task_counts(rows);
+        let star = counts.get("star").expect("star group");
+        assert_eq!(star.queued, 3);
+        assert_eq!(star.running, 1);
+        // The oldest queued row decides how long the group has been waiting.
+        assert_eq!(
+            star.oldest_queued,
+            Some(now - chrono::Duration::seconds(90))
+        );
+        // An imported-only type contributes to no group at all.
+        assert_eq!(counts.len(), 1);
+    }
+
+    #[test]
+    fn queue_view_failures_are_grouped_and_ungrouped_types_are_dropped() {
+        let rows = vec![
+            ("brief.generate".to_owned(), 2_i64),
+            ("sync.subscriptions".to_owned(), 7_i64),
+        ];
+        let failed = merge_group_failures(rows);
+        assert_eq!(failed.get("brief").copied(), Some(2));
+        assert_eq!(failed.len(), 1);
+    }
 
     #[test]
     fn postgres_admin_jobs_task_group_keys_derive_from_group_table() {

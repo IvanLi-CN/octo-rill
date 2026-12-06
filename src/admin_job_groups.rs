@@ -401,6 +401,18 @@ pub(crate) fn find_consumer_group(key: &str) -> Option<&'static AdminJobConsumer
         .find(|group| group.key == key)
 }
 
+/// The consumer group that owns a task type, if any.
+///
+/// `None` means the type belongs to no group: imported history, or a type that
+/// was added without a group. Only a group's types count as queue depth.
+pub(crate) fn consumer_group_for_task_type(
+    task_type: &str,
+) -> Option<&'static AdminJobConsumerGroup> {
+    ADMIN_JOB_CONSUMER_GROUPS
+        .iter()
+        .find(|group| group.task_types.contains(&task_type))
+}
+
 /// Claim allow-list for one consumer group, in the worker's claim contract shape.
 ///
 /// An unknown key yields an empty list, which the claim path treats as "claim
@@ -747,11 +759,8 @@ mod tests {
 
     #[test]
     fn consumer_group_assignment_matches_the_declared_surface() {
-        let group_of = |task_type: &str| {
-            consumer_groups()
-                .find(|group| group.task_types.contains(&task_type))
-                .map(|group| group.key)
-        };
+        let group_of =
+            |task_type: &str| consumer_group_for_task_type(task_type).map(|group| group.key);
         assert_eq!(
             group_of(crate::postgres_tasks::TASK_SYNC_STARRED),
             Some("star")

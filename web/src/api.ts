@@ -785,13 +785,30 @@ export type ReactionTokenCheckResponse = {
 	message: string;
 	owner: ReactionTokenOwnerSummary | null;
 };
+export type AdminJobsQueueSource = {
+	source: string;
+	state: "ok" | "unavailable";
+	awaiting_plan: number | null;
+	queued: number;
+	running: number;
+	awaiting_session: number | null;
+	blocked: number | null;
+};
+export type AdminJobsQueueView = {
+	key: string;
+	label: string;
+	concurrency: number | null;
+	oldest_wait_seconds: number | null;
+	failed_24h: number;
+	sources: AdminJobsQueueSource[];
+};
 export type AdminJobsOverviewResponse = {
 	queued: number;
 	running: number;
 	failed_24h: number;
 	succeeded_24h: number;
-	enabled_scheduled_slots: number;
-	total_scheduled_slots: number;
+	generated_at: string;
+	queues: AdminJobsQueueView[];
 };
 export type AdminDashboardBusinessCounts = {
 	ok: number;

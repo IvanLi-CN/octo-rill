@@ -375,7 +375,10 @@ async fn run_recovery_until_shutdown(pool: PgPool, mut shutdown: watch::Receiver
 ///
 /// `None` means the setting could not be read: the supervisor keeps the
 /// previous count rather than resizing the pool on a transient read error.
-async fn desired_loop_count(pool: &PgPool, group: &AdminJobConsumerGroup) -> Option<usize> {
+pub(crate) async fn desired_loop_count(
+    pool: &PgPool,
+    group: &AdminJobConsumerGroup,
+) -> Option<usize> {
     match group.concurrency {
         AdminJobConsumerConcurrency::Single => Some(1),
         AdminJobConsumerConcurrency::RepoReleaseWorkerConcurrency => {

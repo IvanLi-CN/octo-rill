@@ -757,8 +757,8 @@ async function installAdminJobsMocks(
 				running: 1,
 				failed_24h: 1,
 				succeeded_24h: 3,
-				enabled_scheduled_slots: slots.filter((slot) => slot.enabled).length,
-				total_scheduled_slots: slots.length,
+				generated_at: "2026-03-01T00:00:00Z",
+				queues: [],
 			});
 		}
 

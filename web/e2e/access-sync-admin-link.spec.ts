@@ -211,8 +211,8 @@ test("dashboard sync click creates the same access-refresh task visible in admin
 				running: 0,
 				failed_24h: accessTaskVisible ? 1 : 0,
 				succeeded_24h: 0,
-				enabled_scheduled_slots: 12,
-				total_scheduled_slots: 24,
+				generated_at: "2026-03-01T00:00:00Z",
+				queues: [],
 			});
 		}
 
