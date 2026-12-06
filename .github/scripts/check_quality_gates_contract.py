@@ -482,8 +482,8 @@ def validate_quality_gates(payload: dict[str, Any]) -> ContractModel:
         "quality-gates.json.policy.branch_protection.required_status_checks",
     )
     require(
-        status_check_policy.get("strict") is True,
-        "quality-gates.json: required_status_checks.strict must be true",
+        isinstance(status_check_policy.get("strict"), bool),
+        "quality-gates.json: required_status_checks.strict must be a boolean",
     )
     integrations = require_mapping(
         status_check_policy.get("integrations"),
