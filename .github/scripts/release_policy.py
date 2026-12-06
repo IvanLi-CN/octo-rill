@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 API_VERSION = "2022-11-28"
-RESERVATION_REF_PREFIX = "refs/release-reservations/"
+RESERVATION_REF_PREFIX = "refs/release-states/"
 RESERVATION_PATH = "reservation.json"
 STABLE_TAG_RE = re.compile(r"^v?(?P<version>\d+\.\d+\.\d+)$")
 PRERELEASE_TAG_RE = re.compile(r"^v?(?P<version>\d+\.\d+\.\d+)-rc\.(?P<number>[1-9]\d*)$")
@@ -184,17 +184,6 @@ class GitHub:
         if status == 422:
             raise PolicyError(f"reservation conflict: {ref} already exists")
 
-    def update_ref(self, full_ref: str, sha: str, previous: str) -> None:
-        ref = full_ref.removeprefix("refs/")
-        status, _ = self._request(
-            "PATCH",
-            f"/repos/{self.repo}/git/refs/{ref}",
-            body={"sha": sha, "force": False},
-            allow=(422,),
-        )
-        if status == 422:
-            raise PolicyError(f"reservation ref {ref} moved; refusing non fast-forward update")
-
     def pull_requests_for_commit(self, sha: str) -> list[dict[str, Any]]:
         _, payload = self._request(
             "GET", f"/repos/{self.repo}/commits/{sha}/pulls?per_page=100"
@@ -207,23 +196,51 @@ class GitHub:
 # --------------------------------------------------------------------------
 
 
-def reservation_ref(version: str) -> str:
-    return f"{RESERVATION_REF_PREFIX}v{version}"
+def reservation_ref(version: str, state: str = "claimed") -> str:
+    return f"{RESERVATION_REF_PREFIX}v{version}/{state}"
+
+
+STATE_ORDER = ("claimed", "bound", "released", "deployed", "abandoned")
+
+
+def list_state_refs(client: "GitHub", version: str) -> dict[str, str]:
+    """Return the existing state refs for a version, state -> commit SHA."""
+    prefix = f"{RESERVATION_REF_PREFIX}v{version}/"
+    quoted = urllib.parse.quote(f"release-states/v{version}/", safe="/")
+    _, payload = client._request(
+        "GET", f"/repos/{client.repo}/git/matching-refs/{quoted}"
+    )
+    result: dict[str, str] = {}
+    for item in payload or []:
+        ref = str(item.get("ref", ""))
+        if not ref.startswith(prefix):
+            continue
+        state = ref[len(prefix):]
+        if state in STATE_ORDER:
+            result[state] = str(item["object"]["sha"])
+    return result
+
+
+def current_state(refs: dict[str, str]) -> str | None:
+    for state in reversed(STATE_ORDER):
+        if state in refs:
+            return state
+    return None
 
 
 def read_reservation(client: GitHub, version: str) -> dict[str, Any] | None:
-    ref = reservation_ref(version)
-    payload = client.get_ref(ref)
-    if payload is None:
+    refs = list_state_refs(client, version)
+    state = current_state(refs)
+    if state is None:
         return None
-    sha = str(payload["object"]["sha"])
+    sha = refs[state]
     raw = client.read_file(sha, RESERVATION_PATH)
     if raw is None:
-        raise PolicyError(f"reservation {ref} is missing {RESERVATION_PATH}")
+        raise PolicyError(f"reservation for v{version} is missing {RESERVATION_PATH}")
     data = json.loads(raw)
     if not isinstance(data, dict):
-        raise PolicyError(f"reservation {ref} must decode to an object")
-    data["_ref"] = ref
+        raise PolicyError(f"reservation for v{version} must decode to an object")
+    data["_ref"] = reservation_ref(version, state)
     data["_commit"] = sha
     return data
 
@@ -310,9 +327,9 @@ def cmd_reserve(args: argparse.Namespace) -> int:
     }
     content = json.dumps(reservation, indent=2, sort_keys=True) + "\n"
     commit = client.commit_files(head, f"release: reserve v{version}", RESERVATION_PATH, content)
-    client.create_ref(reservation_ref(version), commit)
+    client.create_ref(reservation_ref(version, "claimed"), commit)
 
-    write_output("reservation_ref", reservation_ref(version))
+    write_output("reservation_ref", reservation_ref(version, "claimed"))
     write_output("reservation_commit", commit)
     print(f"release_policy: reserved v{version} at {reservation_ref(version)}")
     return 0
@@ -376,7 +393,10 @@ def cmd_record_state(args: argparse.Namespace) -> int:
     commit = client.commit_files(
         parent, f"release: {version} -> {new_state}", RESERVATION_PATH, content
     )
-    client.update_ref(reservation_ref(version), commit, parent)
+    # State refs are append-only: each transition adds a new ref and no
+    # existing ref is ever patched. A job token cannot update refs created by
+    # another workflow run, so creation is the only portable write.
+    client.create_ref(reservation_ref(version, new_state), commit)
 
     write_output("reservation_commit", commit)
     write_output("state", new_state)
@@ -388,7 +408,7 @@ def is_version_only_pr(changed_files: list[str], body: str) -> bool:
     """A release PR changes only VERSION and declares its reservation."""
     if changed_files != ["VERSION"]:
         return False
-    return "refs/release-reservations/" in body
+    return "refs/release-states/" in body
 
 
 def cmd_validate_release_pr(args: argparse.Namespace) -> int:
@@ -559,12 +579,12 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     }
     content = json.dumps(reservation, indent=2, sort_keys=True) + "\n"
     commit = client.commit_files(head, f"release: reserve v{version}", RESERVATION_PATH, content)
-    client.create_ref(reservation_ref(version), commit)
+    client.create_ref(reservation_ref(version, "claimed"), commit)
 
     write_output("version", version)
     write_output("baseline", baseline)
     write_output("branch", f"release/v{version}")
-    write_output("reservation_ref", reservation_ref(version))
+    write_output("reservation_ref", reservation_ref(version, "claimed"))
     write_output("source_sha", head)
     print(f"release_policy: reserved v{version} (baseline {baseline})")
     print(f"release_policy: next step is a human-authored PR on branch release/v{version}")

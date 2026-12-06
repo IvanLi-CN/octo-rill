@@ -72,7 +72,7 @@ explicit target 必须大于 baseline；prerelease 必须匹配 `X.Y.Z-rc.N` 且
 在任何 version-only PR、tag、artifact 或 deploy 之前，创建：
 
 ```text
-refs/release-reservations/<canonical-version>
+refs/release-states/<canonical-version>/<state>
 ```
 
 该 ref 指向一个只包含 `reservation.json` 的 commit。创建必须是原子的：ref 已存在即冲突，不覆盖。
@@ -246,7 +246,7 @@ PR required checks：
 分支与 ref：
 
 - `main`：PR-only、signed commits、禁止 direct push/force push/deletion。
-- `refs/release-reservations/*`：append-only，禁止 update/delete；保护规则由门禁所有者授权后建立。
+- `refs/release-states/*`：append-only，禁止 update/delete；保护规则由门禁所有者授权后建立。
 - `record-deploy`：owner-only；默认不增加 Deploy environment。
 - 旧 `Release intent label gate`：在获得明确授权后从 required checks 与 workflow 中移除；当前仍是阻塞项。
 
@@ -274,7 +274,7 @@ PR required checks：
 - `Actions permissions` 的 `Allow GitHub Actions to create and approve pull requests` 开启：workflow 需要写 `GITHUB_TOKEN` 以创建 reservation ref。
 - 不要求任何额外 secret、PAT 或 GitHub App。
 - owner 以本人身份创建发版 PR，以满足 required checks 与 `Review Policy Gate`。
-- 创建与保护 `refs/release-reservations/*` 的权限。
+- 创建与保护 `refs/release-states/*` 的权限。
 - 部署 attestation 的授权提交者（由 owner 指定，若采用该阶段）。
 - SemVer governance 的 review/批准者。
 - 不需要 Dockrev 凭证或 Dockrev API 访问。

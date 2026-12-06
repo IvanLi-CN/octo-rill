@@ -6,7 +6,7 @@
 - `.github/workflows/release-policy.yml`：`Release Policy` required check，从 trusted base 运行 `check-pr`。
 - `.github/workflows/release.yml`：仅 `workflow_dispatch`，输入为 `release_target` 或 `recover_version`；不再监听 `push@main`，不读取 PR label。
 - `.github/quality-gates.json`：`Release Policy` 取代 `Release intent label gate`。
-- `refs/release-reservations/v<version>`：append-only reservation，状态 `claimed → bound → released → deployed`。
+- `refs/release-states/v<version>/<state>`：append-only 状态 ref，状态 `claimed → bound → released → deployed`；每次转移只新建 ref，从不 PATCH。
 
 ## 已删除
 
@@ -28,6 +28,6 @@
 ## 剩余缺口
 
 - `Release Policy` 尚未加入 GitHub ruleset；`Release intent label gate` 仍是 live required check。
-- `refs/release-reservations/*` 的 append-only 保护尚未在远端建立。
+- `refs/release-states/*` 的远端保护规则尚未建立（结构上已 append-only：从不 PATCH 已有 ref）。
 - `record-deploy` 命令尚未实现；`deployed` 状态只能通过 `record-state` 手动写入。
 - 首个 manual release 尚未执行。
