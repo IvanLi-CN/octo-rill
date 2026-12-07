@@ -30,7 +30,7 @@ if grep -R -n -E '^[[:space:]]*runs-on:[[:space:]]+ubuntu-latest[[:space:]]*$' \
   exit 1
 fi
 
-for workflow in ci.yml docs-pages.yml release.yml release-policy.yml review-policy.yml rust-source-quality.yml; do
+for workflow in ci.yml docs-pages.yml release.yml release-policy.yml rust-source-quality.yml; do
   if ! grep -q -F 'FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true' "$repo_root/.github/workflows/$workflow"; then
     echo "workflow $workflow must force JavaScript actions onto Node24" >&2
     exit 1
@@ -108,23 +108,30 @@ mkdir -p "$review_repo"
 cp -R "$repo_root/.github" "$review_repo/.github"
 python3 - <<'PY' "$review_repo"
 from pathlib import Path
+import json
 import sys
 
 repo = Path(sys.argv[1])
-path = repo / ".github/workflows/review-policy.yml"
-text = path.read_text()
-needle = 'git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.ref }}"\n'
-if needle not in text:
-    raise SystemExit("failed to locate review-policy trusted-source fetch")
-path.write_text(text.replace(needle, "", 1))
+path = repo / ".github/quality-gates.json"
+payload = json.loads(path.read_text())
+payload["policy"]["review_policy"] = {
+    "mode": "conditional-required",
+    "required_approvals": 1,
+    "exempt_repository_owner": True,
+    "exempt_author_permissions": ["admin", "maintain"],
+    "allowed_reviewer_permissions": ["write", "maintain", "admin"],
+    "enforcement": {"mode": "required-check", "check_name": "Review Policy Gate"},
+}
+payload["required_checks"].append("Review Policy Gate")
+payload["policy"]["branch_protection"]["required_status_checks"]["integrations"]["Review Policy Gate"] = 15368
+payload["expected_pr_workflows"].append({"workflow": "Review Policy", "jobs": ["Review Policy Gate"]})
+path.write_text(json.dumps(payload, indent=2) + "\n")
 PY
 
 if python3 "$repo_root/.github/scripts/check_quality_gates_contract.py" --repo-root "$review_repo" --profile final >/dev/null 2>"$tmp_dir/review.log"; then
-  echo "expected review-policy trusted-source drift to fail" >&2
+  echo "expected workflow review gate without review-policy.yml to fail" >&2
   exit 1
 fi
-
-grep -q "review-policy.yml: trusted-source fetch drifted" "$tmp_dir/review.log"
 
 runner_repo="$tmp_dir/runner-repo"
 mkdir -p "$runner_repo"
@@ -188,12 +195,7 @@ cases = (
         "group: ci-${{ github.ref }}",
         "ci.yml.concurrency.group drifted",
     ),
-    (
-        "review-policy.yml",
-        "group: review-policy-${{ github.event_name == 'pull_request' && github.event.action == 'edited' && format('metadata-{0}', github.run_id) || github.event.pull_request.number || github.run_id }}",
-        "group: review-policy-${{ github.event.pull_request.number || github.run_id }}",
-        "review-policy.yml.concurrency.group drifted",
-    ),
+
 )
 
 for workflow, expected, replacement, failure in cases:

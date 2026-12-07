@@ -235,13 +235,20 @@ fn release_reading_reference_url_is_allowed(raw: &str) -> bool {
         && url.path() != "/"
 }
 
-fn release_reading_text_is_low_value(text: &str) -> bool {
+/// Whether `text` is nothing but a version, optionally behind the release words
+/// a model likes to add (`Release v1.2.0`).
+pub(crate) fn release_reading_text_is_pure_version(text: &str) -> bool {
     let normalized = text.trim().to_ascii_lowercase();
     let version_only = normalized
         .strip_prefix("release ")
         .or_else(|| normalized.strip_prefix("version "))
         .unwrap_or(&normalized)
         .trim_start_matches('v');
+    semver::Version::parse(version_only).is_ok()
+}
+
+fn release_reading_text_is_low_value(text: &str) -> bool {
+    let normalized = text.trim().to_ascii_lowercase();
     normalized.starts_with("相关链接")
         || normalized.starts_with("来源")
         || normalized.starts_with("实现依据")
@@ -249,11 +256,104 @@ fn release_reading_text_is_low_value(text: &str) -> bool {
         || (normalized.starts_with("由 ") && normalized.contains("提交"))
         || normalized.starts_with("http://")
         || normalized.starts_with("https://")
-        || semver::Version::parse(version_only).is_ok()
+        || release_reading_text_is_pure_version(text)
         || matches!(
             normalized.as_str(),
             "版本更新" | "更新要点" | "发布说明" | "版本发布" | "稳定版更新" | "补丁更新"
         )
+}
+
+/// A version string as the comparison sees it: trimmed, with one leading `v` or
+/// `V` removed. Case stays significant, so `2.0.0-RC.1` and `2.0.0-rc.1` are
+/// different versions.
+fn release_version_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
+        .to_owned()
+}
+
+/// Every version form the tag itself can name, each already reduced to a key.
+///
+/// Only decoration is removed from the tag: repository prefixes, npm scopes,
+/// path segments, one leading `v`, build metadata, and a `major.minor` form of a
+/// plain `x.y.0` Release. A date, prerelease label or extra segment is part of
+/// the tag's identity, so a report that drops one is not the same Release.
+fn release_version_forms(tag: &str) -> Vec<String> {
+    let tag = tag.trim();
+    let mut forms: Vec<String> = Vec::new();
+    if tag.is_empty() {
+        return forms;
+    }
+    let mut candidates = vec![tag.to_owned()];
+    if let Some(segment) = tag.rsplit('/').next() {
+        candidates.push(segment.to_owned());
+    }
+    if let Some(segment) = tag.rsplit('@').next() {
+        candidates.push(segment.to_owned());
+    }
+    for candidate in &candidates {
+        // The tag itself, and the version-bearing tail that follows repository,
+        // scope or path decoration (`chrome-devtools-mcp-v1.0.0` → `1.0.0`,
+        // `Android-Dex-v.0.3` → `0.3`). Each one carries the semver-derived
+        // forms, so a prefixed tag keeps the build-dropped form of its tail.
+        let mut versions = vec![candidate.to_owned()];
+        if let Some(start) = candidate.find(|character: char| character.is_ascii_digit()) {
+            versions.push(candidate[start..].to_owned());
+        }
+        for version in &versions {
+            let push = |forms: &mut Vec<String>, raw: &str| {
+                let key = release_version_key(raw);
+                if !key.is_empty() && !forms.contains(&key) {
+                    forms.push(key);
+                }
+            };
+            push(&mut forms, version);
+            let key = release_version_key(version);
+            if let Ok(parsed) = semver::Version::parse(&key) {
+                // Build metadata never changes a version's precedence.
+                if !parsed.build.is_empty() {
+                    let prerelease = if parsed.pre.is_empty() {
+                        String::new()
+                    } else {
+                        format!("-{}", parsed.pre)
+                    };
+                    push(
+                        &mut forms,
+                        &format!(
+                            "{}.{}.{}{}",
+                            parsed.major, parsed.minor, parsed.patch, prerelease
+                        ),
+                    );
+                }
+                if parsed.pre.is_empty() && parsed.build.is_empty() && parsed.patch == 0 {
+                    push(&mut forms, &format!("{}.{}", parsed.major, parsed.minor));
+                }
+            }
+        }
+    }
+    forms
+}
+
+/// Whether a model-reported reading version names the Release the tag names.
+///
+/// The tag is authoritative, so a model that drops decoration (`v1.2.3` →
+/// `1.2.3`, `@scope/pkg@1.2.3` → `1.2.3`, `chrome-devtools-mcp-v1.0.0` →
+/// `1.0.0`) still names the same Release. The report is compared against the
+/// forms derived from the tag rather than against numbers extracted from both
+/// sides: two tags that differ in a prerelease label (`-rc.1` vs `-beta.1`),
+/// a build number, a date or a segment are different Releases and stay a
+/// contract failure.
+pub(crate) fn release_reading_version_matches(version: &str, tag: &str) -> bool {
+    let reported = release_version_key(version);
+    if reported.is_empty() {
+        return false;
+    }
+    release_version_forms(tag)
+        .iter()
+        .any(|form| form == &reported)
 }
 
 /// One translation result as returned by both runtimes.

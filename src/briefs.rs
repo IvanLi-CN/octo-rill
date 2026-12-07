@@ -12,6 +12,64 @@ use crate::{admin_runtime, config::AppConfig, state::AppState};
 
 pub const DEFAULT_DAILY_BRIEF_TIME_ZONE: &str = "Asia/Shanghai";
 pub const NATURAL_DAY_DAILY_BRIEF_BOUNDARY: &str = "00:00";
+
+/// The `briefs.generation_source` vocabulary.
+///
+/// The column has no `CHECK` on imported rows, so every reader and writer has to
+/// agree on one set: the dashboard fold, the release-detail visibility fallback,
+/// the retry lane and the brief engine all resolve it from here instead of
+/// re-encoding the strings.
+pub mod generation_source {
+    /// Imported SQLite snapshot; only the history recompute rewrites it.
+    pub const LEGACY: &str = "legacy";
+    /// Snapshot written by the daily-slot lane or by a scheduled retry.
+    pub const SCHEDULED: &str = "scheduled";
+    /// Snapshot written for an explicit user request.
+    pub const MANUAL: &str = "manual";
+    /// Snapshot rewritten by `brief.history_recompute`.
+    pub const HISTORY_RECOMPUTE: &str = "history_recompute";
+    /// A history recompute that could not rebuild the stored window.
+    pub const HISTORY_RECOMPUTE_FAILED: &str = "history_recompute_failed";
+    /// Snapshot rewritten by `brief.refresh_content`.
+    pub const CONTENT_REFRESH: &str = "content_refresh";
+    /// A content refresh that failed; `retry.recent_failures` re-enqueues these.
+    pub const CONTENT_REFRESH_FAILED: &str = "content_refresh_failed";
+    /// Written by the retired placeholder PostgreSQL executor. This runtime no
+    /// longer writes it, but its rows stay readable and the repair batches
+    /// rewrite them.
+    pub const POSTGRES_DETERMINISTIC: &str = "postgres_deterministic";
+
+    /// Every value the database may hold for a brief this runtime owns.
+    pub const KNOWN: &[&str] = &[
+        LEGACY,
+        SCHEDULED,
+        MANUAL,
+        HISTORY_RECOMPUTE,
+        HISTORY_RECOMPUTE_FAILED,
+        CONTENT_REFRESH,
+        CONTENT_REFRESH_FAILED,
+        POSTGRES_DETERMINISTIC,
+    ];
+
+    /// Sources whose snapshot may link a Release the projection does not cover:
+    /// imported bodies carry mechanically extracted links, a failed repair
+    /// leaves the original snapshot in place, and the retired placeholder wrote
+    /// no memberships at all. Every other value is written by the engine, which
+    /// replaces the body and its memberships in one transaction.
+    pub const MAY_LACK_MEMBERSHIPS: &[&str] = &[
+        LEGACY,
+        HISTORY_RECOMPUTE_FAILED,
+        CONTENT_REFRESH_FAILED,
+        POSTGRES_DETERMINISTIC,
+    ];
+
+    /// Whether a reader must resolve release links from the brief body when the
+    /// snapshot carries no `brief_release_memberships` rows.
+    pub fn uses_markdown_release_fallback(source: &str) -> bool {
+        KNOWN.contains(&source)
+    }
+}
+
 const SUPPORTED_TIME_ZONE_SAMPLE_YEAR: i32 = 2026;
 const SUPPORTED_TIME_ZONE_SCAN_DAYS: i64 = 400;
 
@@ -379,7 +437,7 @@ pub fn brief_snapshot_is_visible(
         && window_end_utc.is_some()
         && effective_time_zone.is_some()
         && effective_local_boundary.is_some()
-        && generation_source != "legacy";
+        && generation_source != generation_source::LEGACY;
     if !normalized_snapshot {
         return true;
     }

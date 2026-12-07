@@ -35,6 +35,16 @@ assert module.parse_semver("1.2.3")[:3] > module.parse_semver("1.2.3-rc.4")[:3] 
 assert module.is_prerelease("1.2.3-rc.1")
 assert not module.is_prerelease("1.2.3")
 
+# The deployment follows the floating stable tag, so a stable release must move
+# it and a prerelease must not.
+assert module.image_tags("2.96.2", "ghcr.io/acme/octo-rill") == [
+    "ghcr.io/acme/octo-rill:v2.96.2",
+    "ghcr.io/acme/octo-rill:latest",
+]
+assert module.image_tags("2.96.2-rc.1", "ghcr.io/acme/octo-rill") == [
+    "ghcr.io/acme/octo-rill:v2.96.2-rc.1",
+]
+
 # Target grammar
 assert module.STABLE_TAG_RE.match("v2.96.1")
 assert not module.STABLE_TAG_RE.match("v2.96.1-rc.1")
@@ -80,6 +90,7 @@ assert "release_backfill.py" not in text
 for label_prefix in ("type:patch", "type:minor", "type:major", "type:docs", "type:skip", "channel:stable", "channel:rc"):
     assert label_prefix not in text, f"release workflow must not read PR label {label_prefix}"
 assert "release_policy.py" in text
+assert "image-tags" in text, "the release workflow must derive its image tags from the policy"
 
 # No duplicate definitions may shadow the real implementations
 name_counts = {}

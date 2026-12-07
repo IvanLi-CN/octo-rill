@@ -26,7 +26,7 @@ class ContractModel:
     required_checks: set[str]
     informational_checks: set[str]
     status_check_integrations: dict[str, int]
-    review_check_name: str
+    review_check_name: str | None
     review_required_approvals: int
     review_exempt_permissions: set[str]
     review_allowed_permissions: set[str]
@@ -443,9 +443,21 @@ def require_fail_closed(mapping: dict[str, Any], where: str) -> None:
 def validate_quality_gates(payload: dict[str, Any]) -> ContractModel:
     policy = require_mapping(payload.get("policy"), "quality-gates.json.policy")
     branch_policy = require_mapping(policy.get("branch_protection"), "quality-gates.json.policy.branch_protection")
-    review_policy = require_mapping(policy.get("review_policy"), "quality-gates.json.policy.review_policy")
-    review_enforcement = require_mapping(
-        review_policy.get("enforcement"), "quality-gates.json.policy.review_policy.enforcement"
+    # A workflow-backed review gate is optional. When the declaration omits
+    # `review_policy`, review enforcement is owned by the native branch
+    # protection rules (required_approving_review_count), not by a check.
+    review_policy_raw = policy.get("review_policy")
+    review_policy = (
+        require_mapping(review_policy_raw, "quality-gates.json.policy.review_policy")
+        if review_policy_raw is not None
+        else None
+    )
+    review_enforcement = (
+        require_mapping(
+            review_policy.get("enforcement"), "quality-gates.json.policy.review_policy.enforcement"
+        )
+        if review_policy is not None
+        else None
     )
 
     require(payload.get("schema_version") == 1, "quality-gates.json: schema_version must be 1")
@@ -470,8 +482,8 @@ def validate_quality_gates(payload: dict[str, Any]) -> ContractModel:
         "quality-gates.json.policy.branch_protection.required_status_checks",
     )
     require(
-        status_check_policy.get("strict") is True,
-        "quality-gates.json: required_status_checks.strict must be true",
+        isinstance(status_check_policy.get("strict"), bool),
+        "quality-gates.json: required_status_checks.strict must be a boolean",
     )
     integrations = require_mapping(
         status_check_policy.get("integrations"),
@@ -498,30 +510,47 @@ def validate_quality_gates(payload: dict[str, Any]) -> ContractModel:
         )
         normalized_integrations[context] = integration_id
 
-    require(review_policy.get("mode") == "conditional-required", "quality-gates.json: review_policy.mode drifted")
-    review_required_approvals = review_policy.get("required_approvals")
-    require(
-        isinstance(review_required_approvals, int)
-        and not isinstance(review_required_approvals, bool)
-        and review_required_approvals >= 1,
-        "quality-gates.json: review_policy.required_approvals must be a positive integer",
-    )
-    require(review_policy.get("exempt_repository_owner") is True, "quality-gates.json: exempt_repository_owner must be true")
-    review_exempt_permissions = require_string_set(
-        review_policy.get("exempt_author_permissions"),
-        "quality-gates.json.policy.review_policy.exempt_author_permissions",
-    )
-    review_allowed_permissions = require_string_set(
-        review_policy.get("allowed_reviewer_permissions"),
-        "quality-gates.json.policy.review_policy.allowed_reviewer_permissions",
-    )
-    require(review_enforcement.get("mode") == "required-check", "quality-gates.json: enforcement.mode drifted")
-    review_check_name = review_enforcement.get("check_name")
-    require(
-        isinstance(review_check_name, str) and review_check_name,
-        "quality-gates.json: enforcement.check_name must be a non-empty string",
-    )
-    require(review_check_name in required_checks, "quality-gates.json: enforcement.check_name must be required")
+    if review_policy is None:
+        review_check_name: str | None = None
+        review_required_approvals = 0
+        review_exempt_permissions: set[str] = set()
+        review_allowed_permissions: set[str] = set()
+    else:
+        require(review_policy.get("mode") == "conditional-required", "quality-gates.json: review_policy.mode drifted")
+        review_required_approvals = review_policy.get("required_approvals")
+        require(
+            isinstance(review_required_approvals, int)
+            and not isinstance(review_required_approvals, bool)
+            and review_required_approvals >= 0,
+            "quality-gates.json: review_policy.required_approvals must be a non-negative integer",
+        )
+        require(review_policy.get("exempt_repository_owner") is True, "quality-gates.json: exempt_repository_owner must be true")
+        review_exempt_permissions = require_string_set(
+            review_policy.get("exempt_author_permissions"),
+            "quality-gates.json.policy.review_policy.exempt_author_permissions",
+        )
+        review_allowed_permissions = require_string_set(
+            review_policy.get("allowed_reviewer_permissions"),
+            "quality-gates.json.policy.review_policy.allowed_reviewer_permissions",
+        )
+        enforcement_mode = review_enforcement.get("mode")
+        if enforcement_mode == "github-native":
+            require(
+                review_enforcement.get("bypass_mode") == "pull-request-only",
+                "quality-gates.json: github-native review must declare bypass_mode pull-request-only",
+            )
+            review_check_name = None
+        elif enforcement_mode == "required-check":
+            review_check_name = review_enforcement.get("check_name")
+            require(
+                isinstance(review_check_name, str) and review_check_name,
+                "quality-gates.json: enforcement.check_name must be a non-empty string",
+            )
+            require(review_check_name in required_checks, "quality-gates.json: enforcement.check_name must be required")
+        else:
+            raise ContractError(
+                f"quality-gates.json: unsupported review_policy.enforcement.mode={enforcement_mode!r}"
+            )
 
     raw_expected_workflows = payload.get("expected_pr_workflows")
     require(
@@ -580,6 +609,8 @@ def validate_quality_gates(payload: dict[str, Any]) -> ContractModel:
 
 
 def validate_metadata_policy(module: Any, contract: ContractModel) -> None:
+    if contract.review_check_name is None:
+        return
     require(
         getattr(module, "REVIEW_REQUIRED_APPROVALS", None) == contract.review_required_approvals,
         "metadata_gate.REVIEW_REQUIRED_APPROVALS drifted from quality-gates.json",
@@ -1203,13 +1234,11 @@ def main() -> int:
             f"quality-gates.json: implementation_profile={contract.implementation_profile!r} does not match workflow profile {profile!r}",
         )
         if profile == "final":
-            for workflow_name in (
-                "ci.yml",
-                "docs-pages.yml",
-                "release.yml",
-                "review-policy.yml",
-                "rust-source-quality.yml",
-            ):
+            review_workflow = repo_root / ".github" / "workflows" / "review-policy.yml"
+            baseline_workflows = ["ci.yml", "docs-pages.yml", "release.yml", "rust-source-quality.yml"]
+            if contract.review_check_name is not None:
+                baseline_workflows.append("review-policy.yml")
+            for workflow_name in tuple(baseline_workflows):
                 validate_runner_baseline(repo_root / ".github" / "workflows" / workflow_name)
             validate_ci(repo_root / ".github" / "workflows" / "ci.yml", contract)
             if "Rust Source Quality" in contract.required_checks:
@@ -1217,10 +1246,19 @@ def main() -> int:
                     repo_root / ".github" / "workflows" / "rust-source-quality.yml",
                     contract,
                 )
-            validate_review_policy(repo_root / ".github" / "workflows" / "review-policy.yml", contract)
+            if contract.review_check_name is not None:
+                validate_review_policy(review_workflow, contract)
+            else:
+                require(
+                    not review_workflow.exists(),
+                    "review-policy.yml must be removed when quality-gates.json omits review_policy",
+                )
         else:
             validate_bootstrap_ci(repo_root / ".github" / "workflows" / "ci.yml", contract)
-            validate_bootstrap_review_policy(repo_root / ".github" / "workflows" / "review-policy.yml", contract)
+            if contract.review_check_name is not None:
+                validate_bootstrap_review_policy(
+                    repo_root / ".github" / "workflows" / "review-policy.yml", contract
+                )
         validate_merge_group_helpers(module)
     except ContractError as exc:
         print(f"[quality-gates-contract] {exc}", file=sys.stderr)

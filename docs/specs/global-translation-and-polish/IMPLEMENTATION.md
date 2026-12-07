@@ -2,7 +2,7 @@
 
 ## Current State
 
-全局内容处理调度器使用模型无关的工作与结果身份；`source_hash` 属于身份，`model_profile` 与配置指纹只保留为历史来源信息。尝试开始时按当时有效配置快照有序模型路由和安全配置。admission、手动重试和 worker claim 均在取得 SQLite 写事务后读取持久模型路由，再决定新工作的配置状态或写入 `attempt_started`，使配置写入与调度动作按数据库写锁排序。无效配置时工作进入可恢复的 `blocked_config`；有效配置更新或运行时重载触发事件驱动的恢复，不按计时器重试。前端把该状态显示为 pending，保留可读结果并继续轮询原请求。旧的用户隔离表仍作为历史事实保留。
+全局内容处理调度器使用模型无关的工作与结果身份；`source_hash` 属于身份，`model_profile` 与配置指纹只保留为历史来源信息。尝试开始时按当时有效配置快照有序模型路由和安全配置。admission、手动重试和 worker claim 均在取得 SQLite 写事务后读取持久模型路由，再决定新工作的配置状态或写入 `attempt_started`，使配置写入与调度动作按数据库写锁排序。无效配置时工作进入可恢复的 `blocked_config`；有效配置更新或运行时重载触发恢复，恢复扫描每 15 秒重新校验配置与可调用模型，但不做按计时器的 provider 重试。前端把该状态显示为 pending，保留可读结果并继续轮询原请求。旧的用户隔离表仍作为历史事实保留。
 
 ## Release Reading Coverage
 
@@ -203,12 +203,51 @@ cache match.
 
 ## Global Output Contract
 
-The content-processing worker prompts for declared target fields at the JSON top level. It accepts only one optional Markdown JSON fence or one `output` object envelope before applying the existing field and Markdown validation; unknown, nested, ambiguous, duplicate-key or incomplete wrappers remain `output_contract_invalid`. A first `finish_reason=length` response receives one same-attempt recovery call with the same route and configuration snapshot and a 6,000-token limit. Before each provider call, the worker verifies and extends the current attempt lease in a SQLite writer transaction, so the primary and recovery calls each have a full execution window; an expired or superseded claim does not issue another model request. A second truncation records `output_truncated` without a third call. Every primary and recovery call is linked to the attempt, including provider-success call links for business-contract failures. The focused tests cover prompt shape, normalization, wrapped-output publication, lease renewal, bounded recovery, truncation classification and call-link persistence.
+The content-processing worker prompts for declared target fields at the JSON top level. It accepts only one optional Markdown JSON fence or one `output` object envelope before applying the existing field and Markdown validation; unknown, nested, ambiguous, duplicate-key or incomplete wrappers remain `output_contract_invalid`. A first `finish_reason=length` response receives one same-attempt recovery call with the same route and configuration snapshot and a 6,000-token limit. Before each provider call, the worker verifies and extends the current attempt lease in a SQLite writer transaction, so the primary and recovery calls each have a full execution window; an expired or superseded claim does not issue another model request. A second truncation records `output_truncated` without a third call. A call whose provider response carried content is linked to the attempt, including a provider-success call whose output later failed the business contract, while a provider-failed call stays in the call audit. The focused tests cover prompt shape, normalization, wrapped-output publication, lease renewal, bounded recovery, truncation classification and call-link persistence.
+
+Provider failures keep the upstream `finish_reason` on the failed call audit
+row. A response with no usable content and `finish_reason=length` is a
+truncation rather than an empty answer: the worker spends its single
+6,000-token recovery on it and records `output_truncated` when that also stops
+at the budget. A recovery call that fails any other way is classified like a
+primary failure — including a route-exhaustion `configuration` verdict with no
+disposition after a provider answer, which becomes `output_contract_invalid`.
+The attempt's call relation holds the calls whose provider response carried
+content — including a provider-success call recorded when the attempt itself
+failed the output contract — while a call that failed at the provider level
+stays only in the call audit with its class and `finish_reason`. Release
+reading accepts `reading.version` only when it names
+the same Release as the source tag: the report is compared against the forms
+the tag itself can take (the whole tag, one dropped leading `v`, the last `/`
+or `@` segment, the version tail after a repository or npm-scope prefix, the
+tag without build metadata, and the `major.minor` form of a plain `x.y.0`
+release), and the tag is stored verbatim. A sibling prerelease label, a case
+difference, a build number, a date, an extra segment or a dropped word suffix
+is a different Release, so such a report fails the contract as
+`output_contract_invalid`,
+which retries once, and fails terminally if it still does not name the tag. It
+ignores the model's `machine_materials` because the server derives them from
+frozen evidence, and
+treats a version-only `reading.title` as absent. A
+configuration verdict that arrives after the attempt already received a
+provider answer and carries no credential or quota disposition is reported as
+`output_contract_invalid`, so the attempt follows the output-contract retry
+ladder instead of parking; the sweep's matching arm drains rows an earlier
+version already persisted as `blocked_config`, and never releases a row whose
+blocking attempt recorded a credential or quota disposition.
+
+A budget truncation is not recorded as a model health failure: the attempt
+retries at the recovery budget against the same route (the content worker pins
+the truncating model, the polish worker re-walks the live route), and a cooldown
+written by the failed walk would gate the models it just tried out of that
+recovery. A failure that carries no `finish_reason=length` keeps the existing
+model-health accounting.
 
 When output validation fails, the worker keeps the attempt's frozen route
 snapshot and calls at most two additional currently ready models that have not
 yet produced output for this attempt. Each fallback call uses the provider
-admission guard and is linked to the same attempt; the first valid output
+admission guard and stays in the same attempt's audit; a fallback whose provider
+response carried content is linked to the attempt, and the first valid output
 publishes normally. If the primary call and both contract fallbacks fail
 `output_contract_invalid`, or no untried ready model remains, the attempt fails.
 The work item is retried at most once after the initial attempt; a second
