@@ -910,8 +910,17 @@ async fn regenerate_stored(
     .await
     {
         Ok(_) => Ok(true),
-        Err(_) => {
+        Err(error) => {
             mark_refresh_failure(pool, &stored.id, failure_source).await?;
+            // The marker says a row failed; only this says why. A systemic
+            // failure would otherwise mark every candidate and still report a
+            // green batch with nothing to distinguish it from an idle sweep.
+            tracing::warn!(
+                brief_id = %stored.id,
+                user_id = %stored.user_id,
+                %error,
+                "stored brief rebuild failed"
+            );
             Ok(false)
         }
     }
@@ -1329,9 +1338,22 @@ mod tests {
                 !retained_line.contains("阅读内容"),
                 "a no-change Release carries no processing label: {retained_line}"
             );
+            // The retired summary variant must not be read: were it still in the
+            // audience set, its payload (which carries no `reading`) would raise
+            // an incompatible state instead of an unavailable one. Asserting on
+            // the label is what makes this observable — the summary text itself
+            // is never rendered into the brief.
+            let changed_line = markdown
+                .lines()
+                .find(|line| line.contains("/acme/legacy/releases/tag/v9.1.0"))
+                .expect("a changed Release keeps its main line");
             assert!(
-                !markdown.contains("旧摘要"),
-                "a changed Release must not read the retired summary variant: {markdown}"
+                changed_line.contains("阅读内容暂不可用"),
+                "a changed Release with no current reading is unavailable: {changed_line}"
+            );
+            assert!(
+                !changed_line.contains("阅读内容格式不兼容"),
+                "the retired summary variant must not be read: {changed_line}"
             );
 
             // The same window rewritten in place keeps the snapshot identity.

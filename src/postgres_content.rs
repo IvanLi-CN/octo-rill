@@ -966,12 +966,16 @@ async fn execute(pool: &PgPool, http: &Client, ai_config: &AiConfig, claim: &Cla
 
 /// Requeue work whose worker lease expired without a terminal attempt.
 ///
+/// Only a state that could still run is ended. A `ready` summary keeps its
+/// published projection and a `failed` one keeps its failure class and finish
+/// time, because ADR 0030 keeps every terminal row as an untouched audit fact.
+///
 /// A retired Release summary left `running` by the deploy is ended here rather
 /// than requeued: [`polish_work_predicate`] keeps every claim site off it, so
 /// recovery would only stamp attempts on work nobody may execute.
 pub(crate) async fn retire_legacy_release_smart_work(pool: &PgPool) -> Result<u64> {
     let retired = sqlx::query(
-        "UPDATE public.content_work_items SET status = 'superseded', failure_class = NULL, next_retry_at = NULL, retry_expires_at = NULL, retry_after_at = NULL, finished_at = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = now() WHERE canonical_resource_type = 'release' AND pipeline = 'polishing' AND variant = 'smart' AND status NOT IN ('cancelled', 'superseded')",
+        "UPDATE public.content_work_items SET status = 'superseded', failure_class = NULL, next_retry_at = NULL, retry_expires_at = NULL, retry_after_at = NULL, finished_at = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = now() WHERE canonical_resource_type = 'release' AND pipeline = 'polishing' AND variant = 'smart' AND status IN ('queued', 'running', 'blocked_config', 'deferred_provider')",
     )
     .execute(pool)
     .await
@@ -4094,6 +4098,14 @@ mod tests {
             .bind(GLOBAL_PROTOCOL_VERSION)
             .execute(&pool)
             .await?;
+            // A published summary and a failed one are the audit facts the
+            // retirement keeps: only a state that could still run is ended.
+            sqlx::query(
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, failure_class, finished_at, created_at, updated_at) VALUES ('ready-summary', 'release', '9102', 'polishing', 'smart', 'zh-CN', 'ready', $1, 'postgres-default', '{}', 'fingerprint', 'ready', 1, NULL, now()::text, now()::text, now()::text), ('failed-summary', 'release', '9103', 'polishing', 'smart', 'zh-CN', 'failed', $1, 'postgres-default', '{}', 'fingerprint', 'failed', 1, 'provider', now()::text, now()::text, now()::text)",
+            )
+            .bind(GLOBAL_PROTOCOL_VERSION)
+            .execute(&pool)
+            .await?;
             assert_eq!(
                 retire_legacy_release_smart_work(&pool).await?,
                 1,
@@ -4103,6 +4115,24 @@ mod tests {
                 retire_legacy_release_smart_work(&pool).await?,
                 0,
                 "the sweep is idempotent"
+            );
+            let terminal: Vec<(String, String, Option<String>, bool)> = sqlx::query_as(
+                "SELECT id, status, failure_class, finished_at IS NOT NULL FROM public.content_work_items WHERE id IN ('failed-summary', 'ready-summary') ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await?;
+            assert_eq!(
+                terminal,
+                vec![
+                    (
+                        "failed-summary".to_owned(),
+                        "failed".to_owned(),
+                        Some("provider".to_owned()),
+                        true,
+                    ),
+                    ("ready-summary".to_owned(), "ready".to_owned(), None, true),
+                ],
+                "terminal summaries stay untouched audit facts"
             );
             let announcement_status: String = sqlx::query_scalar(
                 "SELECT status FROM public.content_work_items WHERE id = 'announcement-summary'",

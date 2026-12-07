@@ -19,10 +19,10 @@ Accepted
 - **PG 原生引擎是日报唯一写入者。** 新增 `src/postgres_brief.rs`，`brief.generate` 与 `brief.daily_slot` 只做参数解包与调用它。窗口按 payload → 已存快照 → 用户偏好（`briefs::compute_daily_window_for_key_date`）顺序解析，落库写真实 `date` / `window_start_utc` / `window_end_utc` / `effective_time_zone` / `effective_local_boundary`；未关闭的窗口拒绝生成。
 - **唯一性契约收敛到 key_date。** 一天一条快照，按 `(user_id, date)` 原位刷新并保留 `brief_id` 与 `created_at`；`idx_briefs_user_window_unique` 在 `migrations_pg/0028` 删除。改时区是重写同一天的快照，不是新增一条。
 - **memberships 与快照同事务。** 生成时按窗口序 `DELETE` + `INSERT brief_release_memberships`，让 release 详情可见性、Dashboard 折叠与日报卡读同一份投影，不再依赖正文里的链接解析。
-- **release 要点复用既有 smart 投影。** 日报读 `content_current_result_projections` 的 `polishing` 投影（按 `release_audience` 选 `smart_public` / `smart_authorized`），未 ready 时通过 `admit_release_smart_request` 提交全局工作并回退 deterministic，不新增第三条摘要链路：Feed、详情与日报消费同一份变更事实。
+- **release 要点复用既有 smart 投影。** 日报读 `content_current_result_projections` 的 `polishing` 投影（按 `release_audience` 选 `smart_public` / `smart_authorized`）；当该 Release 整套受众变体既没有可用投影、也没有任何阅读工作项时，才通过 `admit_release_smart_request` 为其主变体提交全局工作，本轮回退 deterministic。已有终态失败状态的 Release 不由此路径重试（重试由内容侧的重试面负责），不新增第三条摘要链路：Feed、详情与日报消费同一份变更事实。
 - **整篇润色是第三条全局 pipeline。** 新增 `brief_polishing` + `canonical_resource_type = 'brief'`，接入既有 content worker，从而复用 claim/lease、退避、`blocked_config`、`llm_calls` 审计与“只有产出通过输出契约才能发布投影”的规则。`BriefExecutor` 只读 ready 投影，未 ready 或校验不通过即落 deterministic 正文，因此润色失败永不阻塞日报生成。
 - **generation_source 是一个词表。** 词表定义在 `briefs.rs::generation_source`，`migrations_pg/0028` 以 `NOT VALID` 的 CHECK 固化（不校验导入行，但拒绝新写入的拼写错误）；Dashboard 折叠、release 详情回退与 retry 车道都从该词表取值，不再各自内联字符串。
-- **修复车道回到 PG。** `brief.refresh_content` 与 `brief.history_recompute` 成为 PG 执行器与调度 lane：前者重写正文不再满足 V2 契约的快照，后者给导入快照补窗口与 memberships；两者各自把无法重建的行写成失败标记——`content_refresh_failed` 由要求窗口字段非空的 `retry.recent_failures` 车道重新入队，`history_recompute_failed` 由重算车道自身的候选谓词在下一轮重新选中。
+- **修复车道回到 PG。** `brief.refresh_content` 与 `brief.history_recompute` 成为 PG 执行器与调度 lane：前者重写正文不再满足 V2 契约的快照，后者把导入快照**重写**为按当前 `repo_releases` 重建的 V2 正文并补窗口与 memberships（导入正文只当作可重建的输入，不再原样保留）；两者各自把无法重建的行写成失败标记——`content_refresh_failed` 由要求窗口字段非空的 `retry.recent_failures` 车道重新入队，`history_recompute_failed` 由重算车道自身的候选谓词在下一轮重新选中。
 
 ## Consequences
 
