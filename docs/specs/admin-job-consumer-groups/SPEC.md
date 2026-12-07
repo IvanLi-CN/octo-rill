@@ -1,6 +1,6 @@
 # 管理员任务中心的消费组划分与队列视图
 
-本主题覆盖两件事：把 `job_tasks` 的消费从单一 FIFO 消费者改成按消费组的独立消费循环，以及把任务中心顶部的统计换成能回答“哪条链路堵、堵在哪一步”的视图。上游决定见 [ADR 0029](../../adr/0029-task-consumer-groups-and-factory-replanning.md)。
+本主题覆盖两件事：把 `job_tasks` 的消费从单一 FIFO 消费者改成按消费组的独立消费循环，以及把任务中心顶部的统计换成能回答“哪条链路堵、堵在哪一步”的视图。上游决定见 [ADR 0031](../../adr/0031-task-consumer-groups-and-factory-replanning.md)。
 
 本主题同时取代 `postgresql-runtime` REQ-PGR-010 中“一次逻辑调用内切换候选模型”与“单次 `complete` 最多 8 次上游尝试”的条款：模型在会话开始时固定。取代范围与保留部分见 [HISTORY.md](./HISTORY.md) 的替代关系。
 
@@ -194,7 +194,7 @@
 
 ## Related ADRs
 
-- [ADR 0029: 任务消费组与内容工作项双轨，失败由任务工厂重编排](../../adr/0029-task-consumer-groups-and-factory-replanning.md)
+- [ADR 0031: 任务消费组与内容工作项双轨，失败由任务工厂重编排](../../adr/0031-task-consumer-groups-and-factory-replanning.md)
 - [ADR 0023: PostgreSQL 运行时权威](../../adr/0023-postgresql-runtime-authority.md)
 - [ADR 0024: PostgreSQL 内容处理运行时](../../adr/0024-postgres-content-processing-runtime.md)
 - [管理员任务中心（二期）](../admin-job-center-phase2/SPEC.md)
