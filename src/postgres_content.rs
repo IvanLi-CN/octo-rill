@@ -4222,6 +4222,26 @@ mod tests {
                 read_brief_polish_document(&pool, "brief-1", &hash).await?,
                 Some("# 今日简报（润色后）\n".to_owned())
             );
+
+            // The short-circuit the comment above promises: with the projection
+            // current, admitting the same document resolves the identity and
+            // inserts nothing.
+            assert_eq!(
+                admit_brief_polish_request(&pool, "brief-1", document, "m1")
+                    .await?
+                    .as_deref(),
+                Some(hash.as_str()),
+                "an admitted identity still resolves to its source hash"
+            );
+            let after_projection: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.content_work_items WHERE canonical_resource_id = 'brief-1' AND pipeline = 'brief_polishing'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                after_projection, 1,
+                "a published projection stops admitting new work"
+            );
             Ok::<_, anyhow::Error>(())
         }
         .await;

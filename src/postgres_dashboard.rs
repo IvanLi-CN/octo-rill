@@ -2148,7 +2148,15 @@ fn extract_brief_release_refs(markdown: &str) -> Vec<InternalReleaseRef> {
             let url_start = i + text_end_rel + 2;
             let url_end = url_start + url_end_rel;
             let target = &markdown[url_start..url_end];
-            if let Some(reference) = parse_internal_release_ref(target)
+            // A body this runtime wrote links through the internal brief path,
+            // but older imports and the retired placeholder wrote absolute
+            // GitHub release URLs, so the locator form has to resolve too or
+            // the fold covers nothing for exactly those snapshots.
+            let reference = parse_internal_release_ref(target).or_else(|| {
+                parse_release_locator_from_github_release_url(target)
+                    .map(InternalReleaseRef::Locator)
+            });
+            if let Some(reference) = reference
                 && seen.insert(reference.clone())
             {
                 refs.push(reference);

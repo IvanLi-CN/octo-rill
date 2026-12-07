@@ -297,17 +297,16 @@ async fn user_has_brief_access_to_release(
     if membership_exists > 0 {
         return Ok(true);
     }
-    // Only briefs that may lack `brief_release_memberships` need the markdown
-    // link fallback; the generation-source vocabulary decides which those are
-    // instead of an SQL list every reader has to keep in sync. The engine writes
-    // a snapshot's body and memberships in one transaction and never links a
-    // Release outside that set, so the fetch stays bounded to the imported and
-    // unrepaired rows plus any snapshot without a projection.
+    // Only briefs whose source may lack `brief_release_memberships` need the
+    // markdown link fallback; the generation-source vocabulary decides which
+    // those are instead of an SQL list every reader has to keep in sync. The
+    // engine writes a snapshot's body and memberships in one transaction, so an
+    // engine snapshot carries no link outside its projection and is never
+    // fetched, and a source outside the vocabulary is rejected by the predicate
+    // below whether or not it was fetched.
     let briefs = sqlx::query_as::<_, (String, String)>(
         "SELECT b.generation_source, b.content_markdown FROM public.briefs b \
-         WHERE b.user_id = $1 \
-           AND (b.generation_source = ANY($2::text[]) \
-                OR NOT EXISTS (SELECT 1 FROM public.brief_release_memberships m WHERE m.brief_id = b.id))",
+         WHERE b.user_id = $1 AND b.generation_source = ANY($2::text[])",
     )
     .bind(user_id)
     .bind(crate::briefs::generation_source::MAY_LACK_MEMBERSHIPS)
@@ -348,7 +347,15 @@ fn extract_brief_release_refs(markdown: &str) -> Vec<InternalReleaseRef> {
             let url_start = i + text_end_rel + 2;
             let url_end = url_start + url_end_rel;
             let target = &markdown[url_start..url_end];
-            if let Some(reference) = parse_internal_release_ref(target)
+            // A body this runtime wrote links through the internal brief path,
+            // but older imports and the retired placeholder wrote absolute
+            // GitHub release URLs, so the locator form has to resolve too or
+            // the fallback covers nothing for exactly those snapshots.
+            let reference = parse_internal_release_ref(target).or_else(|| {
+                parse_release_locator_from_github_release_url(target)
+                    .map(InternalReleaseRef::Locator)
+            });
+            if let Some(reference) = reference
                 && seen.insert(reference.clone())
             {
                 refs.push(reference);

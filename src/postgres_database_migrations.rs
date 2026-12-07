@@ -612,7 +612,7 @@ mod tests {
                     .sql
                     .contains("ADD CONSTRAINT briefs_generation_source_check CHECK")
             })
-            .last()
+            .next_back()
             .expect("brief generation source migration");
         for source in crate::briefs::generation_source::KNOWN {
             assert!(

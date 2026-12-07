@@ -19,7 +19,7 @@
 实现口径：
 
 - `brief.refresh_content` 的候选扫描按 `created_at` 递增、单批最多 `REPAIR_BATCH × REPAIR_SCAN_FACTOR` 行，并以 `migrations_pg/0029_brief_refresh_cursor.sql` 的游标跨运行前进：一轮走到表尾后从头重开，被修复预算截断的一页只推进到本批已处理末行，不跳过未处理行。整轮耗时与候选表规模成正比（每次 lane 批 100 行候选、最多修复 25 条）。`created_at` 作游标键的原因是不会被原位刷新改变；`brief.history_recompute` 无游标，其候选谓词本身会把已处理行移出集合。
-- Release 的旧形态摘要变体（`smart`，payload 无 `reading`）已按 [ADR 0030](../../adr/0030-release-reading-v2-only.md) 退役：运行时不再写它（未终态的存量工作项在 admission 时置为 `superseded`），读侧不再回退到它。日报只按 V2 消费：原文未陈述变化的 Release 输出最简发布记录（无子要点、无处理标签），原文陈述了变化但结果无法消费时保留「阅读内容格式不兼容」。公告的 `smart` 是公告侧当前唯一产物，不随之退役。
+- Release 的旧形态摘要变体（`smart`，payload 无 `reading`）已按 [ADR 0030](../../adr/0030-release-reading-v2-only.md) 退役：运行时不再写它，且未终态的存量工作项由 recovery loop 的全局扫描置为 `superseded`（领取谓词本身也拒绝该变体，因此不依赖扫描时点），读侧不再回退到它。日报只按 V2 消费：原文未陈述变化的 Release 输出最简发布记录（无子要点、无处理标签），原文陈述了变化但结果无法消费时保留「阅读内容格式不兼容」。公告的 `smart` 是公告侧当前唯一产物，不随之退役。
 
 ## 文档更新（Docs to Update）
 
@@ -51,7 +51,7 @@ None
 - [x] M6: 日报 release 要点复用 `release_smart` 的 valuable / compare fallback 语义，低信息 release 不再补伪摘要。
 - [x] M7: related links 改为裸 GitHub URL canonical contract；共享 Markdown 覆盖 compare、编码 ref、行号片段、自定义标题与长外链。
 - [x] M8: 日报生成迁入 PostgreSQL 原生引擎（`src/postgres_brief.rs`）：窗口、真实数据源（`repo_releases` + `user_release_visible_repos`）、smart 投影复用、社交章节与空态、memberships 同事务写入；`brief.refresh_content` / `brief.history_recompute` 成为 PG 执行器与调度 lane；整篇润色接入 `brief_polishing` 全局 pipeline；`generation_source` 词表单点化并由迁移 CHECK 约束。
-- [x] M9: Release 阅读内容收敛为 V2-only（[ADR 0030](../../adr/0030-release-reading-v2-only.md)）：admission 不再投旧形态摘要变体并回收未终态的存量工作，受众变体集合不再回退到它；“无有效变更信息”由发布文本的同一判据得出，不再挂处理标签。
+- [x] M9: Release 阅读内容收敛为 V2-only（[ADR 0030](../../adr/0030-release-reading-v2-only.md)）：admission 不再投旧形态摘要变体，未终态的存量工作由 recovery loop 的全局扫描回收，受众变体集合不再回退到它；“无有效变更信息”由发布文本的同一判据得出，不再挂处理标签。
 
 ## 验证结果
 
