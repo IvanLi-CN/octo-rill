@@ -24,7 +24,8 @@ OctoRill 为读者整理 GitHub 动态，润色与日报承担直接说明变化
 - 润色必须直接说明有依据的实际变化、影响、使用条件与必要操作；不得把发布发生本身、版本名称、Alpha 标签或仓库名称扩写成变更要点。
 - 只有标题已承载全部有效信息时，正文可以省略，不得为满足非空输出而重复标题。
 - 不得从性能类标签推断收益，也不得把制品形态描述包装成新增功能。
-- `reading.version` 仅在命名同一个 Release 时被接受：模型报告值按 tag 自身可派生的形式比对（原 tag、去掉一个前导 `v`、最后一个 `/` 或 `@` 分段、仓库或 npm scope 前缀之后的版本尾部、去掉 build 元数据的形式，以及 `x.y.0` 纯发布号的 `major.minor` 形式），发布时保存 tag 原文；同号但不同标签的预发布（`-rc.1` 与 `-beta.1`）、大小写差异（除开头一个 `v` 外不归一化）、build 号、日期片段、多出的分段与省略的词后缀都是不同 Release，报告它们时记为 `output_contract_invalid`，重试一次后终态失败；`reading.machine_materials` 由服务端从冻结证据派生，模型副本的内容不做业务校验、也不会发布（字段本身仍须是 `{label,value}` 字符串列表）；`reading.title` 只含版本号（semver 形状）时按缺省发布。
+- `reading.version` 仅在命名同一个 Release 时被接受：模型报告值按 tag 自身可派生的形式比对（原 tag、去掉一个前导 `v`、最后一个 `/` 或 `@` 分段、仓库或 npm scope 前缀之后的版本尾部、去掉 build 元数据的形式，以及 `x.y.0` 纯发布号的 `major.minor` 形式），发布时保存 tag 原文；同号但不同标签的预发布（`-rc.1` 与 `-beta.1`）、大小写差异（除开头一个 `v` 外不归一化）、build 号、日期片段、多出的分段与省略的词后缀都是不同 Release，报告它们时记为 `output_contract_invalid`，重试一次，仍不合规则记录终态失败；`reading.machine_materials` 由服务端从冻结证据派生，模型副本的内容不做业务校验、也不会发布（字段本身仍须是 `{label,value}` 字符串列表）；`reading.title` 只含版本号（semver 形状）时按缺省发布。
+
 
 ### REQ-RC-EDITING
 

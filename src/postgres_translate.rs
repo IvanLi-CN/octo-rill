@@ -506,6 +506,15 @@ pub(crate) async fn translate_work_item_for_task(
             })
         }
         Err(failure) => {
+            // A response the request budget cut short is a truncation, not an
+            // empty answer: record the outcome the content worker uses instead
+            // of the provider's `empty_content` class.
+            let truncated = failure.is_length_truncated();
+            let error_summary = if truncated {
+                "polish output was truncated".to_owned()
+            } else {
+                failure.message.clone()
+            };
             finish_request(
                 pool,
                 &user_id,
@@ -516,8 +525,8 @@ pub(crate) async fn translate_work_item_for_task(
                     result_status: "error",
                     title: None,
                     summary: None,
-                    error_code: Some(failure.class.as_str()),
-                    error_summary: Some(failure.message.as_str()),
+                    error_code: Some(polish_failure_code(&failure)),
+                    error_summary: Some(error_summary.as_str()),
                     retry_eligible: failure.class.is_recoverable(),
                 },
                 &call_ids_json,
@@ -575,6 +584,19 @@ fn smart_target_from_persisted(
         variant: variant.to_owned(),
         source_blocks: blocks,
         target_slots,
+    }
+}
+
+/// The error code one failed polish attempt records.
+///
+/// A response the request budget cut short is a truncation rather than an empty
+/// answer, so it carries the outcome name the content worker already uses
+/// instead of the provider's `empty_content` class.
+fn polish_failure_code(failure: &LlmFailure) -> &'static str {
+    if failure.is_length_truncated() {
+        "output_truncated"
+    } else {
+        failure.class.as_str()
     }
 }
 
@@ -1974,6 +1996,28 @@ mod tests {
         record_model_success, route_candidates, route_models, run_polish,
         smart_target_from_persisted, start_attempt, task_target_kind,
     };
+
+    #[test]
+    fn polish_failure_code_labels_a_budget_truncation() {
+        let truncated = super::LlmFailure {
+            class: crate::llm_contract::LlmFailureClass::EmptyContent,
+            message: crate::llm_contract::AI_RESPONSE_MISSING_CONTENT_ERROR.to_owned(),
+            disposition: None,
+            finish_reason: Some("length".to_owned()),
+        };
+        assert_eq!(
+            super::polish_failure_code(&truncated),
+            "output_truncated",
+            "a response the budget cut short is a truncation, not an empty answer"
+        );
+        let stopped = super::LlmFailure {
+            class: crate::llm_contract::LlmFailureClass::EmptyContent,
+            message: crate::llm_contract::AI_RESPONSE_MISSING_CONTENT_ERROR.to_owned(),
+            disposition: None,
+            finish_reason: Some("stop".to_owned()),
+        };
+        assert_eq!(super::polish_failure_code(&stopped), "empty_content");
+    }
 
     #[test]
     fn missing_content_failure_carries_the_upstream_finish_reason() {
