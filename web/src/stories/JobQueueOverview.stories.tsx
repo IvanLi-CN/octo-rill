@@ -104,7 +104,7 @@ const queues: AdminJobsQueueView[] = [
 				awaiting_plan: null,
 				queued: 1,
 				running: 2,
-				awaiting_session: null,
+				awaiting_session: 2,
 				blocked: null,
 			},
 			{
@@ -212,6 +212,14 @@ export const Default: Story = {
 		await expect(args.onDrilldown).toHaveBeenCalledWith("polish", "running");
 		await userEvent.click(canvas.getByRole("button", { name: "润色 阻塞 4" }));
 		await expect(args.onDrilldown).toHaveBeenCalledWith("polish", "blocked");
+		await expect(canvas.getByText("等待会话 2")).toBeVisible();
+		await userEvent.click(
+			canvas.getByRole("button", { name: "润色 等待会话 2" }),
+		);
+		await expect(args.onDrilldown).toHaveBeenCalledWith(
+			"polish",
+			"awaiting_session",
+		);
 	},
 };
 
@@ -220,7 +228,8 @@ export const AwaitingProducerStates: Story = {
 	tags: ["job-queue-overview"],
 	play: async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
-		// No producer reports these yet: they must be absent rather than zero.
+		// Sources without a producer report null: those states must read as
+		// 未接入, never as a zero.
 		expect(canvas.queryByRole("button", { name: /待编排/ })).toBeNull();
 		expect(canvas.queryByRole("button", { name: /等待会话/ })).toBeNull();
 		await expect(canvas.getByText("1 个来源不可用")).toBeVisible();

@@ -430,6 +430,11 @@ pub(crate) fn consumer_group_claim_types(key: &str) -> Vec<String> {
             group
                 .task_types
                 .iter()
+                // The queue view groups every declared type, but a loop may
+                // only claim types that have a PostgreSQL executor: a parked
+                // `release.reading_backfill` row must stay queued instead of
+                // being claimed and failed.
+                .filter(|task_type| POSTGRES_TASK_EXECUTOR_TYPES.contains(task_type))
                 .map(|task_type| (*task_type).to_owned())
                 .collect()
         })
@@ -798,6 +803,29 @@ mod tests {
 
         assert_eq!(consumer_group_claim_types("polish").len(), 2);
         assert!(consumer_group_claim_types("unknown").is_empty());
+    }
+
+    #[test]
+    fn consumer_group_claim_types_stay_executable() {
+        for group in consumer_groups() {
+            for task_type in consumer_group_claim_types(group.key) {
+                assert!(
+                    POSTGRES_TASK_EXECUTOR_TYPES.contains(&task_type.as_str()),
+                    "{} claims {task_type}, which has no PostgreSQL executor",
+                    group.key
+                );
+            }
+        }
+        // Parked by design until an executor exists: observed in `ops`, never
+        // claimed, so the queued row survives instead of being failed.
+        let ops = consumer_group_claim_types("ops");
+        assert!(!ops.contains(&jobs::TASK_RELEASE_READING_BACKFILL.to_owned()));
+        assert!(!ops.contains(&jobs::TASK_RETRY_RECENT_FAILURES.to_owned()));
+        assert_eq!(
+            consumer_group_for_task_type(jobs::TASK_RELEASE_READING_BACKFILL)
+                .map(|group| group.key),
+            Some("ops")
+        );
     }
 
     #[test]

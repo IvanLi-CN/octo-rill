@@ -33,8 +33,8 @@
 "src/postgres_dashboard.rs|allow|clippy::result_large_err" = 1
 "src/postgres_dashboard.rs|allow|clippy::too_many_arguments" = 2
 "src/postgres_translate.rs|allow|clippy::result_large_err" = 1
-# The session lifecycle returns `sqlx::Error` from `acquire` and `finish`; the
-# suppression is scoped to those two entry points.
+# `running_counts` and `awaiting_total` return `sqlx::Error`; the suppression is
+# scoped to those two status readers.
 "src/postgres_llm_sessions.rs|allow|clippy::result_large_err" = 2
 "src/postgres_translate.rs|allow|clippy::too_many_arguments" = 6
 "src/postgres_admin_ai_records.rs|allow|clippy::too_many_arguments" = 2

@@ -28,8 +28,9 @@ CREATE TABLE IF NOT EXISTS public.llm_sessions (
 -- still has a free slot.
 CREATE INDEX IF NOT EXISTS idx_llm_sessions_pg_model_status
     ON public.llm_sessions(model, status);
-CREATE INDEX IF NOT EXISTS idx_llm_sessions_pg_work_item
-    ON public.llm_sessions(work_item_id, created_at);
+-- The stale sweep filters on status and created_at; nothing reads work_item_id.
+CREATE INDEX IF NOT EXISTS idx_llm_sessions_pg_running_created_at
+    ON public.llm_sessions(created_at) WHERE status = 'running';
 
 -- Calls stay readable without a session: the column is nullable because every
 -- row written before sessions existed has none, and callers outside the two
@@ -37,3 +38,33 @@ CREATE INDEX IF NOT EXISTS idx_llm_sessions_pg_work_item
 ALTER TABLE public.llm_calls ADD COLUMN IF NOT EXISTS session_id TEXT;
 CREATE INDEX IF NOT EXISTS idx_llm_calls_pg_session_id
     ON public.llm_calls(session_id);
+
+-- `content_work_items.status` must accept the waiting state the worker writes;
+-- the constraint comes from 0006 under PostgreSQL's generated name, so match it
+-- by definition instead of assuming the name.
+DO $$
+DECLARE
+    stale record;
+BEGIN
+    FOR stale IN
+        SELECT con.conname
+        FROM pg_catalog.pg_constraint con
+        WHERE con.conrelid = to_regclass('public.content_work_items')
+          AND con.contype = 'c'
+          AND pg_catalog.pg_get_constraintdef(con.oid) LIKE '%''blocked_config''%'
+    LOOP
+        EXECUTE pg_catalog.format(
+            'ALTER TABLE public.content_work_items DROP CONSTRAINT %I',
+            stale.conname
+        );
+    END LOOP;
+END
+$$;
+
+ALTER TABLE public.content_work_items
+    ADD CONSTRAINT content_work_items_status_check
+        CHECK (status IN ('queued', 'running', 'ready', 'failed', 'not_applicable',
+                          'deferred_provider', 'blocked_config', 'cancelled',
+                          'superseded', 'awaiting_session')) NOT VALID;
+ALTER TABLE public.content_work_items
+    VALIDATE CONSTRAINT content_work_items_status_check;

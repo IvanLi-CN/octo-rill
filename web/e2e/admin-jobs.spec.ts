@@ -37,6 +37,29 @@ type AdminJobsMockOptions = {
 	emitSubscriptionProgressEvents?: boolean;
 	currentUserLogin?: string;
 	activityRefreshOnSecondRequest?: boolean;
+	realtimeRequests?: URL[];
+};
+
+// Mirror of the server's consumer-group declaration, so a drill-down that drops
+// the parameter cannot stay green.
+const TASK_CONSUMER_GROUP_BY_TYPE: Record<string, string> = {
+	"sync.starred": "star",
+	"sync.notifications": "star",
+	"sync.all": "star",
+	"sync.access_refresh": "star",
+	"sync.subscriptions": "star",
+	"sync.releases": "release",
+	"sync.repo_release": "release",
+	"brief.daily_slot": "brief",
+	"brief.generate": "brief",
+	"brief.refresh_content": "brief",
+	"brief.history_recompute": "brief",
+	"translation.generate": "polish",
+	"polish.backfill": "polish",
+	"webhook.push.manage": "ops",
+	"webhook.push.reconcile": "ops",
+	"retry.recent_failures": "ops",
+	"release.reading_backfill": "ops",
 };
 
 function sleep(ms: number) {
@@ -811,8 +834,16 @@ async function installAdminJobsMocks(
 			const taskType = url.searchParams.get("task_type") ?? "";
 			const excludeTaskType = url.searchParams.get("exclude_task_type") ?? "";
 			const taskGroup = url.searchParams.get("task_group") ?? "all";
+			const consumerGroup = url.searchParams.get("consumer_group") ?? "";
+			options.realtimeRequests?.push(url);
 			const filtered = tasks.filter((task) => {
 				if (status !== "all" && task.status !== status) return false;
+				if (
+					consumerGroup &&
+					TASK_CONSUMER_GROUP_BY_TYPE[task.task_type] !== consumerGroup
+				) {
+					return false;
+				}
 				if (taskType && task.task_type !== taskType) return false;
 				if (excludeTaskType && task.task_type === excludeTaskType) return false;
 				const lane = TASK_LANE_BY_TYPE[task.task_type];
@@ -1982,7 +2013,11 @@ async function installAdminJobsMocks(
 
 test("admin can manage jobs center", async ({ page }) => {
 	test.slow();
-	await installAdminJobsMocks(page, { emitSubscriptionProgressEvents: true });
+	const realtimeRequests: URL[] = [];
+	await installAdminJobsMocks(page, {
+		emitSubscriptionProgressEvents: true,
+		realtimeRequests,
+	});
 	await page.goto("/admin/jobs", { waitUntil: "domcontentloaded" });
 
 	const realtimeTab = page.getByRole("tab", { name: "实时异步任务" });
@@ -2292,7 +2327,14 @@ test("admin can manage jobs center", async ({ page }) => {
 
 	// The queue view drills into the job list with the consumer group applied.
 	await page.getByRole("button", { name: "润色 待派发 1" }).click();
+	await expect(page).toHaveURL(/consumer_group=polish/);
 	await expect(page.getByText("消费组：润色")).toBeVisible();
+	// The group spans lanes, so the request must not also pin the realtime lane.
+	const groupRequest = realtimeRequests.find(
+		(request) => request.searchParams.get("consumer_group") === "polish",
+	);
+	expect(groupRequest).toBeDefined();
+	expect(groupRequest?.searchParams.get("task_group")).toBeNull();
 	await page.getByRole("button", { name: "清除消费组筛选" }).click();
 	await expect(page.getByText("消费组：润色")).toHaveCount(0);
 });

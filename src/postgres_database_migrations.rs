@@ -148,6 +148,13 @@ mod tests {
             .expect("llm session migration");
         assert!(sessions.sql.contains("public.llm_sessions"));
         assert!(sessions.sql.contains("session_id"));
+        assert!(sessions.sql.contains("'awaiting_session'"));
+        assert!(sessions.sql.contains("content_work_items_status_check"));
+        assert!(
+            sessions
+                .sql
+                .contains("idx_llm_sessions_pg_running_created_at")
+        );
         let content = MIGRATOR
             .iter()
             .find(|migration| migration.version == 6)

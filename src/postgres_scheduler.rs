@@ -376,7 +376,8 @@ async fn lane_translation_reconcile(
 ///
 /// Enqueue-only, like every other lane: it inserts at most one `polish.backfill`
 /// task and never calls a provider. `insert_single_flight` keeps overlapping
-/// ticks from double-enqueueing while a run is queued or executing, and the
+/// ticks from double-enqueueing while a run is queued, executing or waiting
+/// for a model session (`awaiting_session`), and the
 /// executor's own cursor carries progress between runs.
 async fn lane_polish_backfill(
     pool: &PgPool,
@@ -1696,7 +1697,7 @@ async fn insert_single_flight(
           SELECT 1
           FROM public.job_tasks pending
           WHERE pending.task_type = $2
-            AND pending.status IN ('queued', 'running')
+            AND pending.status IN ('queued', 'running', 'awaiting_session')
             AND (
               $7::text IS NULL
               OR CASE

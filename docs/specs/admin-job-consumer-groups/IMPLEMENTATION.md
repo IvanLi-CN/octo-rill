@@ -39,6 +39,7 @@
 - 2026-12-07：创建主题，冻结需求与接口契约。
 - 2026-12-07：沿用“消费组”而非 `lane` 作为分组术语；`lane` 在仓库中已指阅读模式与入队方式。
 - 2026-12-07：M1/M2/M6 落地于 PR #470（草稿）；待办总数与遗留类型不计入分组深度，因为它们不属于任何消费组。
+- 2026-12-07：按 reviewer 结论修正两处——claim 白名单与已注册执行器取交集（`release.reading_backfill` / `retry.recent_failures` 只参与观测，不被领取后判失败）；单飞守卫把 `awaiting_session` 计入在途，避免 parked 的 `polish.backfill` 被下一轮重复入队。
 - 2026-12-07：按两位 reviewer 的结论修订契约——日报欠账改为由资格查询提供并计入待编排、`task_group` 取值补全入队方式别名、逐组写明循环数来源、来源 key 固定为上表六个字符串、补齐三项验收、`brief.daily_slot` 的执行事实更正、`llm/status` 纳入范围。
 - 2026-12-07：复审发现 `release` 组把 `repo_release_worker_concurrency` 当循环数用会把该旋钮原本的 in-flight 预算乘成 N²；改为每组恰好一条循环，队列视图不再携带 `concurrency` 字段（实现侧同步于 PR #470 `e04e56d7`）。
 - 2026-12-07：第三轮复审把契约对齐到 `e04e56d7`——消费组定义去掉组级并发额度、`consumer_group` 下钻参数写入接口契约、`retry_after_at` 明确仍作为手动重试冷却门槛写入、补齐四条 MUST 的验收覆盖，交付记录里的实现 head 与证据从 `f80e15b2` 改为 `e04e56d7`。

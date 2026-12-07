@@ -262,6 +262,22 @@ def main():
             assert [queue['key'] for queue in body['queues']] == [
                 'star', 'release', 'brief', 'polish', 'ops',
             ], body
+            expected_sources = {
+                'star': ['job_tasks', 'star_sync_epochs'],
+                'release': ['job_tasks', 'repo_release_work_items', 'repo_release_backoff'],
+                'brief': ['job_tasks', 'briefs_backlog'],
+                'polish': ['job_tasks', 'content_work_items'],
+                'ops': ['job_tasks'],
+            }
+            for queue in body['queues']:
+                assert [source['source'] for source in queue['sources']] == (
+                    expected_sources[queue['key']]
+                ), queue
+                for source in queue['sources']:
+                    if source['source'] == 'briefs_backlog':
+                        assert isinstance(source['awaiting_plan'], int), source
+                    else:
+                        assert source['awaiting_plan'] is None, source
             for queue in body['queues']:
                 job_source = next(
                     source for source in queue['sources'] if source['source'] == 'job_tasks'

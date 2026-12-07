@@ -1,4 +1,4 @@
-import type { AdminJobsQueueView } from "@/api";
+import type { AdminJobsQueueSource, AdminJobsQueueView } from "@/api";
 import { Badge } from "@/components/ui/badge";
 import {
 	Card,
@@ -134,6 +134,20 @@ function formatWait(seconds: number | null): string {
 	return rest === 0 ? `${hours} 小时` : `${hours} 小时 ${rest} 分`;
 }
 
+function sourceDetail(source: AdminJobsQueueSource): string {
+	return [
+		source.awaiting_plan !== null ? `待编排 ${source.awaiting_plan}` : null,
+		`待派发 ${source.queued}`,
+		`执行中 ${source.running}`,
+		source.awaiting_session !== null
+			? `等待会话 ${source.awaiting_session}`
+			: null,
+		source.blocked !== null ? `阻塞 ${source.blocked}` : null,
+	]
+		.filter((part): part is string => part !== null)
+		.join(" · ");
+}
+
 function SegmentBar({
 	queue,
 	folded,
@@ -151,7 +165,11 @@ function SegmentBar({
 		return (
 			<div
 				className="bg-muted h-2.5 w-full rounded-full"
-				title="该消费组当前无待办"
+				title={
+					folded.unavailableSources > 0
+						? "可读来源当前无待办"
+						: "该消费组当前无待办"
+				}
 			/>
 		);
 	}
@@ -232,6 +250,29 @@ export function JobQueueOverview({
 				{!loading && rows.length === 0 ? (
 					<p className="text-muted-foreground text-sm">暂无队列数据。</p>
 				) : null}
+				{rows.length > 0 ? (
+					<div className="flex flex-wrap items-baseline justify-between gap-2 border-b pb-2">
+						<span className="text-sm font-medium">合计</span>
+						<div className="flex flex-wrap gap-x-3 gap-y-1">
+							{QUEUE_SEGMENTS.filter(
+								(segment) => applicable[segment.state],
+							).map((segment) => (
+								<span
+									key={`total-${segment.state}`}
+									className="text-muted-foreground inline-flex items-center gap-1 text-xs"
+								>
+									<span
+										className={cn("size-2 rounded-full", segment.dotClass)}
+									/>
+									{segment.label} {totals[segment.state]}
+								</span>
+							))}
+							<span className="text-muted-foreground text-xs">
+								近 24h 失败 {failed24h} · 最老等待 {formatWait(oldestWait)}
+							</span>
+						</div>
+					</div>
+				) : null}
 				{rows.map(({ queue, folded }) => (
 					<div key={queue.key} className="space-y-1.5">
 						<div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
@@ -272,6 +313,19 @@ export function JobQueueOverview({
 									{segment.label} {folded.totals[segment.state]}
 								</span>
 							))}
+							{QUEUE_SEGMENTS.filter(
+								(segment) =>
+									!folded.applicable[segment.state] &&
+									segment.state !== "queued" &&
+									segment.state !== "running",
+							).map((segment) => (
+								<span
+									key={`missing-${segment.state}`}
+									className="text-muted-foreground text-[11px]"
+								>
+									{segment.label} 未接入
+								</span>
+							))}
 							{queue.sources.map((source) => (
 								<span
 									key={`${queue.key}-${source.source}`}
@@ -279,36 +333,13 @@ export function JobQueueOverview({
 								>
 									{source.source}
 									{source.state === "ok"
-										? ` ${source.queued}/${source.running}`
+										? ` ${sourceDetail(source)}`
 										: " 不可用"}
 								</span>
 							))}
 						</div>
 					</div>
 				))}
-				{rows.length > 0 ? (
-					<div className="flex flex-wrap items-baseline justify-between gap-2 border-t pt-2">
-						<span className="text-sm font-medium">合计</span>
-						<div className="flex flex-wrap gap-x-3 gap-y-1">
-							{QUEUE_SEGMENTS.filter(
-								(segment) => applicable[segment.state],
-							).map((segment) => (
-								<span
-									key={`total-${segment.state}`}
-									className="text-muted-foreground inline-flex items-center gap-1 text-xs"
-								>
-									<span
-										className={cn("size-2 rounded-full", segment.dotClass)}
-									/>
-									{segment.label} {totals[segment.state]}
-								</span>
-							))}
-							<span className="text-muted-foreground text-xs">
-								近 24h 失败 {failed24h} · 最老等待 {formatWait(oldestWait)}
-							</span>
-						</div>
-					</div>
-				) : null}
 			</CardContent>
 		</Card>
 	);

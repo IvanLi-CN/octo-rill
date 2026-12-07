@@ -60,6 +60,27 @@ const SKIPPED_EXPRESSION: &str = r#"CASE
     ELSE FALSE
 END"#;
 
+/// Whether the user's local schedule has reached today's generation time.
+///
+/// The scheduler enqueues the slot when the user's clock reaches `local_time`;
+/// before that the brief is not due yet, so the user is not owed one
+/// (REQ-OBS-007). `key_date_for_now` always yields yesterday, so the window end
+/// alone cannot express this.
+fn brief_is_due(preferences: &crate::briefs::DailyBriefPreferences, now: DateTime<Utc>) -> bool {
+    let Ok(reference_local) =
+        crate::briefs::convert_daily_brief_utc_to_local(&preferences.time_zone, now)
+    else {
+        return false;
+    };
+    let Ok(scheduled_local) = crate::briefs::resolve_daily_brief_local_datetime(
+        &preferences.time_zone,
+        chrono::NaiveDateTime::new(reference_local.date_naive(), preferences.local_time),
+    ) else {
+        return false;
+    };
+    scheduled_local.with_timezone(&Utc) <= now
+}
+
 fn database_error(error: sqlx::Error, operation: &'static str) -> Response {
     warn!(%error, operation, "PostgreSQL job center read failed");
     (
@@ -493,16 +514,12 @@ async fn load_brief_backlog(
                 time_zone.as_deref(),
             ),
         };
+        if !brief_is_due(&preferences, now) {
+            continue;
+        }
         let Ok(key_date) = crate::briefs::key_date_for_now(&preferences, now) else {
             continue;
         };
-        let Ok(window) = crate::briefs::compute_daily_window_for_key_date(&preferences, key_date)
-        else {
-            continue;
-        };
-        if window.end_utc > now {
-            continue;
-        }
         let key_date_text = key_date.to_string();
         let row = sqlx::query_as::<
             _,
@@ -2532,6 +2549,24 @@ async fn load_llm_event_batch(pool: &PgPool, cursor: &StreamCursor) -> Vec<LlmSt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brief_backlog_waits_for_the_local_generation_time() {
+        let preferences = crate::briefs::DailyBriefPreferences {
+            local_time: chrono::NaiveTime::from_hms_opt(6, 0, 0).expect("06:00"),
+            time_zone: "Asia/Shanghai".to_owned(),
+        };
+        // 05:59 local: not due yet, so the user is not counted as owed.
+        let before = chrono::DateTime::parse_from_rfc3339("2026-12-07T21:59:00Z")
+            .expect("timestamp")
+            .with_timezone(&Utc);
+        assert!(!brief_is_due(&preferences, before));
+        // 06:00 local: due.
+        let due = chrono::DateTime::parse_from_rfc3339("2026-12-07T22:00:00Z")
+            .expect("timestamp")
+            .with_timezone(&Utc);
+        assert!(brief_is_due(&preferences, due));
+    }
 
     #[test]
     fn realtime_list_accepts_a_consumer_group_filter() {

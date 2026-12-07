@@ -503,8 +503,12 @@ pub async fn run_consumer_groups_until_shutdown(
         recovery.abort();
         return Err(error);
     }
-    for worker in loops {
+    for worker in &loops {
         let _ = worker.stop.send(true);
+    }
+    // Signal every loop before joining any of them: awaiting the first group's
+    // in-flight task must not let the later groups keep claiming new work.
+    for worker in loops {
         log_group_outcome(worker.group, worker.handle.await);
     }
     recovery.abort();
@@ -614,13 +618,25 @@ mod tests {
 
     #[test]
     fn consumer_groups_drive_one_loop_each() {
-        // The loop plan comes from the single consumer-group declaration. The
-        // plan itself carries exactly one entry per group; nothing in the worker
-        // derives extra loops from a setting, so a group cannot multiply a
-        // per-task request budget.
-        let source = include_str!("postgres_worker.rs");
-        assert!(source.contains("consumer_group_loop_plan"));
-        assert!(source.contains("run_consumer_group_until_shutdown"));
+        // The loop plan comes from the single consumer-group declaration: one
+        // entry per group, carrying exactly the group's executable claim list.
+        let plan = crate::admin_job_groups::consumer_group_loop_plan();
+        assert_eq!(
+            plan.len(),
+            crate::admin_job_groups::consumer_groups().count(),
+            "one claim loop per declared consumer group"
+        );
+        let mut keys = plan.iter().map(|(key, _)| *key).collect::<Vec<_>>();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), plan.len(), "a consumer group claimed two loops");
+        for (key, claim_types) in plan {
+            assert_eq!(
+                claim_types,
+                crate::admin_job_groups::consumer_group_claim_types(key)
+            );
+            assert!(!claim_types.is_empty(), "group {key} claims nothing");
+        }
     }
 
     #[tokio::test]

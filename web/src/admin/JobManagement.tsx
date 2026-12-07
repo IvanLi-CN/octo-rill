@@ -2781,9 +2781,13 @@ export function JobManagement({
 			try {
 				const params = new URLSearchParams();
 				params.set("status", statusFilter);
-				params.set("task_group", "realtime");
+				// A consumer group spans lanes: sending the realtime lane as well
+				// would intersect the drill-down with it and empty the list for
+				// every scheduled type (brief, star, release).
 				if (consumerGroupFilter) {
 					params.set("consumer_group", consumerGroupFilter);
+				} else {
+					params.set("task_group", "realtime");
 				}
 				params.set("page", String(taskPage));
 				params.set("page_size", String(TASK_PAGE_SIZE));
@@ -4247,10 +4251,17 @@ export function JobManagement({
 				});
 				return;
 			}
-			if (segment !== "queued" && segment !== "running") {
-				return;
-			}
-			updateRealtimeRouteFilters({ status: segment, consumerGroup: groupKey });
+			// Every segment stays navigable: the waiting state is a real task
+			// status, a block outside the content ledger shows as failed work,
+			// and the planning backlog has no task row yet, so it opens the
+			// group's list unfiltered.
+			const status =
+				segment === "blocked"
+					? "failed"
+					: segment === "awaiting_plan"
+						? "all"
+						: segment;
+			updateRealtimeRouteFilters({ status, consumerGroup: groupKey });
 		},
 		[updateRealtimeRouteFilters],
 	);

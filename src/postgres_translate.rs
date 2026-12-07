@@ -464,7 +464,9 @@ pub(crate) async fn translate_work_item_for_task(
         }
         .into());
     };
-    let scope = {
+    // A failure before the attempt starts must still release the slot: nothing
+    // else rewrites a running session row.
+    let scope = match async {
         let mut tx = pool.begin().await.context("begin PostgreSQL polishing")?;
         let attempt_no = start_attempt(
             &mut tx,
@@ -479,11 +481,21 @@ pub(crate) async fn translate_work_item_for_task(
         .await
         .context("start PostgreSQL polishing attempt")?;
         tx.commit().await.context("commit PostgreSQL polishing")?;
-        RequestScope {
+        Ok::<_, anyhow::Error>(RequestScope {
             request_id: request_id.clone(),
             work_item_id: work_item_id.to_owned(),
             variant: target.variant.clone(),
             attempt_no,
+        })
+    }
+    .await
+    {
+        Ok(scope) => scope,
+        Err(error) => {
+            crate::postgres_llm_sessions::finish(pool, &session.id, "failed", Utc::now())
+                .await
+                .context("close the polishing session")?;
+            return Err(error);
         }
     };
     let mut audit = audit_recorder(
@@ -1768,14 +1780,35 @@ pub(crate) async fn complete_with_audit(
         session_id,
         role: role_override,
     } = request;
-    let models = match route_snapshot {
-        Some(models) => models.to_vec(),
-        None => route_models(pool, ai.model.as_str())
+    // A session fixes its model: when one is supplied its model is the only
+    // candidate, whatever route the caller passed.
+    let models = match session_id {
+        Some(session_id) => {
+            let model = sqlx::query_scalar::<_, String>(
+                "SELECT model FROM public.llm_sessions WHERE id = $1",
+            )
+            .bind(session_id)
+            .fetch_optional(pool)
             .await
-            .map_err(|failure| CompletionFailure::Provider {
-                failure,
+            .map_err(|_| CompletionFailure::Provider {
+                failure: LlmFailure::transient(),
                 attempts_used: 0,
-            })?,
+            })?
+            .ok_or_else(|| CompletionFailure::Provider {
+                failure: LlmFailure::configuration(),
+                attempts_used: 0,
+            })?;
+            vec![model]
+        }
+        None => match route_snapshot {
+            Some(models) => models.to_vec(),
+            None => route_models(pool, ai.model.as_str())
+                .await
+                .map_err(|failure| CompletionFailure::Provider {
+                    failure,
+                    attempts_used: 0,
+                })?,
+        },
     };
     let health = load_route_health(pool)
         .await

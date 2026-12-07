@@ -98,6 +98,8 @@
 | `polish` | 润色 | `translation.generate`、`polish.backfill` | 用户按需请求与工厂派发共用同一执行路径与并发；按需请求是工厂的一种准入理由 |
 | `ops` | 运维 | `webhook.push.manage`、`webhook.push.reconcile`、`retry.recent_failures`、`release.reading_backfill` | 失败重试与回填属运维域 |
 
+claim 白名单与 `POSTGRES_TASK_EXECUTOR_TYPES` 取交集：声明中存在但尚无执行器的类型（`release.reading_backfill`、`retry.recent_failures`）只参与观测分组与列表筛选，不会被领取，因此刻意排队等待执行器的行保持排队，而不是被领取后判失败。
+
 ### 队列来源
 
 `queues[].sources[].source` 是前端直接渲染的契约字符串，取值固定为下表列出的六个；每个消费组由其中一到多个来源组成，来源之间不合并成一个数字。

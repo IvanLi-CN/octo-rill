@@ -771,11 +771,15 @@ async fn defer_for_session(pool: &PgPool, claim: &Claim) -> Result<()> {
     let retry_at =
         now + chrono::Duration::seconds(crate::postgres_llm_sessions::SESSION_WAIT_BACKOFF_SECONDS);
     sqlx::query(
-        "UPDATE public.content_work_items SET status = 'awaiting_session', next_retry_at = $1, lease_owner = NULL, lease_expires_at = NULL, updated_at = $2 WHERE id = $3 AND status = 'running'",
+        // The park never issued a provider request, so it must not spend the
+        // attempt budget the retry policy counts; the lease owner guard keeps a
+        // stalled worker from parking a row another worker already reclaimed.
+        "UPDATE public.content_work_items SET status = 'awaiting_session', attempt_count = attempt_count - 1, next_retry_at = $1, lease_owner = NULL, lease_expires_at = NULL, updated_at = $2 WHERE id = $3 AND status = 'running' AND lease_owner = $4",
     )
     .bind(retry_at)
     .bind(now)
     .bind(&claim.work.id)
+    .bind(LEASE_OWNER)
     .execute(pool)
     .await
     .context("defer content work for a model session")?;
@@ -1028,7 +1032,10 @@ async fn execute_claimed(
                     )
                     .await;
                 }
-                route_snapshot = remaining;
+                // The session fixes the model: a contract fallback re-runs the
+                // same model at the larger recovery budget instead of
+                // switching, so every call in the session stays attributable.
+                route_snapshot = vec![session.model.clone()];
                 role = Some("fallback");
                 attempted_contract_fallbacks += 1;
             }

@@ -73,16 +73,39 @@ pub(crate) fn slot_available_sql() -> &'static str {
     SLOT_AVAILABLE_SQL
 }
 
+// Every configured model is evaluated, and a model with no running session
+// counts zero: grouping only running rows would report "no free slot" on an
+// idle system and strand every parked row. An empty configured list falls back
+// to the env model, which SQL cannot count here, so the gate stays open and
+// `acquire` decides.
 const SLOT_AVAILABLE_SQL: &str = r#"EXISTS (
                 SELECT 1
-                FROM public.llm_sessions AS live
-                WHERE live.status = 'running'
-                GROUP BY live.model
-                HAVING COUNT(*) < (
-                  SELECT llm_max_concurrency
-                  FROM public.admin_runtime_settings
-                  WHERE id = 1
-                )
+                FROM public.admin_runtime_settings AS settings
+                CROSS JOIN LATERAL jsonb_array_elements_text(
+                  CASE
+                    WHEN pg_input_is_valid(settings.llm_models_json, 'jsonb')
+                    THEN settings.llm_models_json::jsonb
+                    ELSE '[]'::jsonb
+                  END
+                ) AS configured(model)
+                WHERE settings.id = 1
+                  AND (
+                    SELECT COUNT(*)
+                    FROM public.llm_sessions AS live
+                    WHERE live.status = 'running' AND live.model = configured.model
+                  ) < settings.llm_max_concurrency
+              )
+              OR EXISTS (
+                SELECT 1
+                FROM public.admin_runtime_settings AS settings
+                WHERE settings.id = 1
+                  AND jsonb_array_length(
+                    CASE
+                      WHEN pg_input_is_valid(settings.llm_models_json, 'jsonb')
+                      THEN settings.llm_models_json::jsonb
+                      ELSE '[]'::jsonb
+                    END
+                  ) = 0
               )"#;
 
 /// Parallel sessions allowed per model.
