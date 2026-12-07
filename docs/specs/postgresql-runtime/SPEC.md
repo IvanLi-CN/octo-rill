@@ -159,9 +159,9 @@
 
 ### VER-PGR-010
 
-- Method: `route_candidates_*` 单测覆盖 ready-only、全部退避返回空、归一化 health key 与退避到期恢复；`model_backoff_schedule_uses_fast_retries_then_exponential_cap` 覆盖 10 秒快重试与 30 分钟封顶；`credential_rejection_and_upstream_classes_are_distinct` 覆盖 429/401/500 分类；`postgres_translate_complete_routes_failures_and_audits_switch` 用本地 HTTP provider 验证 429 同模型重试、401/403 计入退避并继续、400/404/422 不写健康、审计字段、8 次上限与 malformed health fail closed；`postgres_model_health_backs_off_and_success_resets` 覆盖首次失败 10 秒、第四次失败 1 分钟、成功清零与 401 退避；`postgres_route_models_falls_back_only_when_persisted_list_is_empty` 覆盖空列表 fallback、settings 行缺失与读取/解析失败 fail closed；`reset_model_backoffs_clears_every_model_run` 覆盖保存操作清零所有模型退避；`llm_model_health_timestamp_migration_normalizes_imported_text_columns` 覆盖迁移 `0021` 的 all-text、mixed 与二次执行。
+- Method: `route_candidates_*` 单测覆盖 ready-only、全部退避返回空、归一化 health key 与退避到期恢复；`model_backoff_schedule_uses_fast_retries_then_exponential_cap` 覆盖 10 秒快重试与 30 分钟封顶；`credential_rejection_and_upstream_classes_are_distinct` 覆盖 429/401/500 分类；`postgres_translate_complete_pins_the_session_model_and_audits_calls` 用本地 HTTP provider 验证会话内模型固定（429 同模型重试两次后失败、改配置不改变已授予的模型）、`llm_calls.session_id` 归属、401 计入退避与 400 不写健康；`postgres_unreadable_model_health_fails_closed` 覆盖 `llm_model_health` 缺失或列不可解码时选模 fail closed；`postgres_session_grants_honour_the_per_model_limit_and_release`、`postgres_concurrent_session_grants_never_exceed_the_model_limit`、`postgres_recover_stale_releases_only_abandoned_sessions` 覆盖按模型计数的槽位上限、并发授予不超限与遗弃会话回收；`postgres_model_health_backs_off_and_success_resets` 覆盖首次失败 10 秒、第四次失败 1 分钟、成功清零与 401 退避；`postgres_route_models_falls_back_only_when_persisted_list_is_empty` 覆盖空列表 fallback、settings 行缺失与读取/解析失败 fail closed；`reset_model_backoffs_clears_every_model_run` 覆盖保存操作清零所有模型退避；`llm_model_health_timestamp_migration_normalizes_imported_text_columns` 覆盖迁移 `0021` 的 all-text、mixed 与二次执行。
 - covers: `REQ-PGR-010`
-- Pass condition: 每个 `complete` 的候选顺序、ready-only/全部退避不调用、8 次上限、`model`/`final_model`/`fallback_count` 审计、成功清零退避、保存清零退避后恢复、迁移转换与 `AI_MODEL` 仅在成功读取的空列表时生效均符合。
+- Pass condition: 会话授予时的候选顺序、ready-only/全部退避不调用（退避中挂起为 `awaiting_session`）、会话内单模型两次尝试上界、`model`/`final_model`/`session_id` 审计、成功清零退避、保存清零退避后恢复、迁移转换与 `AI_MODEL` 仅在成功读取的空列表时生效均符合。
 
 ### VER-PGR-011
 
