@@ -36,6 +36,8 @@ Release 的正文价值、差异依据与阅读规则由 [Release 阅读内容�
 - REQ-GTP-READING: Release polishing 在发布结果前必须满足 [Release 阅读内容与变更依据](../release-reading-content/SPEC.md) 的领域内容规则。字段非空与 provider 成功不能代替变更价值判断；正文不足时的受控差异分析及无有效变更信息结论必须在全局调度边界内承接，不得回落到 legacy writer。具体响应编码变更必须与本主题的输出合同和消费者同步演进，不能仅靠模型额外返回未声明字段。
 - REQ-GTP-OBSERVABILITY: 每次尝试审计必须记录尝试级配置指纹与路由快照、提供方调用标识、时长、令牌、成本、稳定错误码与脱敏摘要，并保持尝试到实际模型调用的精确归因。原始密钥、提示词、完整响应和未脱敏上游错误不进入常规管理读取或长期尝试审计。
 
+- REQ-GTP-TRUNCATION: 没有可用 content 的 `finish_reason=length` 响应与内容被截断的成功响应同等处理：运行时在同一尝试内只追加一次 `max_tokens=6000` 的恢复调用，仍截断时记录 `output_truncated`；provider 返回的 `finish_reason` 必须写入失败调用的审计行，不得只保留空 content 结论。全局内容 worker 的调用合同同时暴露成功与失败响应自带的 `finish_reason`，因此两类响应都触发它的恢复；润色 worker 只观察到失败响应的 `finish_reason`，其恢复覆盖空 content 的截断，而任何被它观察到的预算截断（主调用或恢复调用）都记为 `output_truncated`，不记为 `empty_content`。
+- REQ-GTP-BLOCK-RELEASE: 阻塞尝试已经取得 provider 回答、随后因无剩余可调用候选而中断，且失败不带凭证或配额判定时，该阻塞是输出契约失败而不是配置阻塞：运行时按输出契约失败记录（重试阶梯或终态失败），不再写入 `blocked_config`；旧版本已写下的这类阻塞由恢复扫描在路由重新可调用后重新排队。凭证或配额判定，以及没有任何可用配置模型的路由，仍只在配置更新或运行配置重载时重新验证。
 - REQ-GTP-OUTPUT-RETRY: 同一次尝试内，模型输出未通过业务契约时，运行时必须按尝试路由快照中尚未尝试且当前可调用的模型顺序追加调用，最多追加两个 `contract_fallback` 调用；这些调用与主调用、截断恢复调用共享同一尝试审计关联。同一工作项最多自动尝试两次；第二次仍为 `output_contract_invalid` 时必须记录终态 `failed`、停止自动重排并保留授权手动重试的既有冷却规则，不得继续按小时重排同一工作项。
 
 ## Non-goals
@@ -59,6 +61,7 @@ Release 的正文价值、差异依据与阅读规则由 [Release 阅读内容�
 - VER-GTP-IDENTITY-MIGRATION: covers: REQ-GTP-IDENTITY, REQ-GTP-RESULTS, REQ-GTP-CONFIGURATION, REQ-GTP-IDENTITY-MIGRATION。以同一新身份下含多个模型专属有效投影、重复工作项、请求关联和历史尝试的数据库副本验证：最近发布的有效投影成为唯一当前结果，历史关联仍可追溯；只有无源哈希匹配有效投影的阻塞身份被自动排队一次，并遵循正常调度边界；存在有效投影的阻塞项不触发模型调用。
 - VER-GTP-IDENTITY-UPGRADE-COMPATIBILITY: covers: REQ-GTP-IDENTITY-UPGRADE-COMPATIBILITY。验证兼容迁移只添加 schema 与 pending 控制记录、不回填或改变现有数据；兼容版本重复启动可打开数据库，缺少该迁移的旧二进制被拒绝；后续身份回填可暂停、重入并按阶段报告完成；回填中插入一个排序早于当前游标的工作项仍会被映射；回填未完成时 worker 不启动 provider 调用。
 
+- VER-GTP-TRUNCATION: covers: REQ-GTP-TRUNCATION, REQ-GTP-BLOCK-RELEASE。以 markdown 空 content 的截断响应验证只追加一次 6000-token 恢复、失败调用审计记录 `finish_reason`、再次截断记录 `output_truncated`；以阻塞工作项验证已取得 provider 回答的阻塞在路由可调用时释放、凭证阻塞与无可调用模型的路由保持阻塞。
 - VER-GTP-OUTPUT-RETRY: covers: REQ-GTP-OUTPUT-RETRY, REQ-GTP-OUTPUT, REQ-GTP-OBSERVABILITY。以顺序 mock provider 验证首个模型契约失败后切换到下一个可调用模型并在同一次尝试内发布结果、两次契约失败均进入精确调用审计关联、第二次自动尝试后记录不可自动重排的终态失败，以及失败模型不可用时不伪造成功调用。
 
 ## Interfaces & Contracts
