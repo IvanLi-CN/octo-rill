@@ -3,10 +3,10 @@
 ## 当前状态
 
 - Lifecycle: active
-- Implementation: 进行中；消费组划分、`overview` 队列深度与前端队列视图已落地于 PR #470（草稿，head `e04e56d7`）；会话实体与限流（M4）、`awaiting_session`（M5）未开始，资格记录与工厂重编排由后续主题承接。
+- Implementation: 进行中；消费组划分、`overview` 队列深度、前端队列视图、会话实体与模型限流（M4）、`awaiting_session`（M5）已落地于 PR #470（草稿，head `2efeea3f`）；视觉证据（M8）未产出，资格记录与工厂重编排由后续主题承接。
 - Created: 2026-12-07
 - Last: 2026-12-07
-- Summary: M1/M2/M6/M7 已实现，M8 部分完成（Storybook story、demo fixtures、端到端用例；视觉证据与 Storybook 交互套件执行受阻）；M3/M4/M5 未开始。
+- Summary: M1/M2/M4/M5/M6/M7 已实现，M8 部分完成（Storybook story、demo fixtures、端到端用例；视觉证据与 Storybook 交互套件执行受阻）；M3 移至任务工厂主题。
 - Spec: [SPEC.md](./SPEC.md)
 - History: [HISTORY.md](./HISTORY.md)
 
@@ -15,8 +15,8 @@
 - [x] M1：`admin_job_groups.rs` 增加消费组声明，消费循环与观测分组共用该声明。
 - [x] M2：`job_tasks` 按消费组起独立 claim 循环，每组恰好一条；不读任何设置作循环数（`repo_release_worker_concurrency` 保持其在 `sync.releases` 任务内部的 in-flight 上限含义）。
 - [ ] M3（移至任务工厂主题）：`content_work_items` 停止写入 `retry_expires_at` / `deferred_provider` / `blocked_config`；本主题只保留语义收敛与历史行兼容（工厂尚未接管失败工作，提前停写会让失败工作永久滞留）。
-- [ ] M4：会话实体与 LLM 调度器限流落地，`llm_calls` 关联会话，`llm/status` 的等待与并发改由会话表提供。
-- [ ] M5：`awaiting_session` 状态与释放并发名额的语义落地（任务与内容工作项两侧都扩展该状态，领取条件叠加“退避窗已到 + 仍存在空槽”）。
+- [x] M4：会话实体（`migrations_pg/0027_llm_sessions.sql`）与按模型计数的槽位授予落地，`llm_calls` 关联会话，`llm/status` 的等待、并行会话与可用槽位改由会话表提供。
+- [x] M5：`awaiting_session` 在任务与内容工作项两侧落地，等待期间释放执行名额，领取条件为“退避窗已到 + 仍存在空槽”；遗弃会话由恢复循环回收。
 - [x] M6：`GET /api/admin/jobs/overview` 按消费组与来源分组返回计数。
 - [x] M7：任务中心顶部替换为五段队列深度视图，删除原三张 KPI 卡，分段可下钻。
 - [ ] M8：Storybook 交互套件执行与视觉证据补齐（story、demo fixtures 与端到端用例已落地）。
@@ -24,12 +24,13 @@
 
 ## 验证结果
 
-- `cargo clippy --all-targets`：无警告。
-- `cargo test --bin octo-rill -- admin_job_groups:: postgres_worker:: postgres_admin_jobs::`：`34 passed; 0 failed`（PR #470 head `e04e56d7`；同一总数，但 `every_consumer_group_runs_one_loop_with_a_non_empty_claim_list` 已取代旧的循环数用例）。
+- `cargo fmt --all --check`：无差异；`cargo clippy --all-targets --all-features`：无警告。
+- `cargo test --locked --all-features --bin octo-rill`：`1309 passed; 0 failed`（含本主题新增的会话单测）。
+- `cargo test --locked --all-features --bin octo-rill -- --ignored`（本机一次性 PostgreSQL 18.7 集群，head `2efeea3f`）：`31 passed; 0 failed`；其中会话授予/并发上限/遗弃回收/health fail closed 5 项、重写后的 `postgres_translate_complete_pins_the_session_model_and_audits_calls`、以及补过夹具的两个内容用例全部通过。
 - `cd web && bun run lint`：exit 0（仅既有存量警告）；`bunx tsc -b`：通过；`bun run storybook:build`：成功。
 - `python3 bin/spec_contract_check.py --path docs/specs/admin-job-consumer-groups/SPEC.md`：`requirements=19 verifications=17`。
 - `bash ./scripts/check-spec-lifecycle.sh`：`spec-lifecycle: ok`。
-- 未执行：PG 集成用例（需 `postgres-tests` 工作流环境）；`bun run test:storybook` 在本机对每个带标签的 story 文件都报 `No test suite found`（含 13 个与本次改动无关的既有文件），原因未定位。
+- 未执行：`postgres-tests` 工作流（本机集群已覆盖同一批 `--ignored` 用例，工作流会在 PR 上再跑一遍）；`bun run test:storybook` 在本机对每个带标签的 story 文件都报 `No test suite found`（含 13 个与本次改动无关的既有文件），原因未定位。
 - 视觉证据：未产出；本机无可用浏览器采集通道。
 
 ## 变更记录
@@ -41,3 +42,4 @@
 - 2026-12-07：复审发现 `release` 组把 `repo_release_worker_concurrency` 当循环数用会把该旋钮原本的 in-flight 预算乘成 N²；改为每组恰好一条循环，队列视图不再携带 `concurrency` 字段（实现侧同步于 PR #470 `e04e56d7`）。
 - 2026-12-07：第三轮复审把契约对齐到 `e04e56d7`——消费组定义去掉组级并发额度、`consumer_group` 下钻参数写入接口契约、`retry_after_at` 明确仍作为手动重试冷却门槛写入、补齐四条 MUST 的验收覆盖，交付记录里的实现 head 与证据从 `f80e15b2` 改为 `e04e56d7`。
 - 2026-12-07：实现 M4/M5 前发现两处契约空白并补齐：等待会话的可见性必须在内容工作项一侧也有落点（否则回填路径的等待不可见），且 `next_retry_at` 继续作为“最早可领取”门控；M3 的停写移到任务工厂主题。
+- 2026-12-07：M4/M5 落地于 PR #470（head `2efeea3f`）——新增 `llm_sessions` 并在会话内固定模型，两个执行路径都在会话内运行、按模型计数限流，`awaiting_session` 两侧可见且可回收；同时把 `postgresql-runtime` REQ-PGR-010 的“调用内候选切换与 8 次上限”改写为会话语义，该主题取代其相应条款。

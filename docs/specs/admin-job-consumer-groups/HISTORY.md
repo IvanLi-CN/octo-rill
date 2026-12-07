@@ -10,6 +10,7 @@
 ## 替代关系
 
 - 本主题取代 `docs/specs/admin-job-center-phase2/SPEC.md` 与其 `contracts/http-apis.md` 中 `GET /api/admin/jobs/overview` 的响应契约（含被移除的 `enabled_scheduled_slots` / `total_scheduled_slots`）与任务中心顶部呈现，其余部分继续有效。
+- 本主题取代 `docs/specs/postgresql-runtime/SPEC.md` 的 REQ-PGR-010 / VER-PGR-010 中“一次逻辑调用内切换候选模型”与“单次 `complete` 最多 8 次上游尝试”的条款：模型改由会话授予时固定，会话内最多两次尝试，全部候选都在退避时挂起为 `awaiting_session`，只有未配置任何模型才 fail closed；该 SPEC 其余条款继续有效。
 - 本主题不取代 `docs/specs/admin-llm-scheduler-observability/SPEC.md` 的调用排障视图；LLM 调度页继续保留，但其中的等待与并发数字改由会话实体提供。
 - 日报内容修复不属于本主题，见 issue #462。
 
