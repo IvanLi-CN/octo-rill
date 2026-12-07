@@ -28,14 +28,14 @@ PostgreSQL 运行时当前有两个持久化的执行基座，它们各自成立
 - **失败不重试，改为重编排**：任务失败只留一条资格记录（最早可再编排时间、尝试次数），不保留“待重跑的任务”。任务包由任务工厂按目标状态重新推导，成员可与上一次不同，可以增减。
 - **按需触发与工厂派发同路径**：用户按需请求（例如 `translation.generate`）只作为工厂的一种准入理由，与工厂派发的任务共用同一执行路径、并发与失败语义，不新增第二条路径。
 - **LLM 没有队列，只有调度器**：任务向调度器申请会话，调度器给出模型并按模型与并行会话数限流，不持有等待派发的会话。会话是一等实体，模型在会话开始时固定，会话期间不再更换；失败后是否重试、是否开启新会话由任务自己决定。
-- **`content_work_items` 不再写原地重试语义**：`next_retry_at` / `retry_expires_at` / `deferred_provider` / `blocked_config` 表达的重试与阻塞，改由工厂的资格条件与调度器的模型健康表达。
+- **`content_work_items` 不再写原地重试语义**：`next_retry_at` / `retry_expires_at` / `deferred_provider` / `blocked_config` 表达的重试与阻塞，改由工厂的资格条件与调度器的模型健康表达；同组的 `retry_after_at` 保留为手动重试的冷却门槛，不属于自动重试决策。
 
 ## Consequences
 
 - 任务中心的可观测口径变成“待编排 / 待派发 / 执行中 / 等待会话 / 阻塞”，而不是任务原始状态的直方图。`GET /api/admin/jobs/overview` 需要按消费组与来源分组，见 `docs/specs/admin-job-consumer-groups/SPEC.md`。
 - 需要新增会话实体表，`llm_calls` 挂到会话之下；限流以会话表为计数真相源，因此多实例部署下限额不随实例数放大。
 - 需要在代码里引入任务工厂这一等概念。当前“目标状态 → 要做什么”的逻辑分散在 `admit_release_polish` / `admit_release_smart_request` / `admit_announcement_smart_work`、`polish.backfill` 游标与 `PENDING_CONTENT_MARKER` 三处，没有统一入口，因此也没有“待编排量”这个数字可观测。
-- 原地重试退出后，可重试性要有一个明确的落点（工厂的资格条件）；本决定只规定它不再表现为任务重试行。
+- 可重试性要有一个明确的落点（工厂的资格条件），而不能继续停留在工作项的原地重试字段上。
 
 ## Alternatives Rejected
 
