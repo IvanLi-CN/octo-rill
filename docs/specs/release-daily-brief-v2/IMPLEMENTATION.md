@@ -61,8 +61,8 @@ Rust（仓库自带门槛）：
 
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test --bin octo-rill` → `1313 passed; 0 failed; 28 ignored`。满负载下 legacy SQLite 计时类用例偶尔抖动（先后见 `sync::tests::social_activity_snapshot_preserves_committed_events_when_later_chunk_fails` 与 `search::tests::production_sized_fts_maintenance_benchmark`），单独重跑即通过，与本次改动无关。
-- `TEST_PG_TASKS_URL=… TEST_PG_TRANSLATE_URL=… cargo test --bin octo-rill -- --ignored` → `28 passed; 0 failed`，含 `postgres_brief::tests::postgres_brief_generation_writes_window_social_and_memberships`（导入快照按存储 id 重建 memberships）与 `postgres_content::tests::postgres_brief_polish_admission_is_idempotent`。
+- `cargo test --bin octo-rill` → `1324 passed; 1 failed; 31 ignored`（变基到最新 `main` 后）。那一例失败是 legacy SQLite 计时类用例的满负载抖动（先后见 `sync::tests::social_activity_snapshot_preserves_committed_events_when_later_chunk_fails` 与 `search::tests::production_sized_fts_maintenance_benchmark`），单独重跑即通过，与本次改动无关。
+- `TEST_PG_TASKS_URL=… TEST_PG_TRANSLATE_URL=… cargo test --bin octo-rill -- --ignored` → `31 passed; 0 failed`（含变基带入的 `main` 侧用例），含 `postgres_brief::tests::postgres_brief_generation_writes_window_social_and_memberships`（导入快照按存储 id 重建 memberships）与 `postgres_content::tests::postgres_brief_polish_admission_is_idempotent`。
 - 读接受探针 `scripts/pg_read_acceptance_ci.py`（隔离 PostgreSQL 18）：`63 passed; 0 failed; 7 not_run`（7 条为 CI 同样标记为不可运行的 OAuth 路由）。
 - 迁移阶梯：在隔离 PostgreSQL 18 上按序应用 `migrations_pg/0001…0029` 成功（29 条，最新版本 29）；`briefs_generation_source_check` 存在且 `convalidated = f`，`idx_briefs_user_window_unique` 已删除，`generation_source` 的八个词表取值全部写入成功而 `nonsense` 被该 CHECK 拒绝；四个 pipeline CHECK 与三个 `canonical_resource_type` CHECK 均放宽为含 `brief_polishing` / `brief`（`NOT VALID`）。
 
