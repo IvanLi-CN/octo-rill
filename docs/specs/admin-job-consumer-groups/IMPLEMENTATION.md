@@ -14,9 +14,9 @@
 
 - [x] M1：`admin_job_groups.rs` 增加消费组声明，消费循环与观测分组共用该声明。
 - [x] M2：`job_tasks` 按消费组起独立 claim 循环，每组恰好一条；不读任何设置作循环数（`repo_release_worker_concurrency` 保持其在 `sync.releases` 任务内部的 in-flight 上限含义）。
-- [ ] M3：`content_work_items` 停止写入重试语义字段；读取端兼容历史行。
+- [ ] M3（移至任务工厂主题）：`content_work_items` 停止写入 `retry_expires_at` / `deferred_provider` / `blocked_config`；本主题只保留语义收敛与历史行兼容（工厂尚未接管失败工作，提前停写会让失败工作永久滞留）。
 - [ ] M4：会话实体与 LLM 调度器限流落地，`llm_calls` 关联会话，`llm/status` 的等待与并发改由会话表提供。
-- [ ] M5：`awaiting_session` 状态与释放并发名额的语义落地。
+- [ ] M5：`awaiting_session` 状态与释放并发名额的语义落地（任务与内容工作项两侧都扩展该状态，领取条件叠加“退避窗已到 + 仍存在空槽”）。
 - [x] M6：`GET /api/admin/jobs/overview` 按消费组与来源分组返回计数。
 - [x] M7：任务中心顶部替换为五段队列深度视图，删除原三张 KPI 卡，分段可下钻。
 - [ ] M8：Storybook 交互套件执行与视觉证据补齐（story、demo fixtures 与端到端用例已落地）。
@@ -40,3 +40,4 @@
 - 2026-12-07：按两位 reviewer 的结论修订契约——日报欠账改为由资格查询提供并计入待编排、`task_group` 取值补全入队方式别名、逐组写明循环数来源、来源 key 固定为上表六个字符串、补齐三项验收、`brief.daily_slot` 的执行事实更正、`llm/status` 纳入范围。
 - 2026-12-07：复审发现 `release` 组把 `repo_release_worker_concurrency` 当循环数用会把该旋钮原本的 in-flight 预算乘成 N²；改为每组恰好一条循环，队列视图不再携带 `concurrency` 字段（实现侧同步于 PR #470 `e04e56d7`）。
 - 2026-12-07：第三轮复审把契约对齐到 `e04e56d7`——消费组定义去掉组级并发额度、`consumer_group` 下钻参数写入接口契约、`retry_after_at` 明确仍作为手动重试冷却门槛写入、补齐四条 MUST 的验收覆盖，交付记录里的实现 head 与证据从 `f80e15b2` 改为 `e04e56d7`。
+- 2026-12-07：实现 M4/M5 前发现两处契约空白并补齐：等待会话的可见性必须在内容工作项一侧也有落点（否则回填路径的等待不可见），且 `next_retry_at` 继续作为“最早可领取”门控；M3 的停写移到任务工厂主题。

@@ -42,7 +42,7 @@
 
 - 后端：`src/postgres_worker.rs`、`src/postgres_jobs.rs`、`src/admin_job_groups.rs`、`src/postgres_content.rs`、`src/postgres_admin_jobs.rs`。
 - 后端：新增会话实体与其限流查询，`llm_calls` 关联会话；`GET /api/admin/jobs/llm/status` 的等待与并发数字改由会话表提供（Modify）。
-- 迁移：`migrations_pg/` 新增会话表与必要索引；`content_work_items` 不再写入 `next_retry_at` / `retry_expires_at` / `deferred_provider` / `blocked_config`（`retry_after_at` 仍作为手动重试冷却门槛写入）。
+- 迁移：`migrations_pg/` 新增会话表与必要索引，`llm_calls` 增加会话关联列；`content_work_items.status` 扩展 `awaiting_session`。
 - 前端：`web/src/admin/JobManagement.tsx` 顶部统计区、`web/src/api.ts` 类型与请求、demo fixtures 与 Storybook。
 - 自动化测试：Rust 单测 + Playwright 管理页用例。
 
@@ -61,10 +61,10 @@
 - REQ-CONSUMER-002：每个消费组由独立的 claim 循环消费，循环之间不共享进度。claim 仍使用现有的事务与 `FOR UPDATE SKIP LOCKED` 语义，隔离通过白名单实现，而不是通过新的调度算法。
 - REQ-CONSUMER-003：每个消费组恰好一条 claim 循环，循环数不读任何设置、也不新增配置项。组的处理能力来自执行器完成一个任务的速度，而不是循环数：`repo_release_worker_concurrency` 已经在 `sync.releases` 任务内部限定 in-flight 请求数，把它当作循环数会把这个预算乘上循环数（N 个循环 × N 个请求，实际并发变 N²），因此必须只保留它原有的含义。provider 侧并发由会话限流器统一约束。
 - REQ-CONSUMER-004：本主题范围内，任务失败不再产生“待重跑的任务”，也不出现自动重试行；`available_at` 继续只表达“延迟可运行”。失败之后的资格记录与按目标状态的重新编排由任务工厂主题承接，其存储与写入不在本主题交付。
-- REQ-CONSUMER-005：`content_work_items` 不再写入 `next_retry_at` / `retry_expires_at` / `deferred_provider` / `blocked_config` 作为自动重试决策；迁移期内读取端可兼容历史行，但不得双写。同组的 `retry_after_at` 保留：它是手动重试的冷却门槛，不是自动重试决策。
+- REQ-CONSUMER-005：本主题内 `content_work_items` 的重试字段只收敛语义、不改写入：`next_retry_at` 继续作为“最早可领取”的门控（等待会话的退避也写它），`retry_after_at` 继续作为手动重试的冷却门槛。停止写入 `retry_expires_at` / `deferred_provider` / `blocked_config` 随任务工厂主题：工厂尚未接管失败工作之前停写，会让失败的工作项永久滞留。读取端必须始终容忍历史行。
 - REQ-CONSUMER-006：会话是一等实体。任务向调度器申请会话，会话在开始时固定调度器给出的模型，会话期间不更换；`llm_calls` 必须能归因到所属会话与所属任务。
 - REQ-CONSUMER-007：LLM 调度器按“模型 × 并行会话数”限流，且限额在多实例部署下不随实例数放大；调度器不持有等待派发的会话。
-- REQ-CONSUMER-008：取不到会话槽位的任务进入明确的 `awaiting_session` 状态并释放执行并发名额，不得占用“执行中”名额空转。
+- REQ-CONSUMER-008：取不到会话槽位的任务进入明确的 `awaiting_session` 状态并释放执行并发名额，不得占用“执行中”名额空转。内容工作项同理：`content_work_items.status` 扩展同值，两类实体在队列视图中都计入「等待会话」；两类实体的重新领取都必须同时满足“退避窗已到”与“仍存在空槽”，不得在一无所获的情况下每 tick 重试。
 - REQ-CONSUMER-009：`sync.notifications`、`sync.all`、`sync.access_refresh` 归入 `star` 组；复合任务保持单一任务类型，不拆分为多个入队单位。
 - REQ-CONSUMER-010：`translation.generate`（用户按需润色）与工厂派发的润色任务共用同一执行路径、并发与失败语义；按需请求只作为准入理由，不引入第二条执行路径。
 - REQ-CONSUMER-011：实现与文档必须为三个维度使用不同名称：消费组、列表筛选维度 `task_group`、入队方式（现有 `AdminJobTaskLane`）。不得新增以 `lane` 命名的消费分组类型。
@@ -152,13 +152,15 @@
 
 ### `GET /api/admin/jobs/llm/status`（Modify）
 
-- 等待与并发数字改由会话表提供：等待中的请求数取调度器未发放槽位的申请数，并行数取按模型统计的进行中会话数；`max_concurrency` 语义不变。
+- 等待与并发数字改由会话表提供：等待中的请求数取两类 `awaiting_session` 实体之和，并行数取按模型统计的进行中会话数；`max_concurrency` 语义不变，仍是**每个模型各自**的并行会话上限。
 
 ### 数据与存储（internal / Modify）
 
 - 新增会话表（会话 id、调度器给出的固定模型、状态、所属任务与工作项、起止时间），索引按 `(model, status)` 支持限流计数。
 - `llm_calls` 增加会话关联列；历史行为空的调用继续可读。
-- `content_work_items` 的 `next_retry_at` / `retry_expires_at` 保留可读，但写入端停止写入；`retry_after_at` 继续作为手动重试的冷却门槛被写入；`deferred_provider` 与 `blocked_config` 只作为迁移期历史状态被读取。
+- `content_work_items` 的 `next_retry_at` 继续作为最早可领取门控被写入（失败重试与等待会话的退避共用），`retry_after_at` 继续作为手动重试冷却门槛被写入；`retry_expires_at` / `deferred_provider` / `blocked_config` 在本主题内保持可读，写入端何时停写由任务工厂主题决定。
+- `llm_sessions` 以 `(model, status)` 索引统计每个模型的进行中会话；槽位计数与授予在同一个事务内完成并取模型级咨询锁，多实例下限额不随实例数放大。
+- 两类实体的领取条件都要求“仍存在空槽”（任务侧叠加 `available_at` 退避，工作项侧叠加 `next_retry_at`），因此等待会话不会变成空转轮询。
 - 失败资格记录（最早可再编排时间与尝试次数）的存储与写入由任务工厂主题定义，不在本主题交付；本主题只要求它不以 `job_tasks` 自动重试行的形式出现。
 
 ## 观测呈现
@@ -174,12 +176,12 @@
 - VER-CONSUMER-ISOLATION：一条长任务（例如润色）执行期间，`sync.starred` 仍能被 claim 并完成；用固定夹具在同一进程内验证。
 - VER-CONSUMER-CONFIG：消费组的循环数不随任何设置变化；调大 `repo_release_worker_concurrency` 不会增加 claim 循环数，该旋钮仍只作用于 `sync.releases` 任务内部的 in-flight 请求上限。
 - VER-CONSUMER-NORETRY：任务失败后 `job_tasks` 不出现自动重试行；`available_at` 只表达延迟可运行。
-- VER-CONSUMER-NOWRITE：`content_work_items` 的写入端不再写 `next_retry_at` / `retry_expires_at` / `deferred_provider` / `blocked_config`，且读取端仍能读历史行；`retry_after_at` 仍被写入，不被一并停写。
+- VER-CONSUMER-GATE：`next_retry_at` 仍是内容工作项最早可领取的时间门控（失败退避与等待会话退避都写它），`retry_after_at` 仍写入手动重试冷却；写入端仍保留 `retry_expires_at` / `deferred_provider` / `blocked_config` 的兼容读取。
 - VER-CONSUMER-COMPOSITE：`sync.all` 与 `sync.access_refresh` 保持单一任务类型并归入 `star` 组；`/api/me/resume` 与仪表盘同步入口语义不变。
 - VER-CONSUMER-ONDEMAND：用户按需润色请求与工厂派发的润色任务在同一消费组并发下执行，不存在第二条执行路径与第二套失败语义。
 - VER-CONSUMER-NAMING：代码与文档中不存在以 `lane` 命名的消费分组；阅读 lane 与 `AdminJobTaskLane` 的既有语义保持不变。
 - VER-SESSION-PIN：同一会话内的全部 `llm_calls` 具有相同模型；模型失败并进入冷却后，会话不切换到 fallback 模型；每条 `llm_calls` 都能归因到所属会话与所属任务，未关联会话的历史行仍可读。
-- VER-SESSION-LIMIT：并行会话数达到模型限额时，新任务进入 `awaiting_session`，等待期间不计入“执行中”并释放执行并发名额，且限额在启动多个实例时保持一致。
+- VER-SESSION-LIMIT：并行会话数达到模型限额时，新任务与内容工作项都进入 `awaiting_session`，等待期间不计入“执行中”并释放执行并发名额；槽位释放后按等待顺序重新领取；限额在启动多个实例时保持一致。
 - VER-OBS-OVERVIEW：`overview` 返回按消费组与来源分组的计数，每个消费组的 `failed_24h` 与该组的失败任务数一致，顶层 `queued` / `running` 仍按全链路口径返回；来源查询失败时该来源标记为 `unavailable` 而不是 0。
 - VER-OBS-SEGMENTS：顶部渲染五段队列深度与全局合计；缺省分段不显示为 0。
 - VER-OBS-DRILLDOWN：点击任一分段后，列表以该消费组 key 作为 `consumer_group` 参数请求，返回的筛选口径与分段一致；未知消费组 key 返回空列表。
