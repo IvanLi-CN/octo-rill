@@ -9,8 +9,8 @@ Accepted
 PostgreSQL 运行时当前有两个持久化的执行基座，它们各自成立，但组合起来产生了三处说不清的行为：
 
 - `job_tasks` 只有一个消费者。`run_registered_until_shutdown` 在整个进程里只被 `tokio::spawn` 一次（`src/postgres_server.rs:681`），250ms 轮询、每 tick 恰好 claim 一条、`ORDER BY created_at ASC` 全局 FIFO（`src/postgres_jobs.rs:307`）。任何一条长任务在执行期间都阻塞其余全部任务。唯一的例外是 `sync.subscriptions` 与 `retry.recent_failures` 在 claim SQL 里被特判成“同类型有 running 就跳过”（`src/postgres_jobs.rs:320`），这是补丁，不是分组机制。
-- `content_work_items` 是第二套基座，有自己的 supervisor 与 recovery loop（`src/postgres_content.rs:1048`）、自己的状态枚举、自己的三个重试时间字段与失败分类（`src/postgres_content.rs:599`、`:832`）。它和 `job_tasks` 不共享 claim、lease、重试或终态语义。
-- 模型选择发生在一次逻辑调用内部：`complete_with_audit` 依次尝试候选模型（primary 之后 fallback），上限 8 次上游尝试、每模型 2 次（`src/postgres_translate.rs:1622`）。
+- `content_work_items` 是第二套基座，有自己的 supervisor 与 recovery loop（`src/postgres_content.rs` 的 `run_supervisor` 与 `run_recovery_loop`）、自己的状态枚举、自己的三个重试时间字段（`next_retry_at` / `retry_expires_at` / `retry_after_at`）与失败分类。它和 `job_tasks` 不共享 claim、lease、重试或终态语义。
+- 模型选择发生在一次逻辑调用内部：`complete_with_audit` 的候选模型循环依次尝试 primary 与 fallback，上限 8 次上游尝试、每模型 2 次（`src/postgres_translate.rs`）。
 
 同时，仓库刷新已经是一个事实上的“工厂”模式：失败写入 `repo_release_sync_state.backoff_until`（`src/postgres_repo_release_worker.rs:711`、`src/postgres_repo_sync_ledger.rs:117`），claim 侧跳过退避窗内的仓库（`src/postgres_jobs.rs:333`），由下一个 sweep 重新挑选候选。而润色是“原地重试”模式：`next_retry_at` / `retry_expires_at` / `deferred_provider` / `blocked_config` 把失败重试编码在同一个工作项上。
 
@@ -20,7 +20,9 @@ PostgreSQL 运行时当前有两个持久化的执行基座，它们各自成立
 
 ## Decision
 
-- **消费组划分**：`job_tasks` 保持单表，按消费组起独立的 claim 循环，每个循环持有该组的 task_type 白名单。消费组取 `star` / `release` / `brief` / `polish` / `ops`；`release` 组的循环数读 `admin_runtime_settings.repo_release_worker_concurrency`（该旋钮此前只参与新鲜度估算），其余组各跑一条循环，其外部并发由会话限流器约束。不新增并行的一套配置；分组维度命名为“消费组”，不复用 `lane`，也不与列表筛选维度 `task_group` 混用。
+- **消费组划分**：`job_tasks` 保持单表，按消费组起独立 claim 循环，每组恰好一条，循环持有该组的 task_type 白名单。消费组取 `star` / `release` / `brief` / `polish` / `ops`。不新增组级并发配置，也不把任何设置当循环数用：`sync.releases` 已经用 `admin_runtime_settings.repo_release_worker_concurrency` 限定自己任务内部的 in-flight 请求数，若再按它开循环，N 条循环各自再开 N 个请求，实际并发会变成 N²；该旋钮只保留它原有的含义。分组维度命名为“消费组”，不复用 `lane`，也不与列表筛选维度 `task_group` 混用。
+- **采集类失败统一重新编排**：星标、Release、通知与仓库刷新都不再保留原地重试分支，失败只留资格记录。
+- **不做装箱**：退役路径中的 token 预算装箱（`docs/specs/llm-batch-efficiency/SPEC.md`）在 PostgreSQL 侧仍然缺失，属于独立立项，不在本决定范围内。
 - **复合任务不拆分**：`sync.all` 与 `sync.access_refresh` 在一次执行里串行星标、Release 与通知，保留为单个任务类型并入 `star` 组；该组的并发不逐子域细分。
 - **双轨并存，职责分离**：`job_tasks` 是任务派发与生命周期；`content_work_items` 是内容准入与投影账本。不合并存储，也不在两者之上再造第三套状态机。
 - **失败不重试，改为重编排**：任务失败只留一条资格记录（最早可再编排时间、尝试次数），不保留“待重跑的任务”。任务包由任务工厂按目标状态重新推导，成员可与上一次不同，可以增减。
@@ -33,8 +35,7 @@ PostgreSQL 运行时当前有两个持久化的执行基座，它们各自成立
 - 任务中心的可观测口径变成“待编排 / 待派发 / 执行中 / 等待会话 / 阻塞”，而不是任务原始状态的直方图。`GET /api/admin/jobs/overview` 需要按消费组与来源分组，见 `docs/specs/admin-job-consumer-groups/SPEC.md`。
 - 需要新增会话实体表，`llm_calls` 挂到会话之下；限流以会话表为计数真相源，因此多实例部署下限额不随实例数放大。
 - 需要在代码里引入任务工厂这一等概念。当前“目标状态 → 要做什么”的逻辑分散在 `admit_release_polish` / `admit_release_smart_request` / `admit_announcement_smart_work`、`polish.backfill` 游标与 `PENDING_CONTENT_MARKER` 三处，没有统一入口，因此也没有“待编排量”这个数字可观测。
-- 采集类任务（星标、Release、通知、仓库刷新）统一采用“资格记录 + 重编排”，不再保留原地重试分支。
-- 不在本决定范围内：退役路径中的 token 预算装箱（`docs/specs/llm-batch-efficiency/SPEC.md`）在 PostgreSQL 侧仍然缺失，属于独立立项。
+- 原地重试退出后，可重试性要有一个明确的落点（工厂的资格条件）；本决定只规定它不再表现为任务重试行。
 
 ## Alternatives Rejected
 

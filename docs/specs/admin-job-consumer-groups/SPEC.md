@@ -59,9 +59,9 @@
 
 - REQ-CONSUMER-001：消费组必须是单一声明源。消费循环的 task_type 白名单、`GET /api/admin/jobs/overview` 的分组、前端图例三者都从 `src/admin_job_groups.rs` 的同一声明派生，不得各存一份清单。
 - REQ-CONSUMER-002：每个消费组由独立的 claim 循环消费，循环之间不共享进度。claim 仍使用现有的事务与 `FOR UPDATE SKIP LOCKED` 语义，隔离通过白名单实现，而不是通过新的调度算法。
-- REQ-CONSUMER-003：每个消费组的循环数来自声明，而不是散落的字面量：`release` 组读 `admin_runtime_settings.repo_release_worker_concurrency`（该旋钮此前只参与新鲜度估算），其余组各一条循环；不新增并行的第二套配置项。provider 侧并发由会话限流器统一约束，不由循环数表达。
+- REQ-CONSUMER-003：每个消费组恰好一条 claim 循环，循环数不读任何设置、也不新增配置项。组的处理能力来自执行器完成一个任务的速度，而不是循环数：`repo_release_worker_concurrency` 已经在 `sync.releases` 任务内部限定 in-flight 请求数，把它当作循环数会把这个预算乘上循环数（N 个循环 × N 个请求，实际并发变 N²），因此必须只保留它原有的含义。provider 侧并发由会话限流器统一约束。
 - REQ-CONSUMER-004：本主题范围内，任务失败不再产生“待重跑的任务”，也不出现自动重试行；`available_at` 继续只表达“延迟可运行”。失败之后的资格记录与按目标状态的重新编排由任务工厂主题承接，其存储与写入不在本主题交付。
-- REQ-CONSUMER-005：`content_work_items` 不再写入 `next_retry_at` / `retry_expires_at` / `deferred_provider` / `blocked_config` 作为重试决策；迁移期内读取端可兼容历史行，但不得双写。
+- REQ-CONSUMER-005：`content_work_items` 不再写入 `next_retry_at` / `retry_expires_at` / `deferred_provider` / `blocked_config` 作为自动重试决策；迁移期内读取端可兼容历史行，但不得双写。同组的 `retry_after_at` 保留：它是手动重试的冷却门槛，不是自动重试决策。
 - REQ-CONSUMER-006：会话是一等实体。任务向调度器申请会话，会话在开始时固定调度器给出的模型，会话期间不更换；`llm_calls` 必须能归因到所属会话与所属任务。
 - REQ-CONSUMER-007：LLM 调度器按“模型 × 并行会话数”限流，且限额在多实例部署下不随实例数放大；调度器不持有等待派发的会话。
 - REQ-CONSUMER-008：取不到会话槽位的任务进入明确的 `awaiting_session` 状态并释放执行并发名额，不得占用“执行中”名额空转。
@@ -86,15 +86,15 @@
 
 ### 消费组声明
 
-消费组的 key、标签、task_type 集合与循环数来源在 `src/admin_job_groups.rs` 声明，映射如下。
+消费组的 key、标签与 task_type 集合在 `src/admin_job_groups.rs` 声明，映射如下；每组恰好一条 claim 循环（REQ-CONSUMER-003），因此表里不再单列并发。
 
-| 消费组 | 标签 | task_type | 循环数来源 | 备注 |
-| --- | --- | --- | --- | --- |
-| `star` | 星标与账号采集 | `sync.starred`、`sync.notifications`、`sync.all`、`sync.access_refresh` | 单循环 | `sync.all` / `sync.access_refresh` 是内部串行的复合任务，保留为单个任务，不拆分 |
-| `release` | Release 同步与仓库刷新 | `sync.releases`、`sync.repo_release` | `repo_release_worker_concurrency` | 仓库刷新账本为 `repo_release_work_items` |
-| `brief` | 日报 | `brief.daily_slot`、`brief.generate` | 单循环 | 两个 id 当前由同一个 executor 执行：槽位入队与内容生成尚未分离；日报必须在队列视图中始终可见 |
-| `polish` | 润色 | `translation.generate`、`polish.backfill` | 单循环 | 用户按需请求与工厂派发共用同一执行路径与并发；按需请求是工厂的一种准入理由 |
-| `ops` | 运维 | `webhook.push.manage`、`webhook.push.reconcile`、`retry.recent_failures`、`release.reading_backfill` | 单循环 | 失败重试与回填属运维域 |
+| 消费组 | 标签 | task_type | 备注 |
+| --- | --- | --- | --- |
+| `star` | 星标与账号采集 | `sync.starred`、`sync.notifications`、`sync.all`、`sync.access_refresh` | `sync.all` / `sync.access_refresh` 是内部串行的复合任务，保留为单个任务，不拆分 |
+| `release` | Release 同步与仓库刷新 | `sync.releases`、`sync.repo_release` | 仓库刷新账本为 `repo_release_work_items`；`sync.releases` 任务内部用 `repo_release_worker_concurrency` 限定 in-flight 请求 |
+| `brief` | 日报 | `brief.daily_slot`、`brief.generate` | 两个 id 当前由同一个 executor 执行：槽位入队与内容生成尚未分离；日报必须在队列视图中始终可见 |
+| `polish` | 润色 | `translation.generate`、`polish.backfill` | 用户按需请求与工厂派发共用同一执行路径与并发；按需请求是工厂的一种准入理由 |
+| `ops` | 运维 | `webhook.push.manage`、`webhook.push.reconcile`、`retry.recent_failures`、`release.reading_backfill` | 失败重试与回填属运维域 |
 
 ### 队列来源
 
@@ -126,7 +126,6 @@
     {
       "key": "polish",
       "label": "润色",
-      "concurrency": 1,
       "oldest_wait_seconds": 320,
       "failed_24h": 1,
       "sources": [
@@ -140,7 +139,7 @@
 
 - 样例中顶层 `queued` / `running` 是迁移期保留的全链路计数，与被展示消费组的来源数字不是同一口径的求和关系；实现时不得用来源数字覆盖它们。
 - `queues[].key` 取值即消费组 key；`queues` 是消费组维度的队列深度，与列表筛选维度 `task_group` 无关。
-- `queues[].concurrency` 是该组当前生效的循环数；设置读取失败时为 `null`，前端显示为 `—`，不得回退成 1 冒充已生效的并发。
+
 - `sources[].state` 取值为 `ok` 或 `unavailable`；`unavailable` 时该来源的计数不得以 0 解释（REQ-OBS-005）。
 - `sources[].awaiting_plan` 由该消费组的资格查询提供：日报欠账（`briefs_backlog`）是第一个这样的来源，它计入待编排。尚未接入资格查询的消费组返回 `null`，前端显示为“未接入”，不得显示为 0。
 - `sources[].awaiting_session` 与 `sources[].blocked` 同理：该状态尚未由运行时产生时返回 `null`。`blocked` 当前只在 `content_work_items` 来源上可用，计入 `blocked_config` 与 `deferred_provider`；REQ-CONSUMER-005 落地后这两个状态只存在于迁移期历史行，新的阻塞来源（模型健康与工厂资格条件）随工厂主题接入。
@@ -168,7 +167,7 @@
 
 - VER-CONSUMER-DECLARATION：消费组声明是唯一来源——用夹具断言 claim 白名单、`overview` 分组与前端图例同源（新增或改名一个任务类型只需改声明一处即可同时生效）。
 - VER-CONSUMER-ISOLATION：一条长任务（例如润色）执行期间，`sync.starred` 仍能被 claim 并完成；用固定夹具在同一进程内验证。
-- VER-CONSUMER-CONFIG：修改 `repo_release_worker_concurrency` 后，`release` 组的并发循环数随之变化且无需重启。
+- VER-CONSUMER-CONFIG：消费组的循环数不随任何设置变化；调大 `repo_release_worker_concurrency` 不会增加 claim 循环数，该旋钮仍只作用于 `sync.releases` 任务内部的 in-flight 请求上限。
 - VER-CONSUMER-NORETRY：任务失败后 `job_tasks` 不出现自动重试行；`available_at` 只表达延迟可运行。
 - VER-CONSUMER-NOWRITE：`content_work_items` 的写入端不再写 `next_retry_at` / `retry_expires_at` / `deferred_provider` / `blocked_config`，且读取端仍能读历史行。
 - VER-CONSUMER-COMPOSITE：`sync.all` 与 `sync.access_refresh` 保持单一任务类型并归入 `star` 组；`/api/me/resume` 与仪表盘同步入口语义不变。
