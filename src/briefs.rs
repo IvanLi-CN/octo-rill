@@ -39,17 +39,6 @@ pub mod generation_source {
     /// rewrite them.
     pub const POSTGRES_DETERMINISTIC: &str = "postgres_deterministic";
 
-    /// Every value this runtime may write, oldest first.
-    pub const WRITTEN_BY_RUNTIME: &[&str] = &[
-        LEGACY,
-        SCHEDULED,
-        MANUAL,
-        HISTORY_RECOMPUTE,
-        HISTORY_RECOMPUTE_FAILED,
-        CONTENT_REFRESH,
-        CONTENT_REFRESH_FAILED,
-    ];
-
     /// Every value the database may hold for a brief this runtime owns.
     pub const KNOWN: &[&str] = &[
         LEGACY,
@@ -58,6 +47,18 @@ pub mod generation_source {
         HISTORY_RECOMPUTE,
         HISTORY_RECOMPUTE_FAILED,
         CONTENT_REFRESH,
+        CONTENT_REFRESH_FAILED,
+        POSTGRES_DETERMINISTIC,
+    ];
+
+    /// Sources whose snapshot may link a Release the projection does not cover:
+    /// imported bodies carry mechanically extracted links, a failed repair
+    /// leaves the original snapshot in place, and the retired placeholder wrote
+    /// no memberships at all. Every other value is written by the engine, which
+    /// replaces the body and its memberships in one transaction.
+    pub const MAY_LACK_MEMBERSHIPS: &[&str] = &[
+        LEGACY,
+        HISTORY_RECOMPUTE_FAILED,
         CONTENT_REFRESH_FAILED,
         POSTGRES_DETERMINISTIC,
     ];

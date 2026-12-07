@@ -97,7 +97,7 @@
   - `discussion_key`
   - `translated`
   - `smart`
-- `smart` 只对 `announcement` 可用：`release` 侧的旧形态摘要变体已按 [ADR 0030](../../adr/0030-release-reading-v2-only.md) 退役，Release 阅读只保留 `smart_public` / `smart_authorized`；`translated` 按 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 退役，阶段 A 恒为 `null`，阶段 B 删除。阶段 A 中非 lane 社交类型两者均固定返回 `null`；阶段 B 中 `translated` 成员删除，非 lane 类型只保留 `smart: null`。
+- `smart` 变体只对 `announcement` 写入：`release` 侧的旧形态摘要变体已按 [ADR 0030](../../adr/0030-release-reading-v2-only.md) 退役，Release 阅读只保留 `smart_public` / `smart_authorized`，而 `smart` 成员对 `release` 与 `announcement` 仍可用，由当前阅读投影填充；`translated` 按 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 退役，阶段 A 恒为 `null`，阶段 B 删除。阶段 A 中非 lane 社交类型两者均固定返回 `null`；阶段 B 中 `translated` 成员删除，非 lane 类型只保留 `smart: null`。
 
 ### Announcement detail truth source
 

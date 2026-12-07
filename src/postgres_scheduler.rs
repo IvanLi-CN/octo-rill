@@ -76,8 +76,8 @@ const POLISH_BACKFILL_INTERVAL: Duration = Duration::from_secs(60 * 60);
 ///
 /// The sweep rewrites at most `postgres_brief::REPAIR_BATCH` snapshots whose body
 /// no longer satisfies the V2 content contract. A snapshot that cannot be
-/// rebuilt records its failure marker and rotates to the back of the queue, so
-/// the cadence never turns into a hot loop.
+/// rebuilt records its failure marker and leaves the sweep for the
+/// `retry.recent_failures` lane, so the cadence never turns into a hot loop.
 const BRIEF_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// One history page every 15 minutes: imported databases hold a finite set of
 /// legacy snapshots, and the sweep stops costing anything once it drains.

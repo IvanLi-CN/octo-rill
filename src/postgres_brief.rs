@@ -444,8 +444,9 @@ fn summary_state_for(
 /// Resolve the reading state of every Release in one window.
 ///
 /// Each Release is read through the same ordered audience variant set the feed
-/// and the release detail use, so an authorized brief owner keeps the retained
-/// `smart` fallback instead of being told a projection that exists is missing.
+/// and the release detail use, so a brief owner resolves the reading variant
+/// their audience may see instead of falling back to the retired `smart`
+/// summary.
 async fn load_summary_states(
     pool: &PgPool,
     user_id: &str,
@@ -652,13 +653,14 @@ fn has_processing_states(repos: &[RepoRendered]) -> bool {
 }
 
 /// Accept a polished document only when it keeps the canonical shape and the
-/// release-block structure of the deterministic document it replaced.
+/// release and social structure of the deterministic document it replaced.
 fn polish_is_acceptable(deterministic: &str, polished: &str) -> bool {
     let stripped = brief_content::strip_outer_markdown_fence(polished);
     let sanitized = brief_content::sanitize_markdown_links(stripped);
     brief_content::brief_content_is_canonical(&sanitized)
         && brief_content::preserves_release_link_sequence(deterministic, &sanitized)
         && brief_content::preserves_release_detail_presence(deterministic, &sanitized)
+        && brief_content::preserves_social_summary_items(deterministic, &sanitized)
         && !brief_content::brief_has_trivial_release_publish_summaries(&sanitized)
 }
 
@@ -701,7 +703,13 @@ async fn store_snapshot(
         .begin()
         .await
         .context("begin PostgreSQL brief snapshot transaction")?;
-    sqlx::query(
+    // The derived id names the row this engine inserts, but an existing
+    // snapshot keeps its own: `id` is deliberately absent from the conflict
+    // update, so an imported or placeholder row is refreshed in place. The
+    // stored id is what memberships have to reference, otherwise the foreign
+    // key rejects the whole transaction on exactly the rows the repair lanes
+    // exist for.
+    let stored_id: String = sqlx::query_scalar(
         r#"
         INSERT INTO public.briefs (
             id, user_id, date, window_start_utc, window_end_utc,
@@ -716,6 +724,7 @@ async fn store_snapshot(
             generation_source = EXCLUDED.generation_source,
             content_markdown = EXCLUDED.content_markdown,
             updated_at = EXCLUDED.updated_at
+        RETURNING id
         "#,
     )
     .bind(&brief_id)
@@ -728,7 +737,7 @@ async fn store_snapshot(
     .bind(generation_source)
     .bind(markdown)
     .bind(now)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await
     .context("upsert PostgreSQL brief snapshot")?;
 
@@ -736,7 +745,7 @@ async fn store_snapshot(
     // dashboard fold, release detail visibility and the brief card all read
     // them, so they are replaced in the same transaction as the snapshot.
     sqlx::query("DELETE FROM public.brief_release_memberships WHERE brief_id = $1")
-        .bind(&brief_id)
+        .bind(&stored_id)
         .execute(&mut *tx)
         .await
         .context("clear PostgreSQL brief memberships")?;
@@ -747,7 +756,7 @@ async fn store_snapshot(
             VALUES ($1, $2, CASE WHEN pg_input_is_valid($3, 'timestamptz') THEN $3::timestamptz ELSE $4 END, $5, $4)
             "#,
         )
-        .bind(&brief_id)
+        .bind(&stored_id)
         .bind(release.release_id)
         .bind(release.published_at.as_deref().unwrap_or_default())
         .bind(now)
@@ -759,7 +768,7 @@ async fn store_snapshot(
     tx.commit()
         .await
         .context("commit PostgreSQL brief snapshot")?;
-    Ok(brief_id)
+    Ok(stored_id)
 }
 
 async fn generate_for_window(
@@ -1160,6 +1169,28 @@ mod tests {
             "",
         );
         assert!(!polish_is_acceptable(deterministic, &dropped_release));
+
+        // Real social activity must survive the polish: swapping the items for
+        // the empty state is the loss this check exists for.
+        let with_activity = concat!(
+            "## 项目更新\n\n",
+            "### [acme/rocket](https://github.com/acme/rocket)\n\n",
+            "- [v1.0.0](/acme/rocket/releases/tag/v1.0.0?from=briefs) · 2026-12-05T02:00:00Z\n",
+            "  - 修复：重试不再丢弃队列。\n\n",
+            "## 获星与关注\n\n",
+            "### 获星\n\n",
+            "- [acme/rocket](https://github.com/acme/rocket)：@alice、@bob\n\n",
+            "### 关注\n\n",
+            "- @carol\n",
+        );
+        assert!(brief_content::brief_content_is_canonical(with_activity));
+        assert!(polish_is_acceptable(with_activity, with_activity));
+        let emptied = with_activity.replace(
+            "### 获星\n\n- [acme/rocket](https://github.com/acme/rocket)：@alice、@bob\n\n### 关注\n\n- @carol\n",
+            "- 本时间窗口内没有新的获星或关注动态。\n",
+        );
+        assert_ne!(emptied, with_activity, "the social items are the point");
+        assert!(!polish_is_acceptable(with_activity, &emptied));
     }
 
     /// One generation end to end: window, release selection, social section,
@@ -1200,6 +1231,30 @@ mod tests {
             .execute(&pool)
             .await?;
 
+            // A changed Release in the same authorised repository is the case
+            // the retirement decides: were the retired summary still readable,
+            // its payload would be rendered instead of a processing state.
+            sqlx::query(
+                "INSERT INTO public.repo_releases (id, repo_id, release_id, tag_name, name, body, html_url, published_at, is_prerelease, is_draft, updated_at) VALUES ('rel-9004', 43, 9004, 'v9.1.0', 'v9.1.0', 'feat: 新增润色流水线', 'https://github.com/acme/legacy/releases/tag/v9.1.0', '2026-12-05T06:00:00Z', 0, 0, '2026-12-05T06:00:00Z')",
+            )
+            .execute(&pool)
+            .await?;
+            let changed_hash = crate::postgres_content::load_release_smart_requests(
+                &pool,
+                &[(9004_i64, "smart".to_owned())],
+            )
+            .await?
+            .remove(&(9004_i64, "smart".to_owned()))
+            .expect("the retired summary identity of a changed Release has a source hash");
+            sqlx::query(
+                "INSERT INTO public.content_result_projections (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, payload_json, updated_at) VALUES ('p-retired-changed', 'release', '9004', 'polishing', 'smart', 'zh-CN', $1, $2, $3, now())",
+            )
+            .bind(&changed_hash)
+            .bind(crate::content_processing::GLOBAL_PROTOCOL_VERSION)
+            .bind(json!({"title_zh": "v9.1.0", "summary_md": "- 旧摘要不得外泄"}).to_string())
+            .execute(&pool)
+            .await?;
+
             let payload = json!({
                 "user_id": "user-brief",
                 "key_date": "2026-12-05",
@@ -1219,7 +1274,7 @@ mod tests {
             )
             .await?;
             assert_eq!(outcome.key_date, "2026-12-05");
-            assert_eq!(outcome.releases, 2, "both in-window releases are briefed");
+            assert_eq!(outcome.releases, 3, "every in-window release is briefed");
             assert_eq!(outcome.generation_source, SCHEDULED);
 
             let (date, start, end, zone, boundary, source, markdown): (
@@ -1260,7 +1315,7 @@ mod tests {
             .bind(&outcome.brief_id)
             .fetch_all(&pool)
             .await?;
-            assert_eq!(memberships, vec![9003, 9001], "newest first");
+            assert_eq!(memberships, vec![9004, 9003, 9001], "newest first");
 
             // A Release with no valuable change keeps its compact record: the
             // retained summary is neither turned into bullets nor reported as a
@@ -1276,7 +1331,7 @@ mod tests {
             );
             assert!(
                 !markdown.contains("旧摘要"),
-                "the brief must not reuse the retained markdown summary: {markdown}"
+                "a changed Release must not read the retired summary variant: {markdown}"
             );
 
             // The same window rewritten in place keeps the snapshot identity.
@@ -1418,21 +1473,65 @@ mod tests {
                     .await?;
             assert!(brief_content::brief_content_is_canonical(&repaired));
 
-            // An imported snapshot without a window gains one plus memberships.
+            // An imported snapshot keeps the id the SQLite runtime gave it, so
+            // the memberships the repair writes must reference that row and not
+            // the id this engine would have derived.
             sqlx::query(
-                "INSERT INTO public.briefs (id, user_id, date, generation_source, content_markdown, created_at, updated_at) VALUES ('user-brief:2026-12-03', 'user-brief', '2026-12-03', 'legacy', '## 项目更新\n', now(), now())",
+                "INSERT INTO public.briefs (id, user_id, date, generation_source, content_markdown, created_at, updated_at) VALUES ('k3m1mportedSnapshot', 'user-brief', '2026-12-03', 'legacy', '## 项目更新\n', now(), now())",
             )
             .execute(&pool)
             .await?;
-            assert_eq!(recompute_history_batch(&pool, &defaults(), "").await?, 1);
+            // A second imported snapshot whose window does hold a Release is the
+            // case the foreign key used to reject outright.
+            sqlx::query(
+                "INSERT INTO public.users (id, daily_brief_time_zone) VALUES ('user-imported', 'Asia/Shanghai')",
+            )
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO public.test_visible_repos (user_id, repo_id, full_name) VALUES ('user-imported', 42, 'acme/rocket')",
+            )
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO public.briefs (id, user_id, date, generation_source, content_markdown, created_at, updated_at) VALUES ('m1mportedWithWindow', 'user-imported', '2026-12-05', 'legacy', '## 项目更新\n', now(), now())",
+            )
+            .execute(&pool)
+            .await?;
+            assert_eq!(recompute_history_batch(&pool, &defaults(), "").await?, 2);
             let (zone, boundary, source): (String, String, String) = sqlx::query_as(
-                "SELECT effective_time_zone, effective_local_boundary, generation_source FROM public.briefs WHERE id = 'user-brief:2026-12-03'",
+                "SELECT effective_time_zone, effective_local_boundary, generation_source FROM public.briefs WHERE id = 'k3m1mportedSnapshot'",
             )
             .fetch_one(&pool)
             .await?;
             assert_eq!(zone, "Asia/Shanghai");
             assert_eq!(boundary, "00:00");
             assert_eq!(source, HISTORY_RECOMPUTE);
+            let memberships: Vec<i64> = sqlx::query_scalar(
+                "SELECT release_id FROM public.brief_release_memberships WHERE brief_id = 'm1mportedWithWindow' ORDER BY ordinal ASC",
+            )
+            .fetch_all(&pool)
+            .await?;
+            assert_eq!(
+                memberships,
+                vec![9001],
+                "the imported window is projected under its stored id"
+            );
+            let derived_rows: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.briefs WHERE id IN ('user-brief:2026-12-03', 'user-imported:2026-12-05')",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(derived_rows, 0, "the derived names never become rows");
+            let derived_memberships: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.brief_release_memberships WHERE brief_id IN ('user-brief:2026-12-03', 'user-imported:2026-12-05')",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                derived_memberships, 0,
+                "memberships never key on the derived name"
+            );
             Ok::<_, anyhow::Error>(())
         }
         .await;

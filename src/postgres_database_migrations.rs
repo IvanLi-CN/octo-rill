@@ -614,12 +614,47 @@ mod tests {
                 "migration 28 is missing the runtime generation source {source}"
             );
         }
+        // The comparison has to hold in both directions: a value the CHECK
+        // allows but no constant names is an orphan nobody can find.
+        let check = migration
+            .sql
+            .split_once("generation_source IN (")
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .expect("generation_source CHECK")
+            .0;
+        let allowed = check
+            .split(',')
+            .map(|value| value.trim().trim_matches('\''))
+            .filter(|value| !value.is_empty())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            allowed,
+            crate::briefs::generation_source::KNOWN.to_vec(),
+            "the CHECK and the runtime vocabulary must list the same values"
+        );
         assert!(migration.sql.contains("NOT VALID"));
         assert!(
             migration
                 .sql
                 .contains("DROP INDEX IF EXISTS public.idx_briefs_user_window_unique")
         );
+    }
+
+    /// The `brief_polishing` pipeline is admitted only if migration 27 widened
+    /// the content checks instead of validating the rows already stored.
+    #[test]
+    fn brief_polish_pipeline_migration_widens_the_content_checks() {
+        let migration = MIGRATOR
+            .iter()
+            .find(|migration| migration.version == 27)
+            .expect("brief polish pipeline migration");
+        for literal in ["'brief_polishing'", "'brief'"] {
+            assert!(
+                migration.sql.contains(literal),
+                "migration 27 is missing {literal}"
+            );
+        }
+        assert!(migration.sql.contains("NOT VALID"));
     }
 
     /// The refresh cursor is created forward-only with a seeded row, so applying

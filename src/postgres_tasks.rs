@@ -2773,6 +2773,14 @@ mod tests {
                 "both reading variants per Release"
             );
             assert_eq!(summary["complete"], json!(true));
+            // The retirement is the recovery loop's sweep rather than the
+            // admission, so an outstanding summary from an earlier deployment
+            // is ended there.
+            assert_eq!(
+                crate::postgres_content::retire_legacy_release_smart_work(&pool).await?,
+                3,
+                "the outstanding summaries are retired"
+            );
             for release_id in [101_i64, 102, 103] {
                 assert_eq!(
                     polish_variants_for(&pool, release_id).await?,

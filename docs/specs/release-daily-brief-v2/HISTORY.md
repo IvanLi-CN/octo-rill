@@ -4,7 +4,7 @@
 
 - Lifecycle: active
 - Created: 2026-04-16
-- Last: 2026-09-08
+- Last: 2026-12-06
 
 ## 内容合同边界
 

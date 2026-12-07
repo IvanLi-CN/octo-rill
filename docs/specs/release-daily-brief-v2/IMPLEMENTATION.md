@@ -5,7 +5,7 @@
 - Lifecycle: active
 - Implementation: V2 格式、统一结构化阅读消费、历史刷新与 PostgreSQL 原生生成引擎已接入；内容合同（结构、canonical 校验、润色 prompt）由 `src/brief_content.rs` 单点持有，生成引擎为 `src/postgres_brief.rs`。
 - Created: 2026-04-16
-- Last: 2026-12-06
+- Last: 2026-12-07
 - Summary: 日报生成迁入 PostgreSQL 运行时：自然日窗口按 payload/快照/用户偏好解析，release 要点复用 `polishing` 投影，`## 获星与关注` 常驻并补空态，快照与 memberships 同事务写入；整篇润色走 `brief_polishing` 全局 pipeline。
 - Spec: [SPEC.md](./SPEC.md)
 - History: [HISTORY.md](./HISTORY.md)
@@ -61,9 +61,10 @@ Rust（仓库自带门槛）：
 
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test --locked --all-features` → `1308 passed; 1 failed; 28 ignored`；唯一失败是 legacy 模块的 `sync::tests::social_activity_snapshot_preserves_committed_events_when_later_chunk_fails`，与本次改动无关（`src/sync.rs` 本改动未触碰，单独执行通过，是满负载下依赖 SQLite writer 截止时间的抖动）。
-- `TEST_PG_TASKS_URL=… cargo test --locked --all-features -- --ignored`（跳过 3 个 benchmark）→ `26 passed; 0 failed`，含 `postgres_brief::tests::postgres_brief_generation_writes_window_social_and_memberships` 与 `postgres_content::tests::postgres_brief_polish_admission_is_idempotent`。
-- 迁移阶梯：在隔离 PostgreSQL 18 上按序应用 `migrations_pg/0001…0028` 成功（一个会话）；`briefs_generation_source_check` 存在且 `convalidated = f`，`idx_briefs_user_window_unique` 已删除，`generation_source` 的五个词表取值写入成功而 `nonsense` 被拒；四个 pipeline CHECK 与三个 `canonical_resource_type` CHECK 均放宽为含 `brief_polishing` / `brief`（`NOT VALID`）。
+- `cargo test --bin octo-rill` → `1313 passed; 0 failed; 28 ignored`。满负载下 legacy SQLite 计时类用例偶尔抖动（先后见 `sync::tests::social_activity_snapshot_preserves_committed_events_when_later_chunk_fails` 与 `search::tests::production_sized_fts_maintenance_benchmark`），单独重跑即通过，与本次改动无关。
+- `TEST_PG_TASKS_URL=… TEST_PG_TRANSLATE_URL=… cargo test --bin octo-rill -- --ignored` → `28 passed; 0 failed`，含 `postgres_brief::tests::postgres_brief_generation_writes_window_social_and_memberships`（导入快照按存储 id 重建 memberships）与 `postgres_content::tests::postgres_brief_polish_admission_is_idempotent`。
+- 读接受探针 `scripts/pg_read_acceptance_ci.py`（隔离 PostgreSQL 18）：`63 passed; 0 failed; 7 not_run`（7 条为 CI 同样标记为不可运行的 OAuth 路由）。
+- 迁移阶梯：在隔离 PostgreSQL 18 上按序应用 `migrations_pg/0001…0029` 成功（29 条，最新版本 29）；`briefs_generation_source_check` 存在且 `convalidated = f`，`idx_briefs_user_window_unique` 已删除，`generation_source` 的八个词表取值全部写入成功而 `nonsense` 被该 CHECK 拒绝；四个 pipeline CHECK 与三个 `canonical_resource_type` CHECK 均放宽为含 `brief_polishing` / `brief`（`NOT VALID`）。
 
 Web：
 

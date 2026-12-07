@@ -3711,6 +3711,9 @@ pub(crate) fn validate_output(
             if !crate::brief_content::preserves_release_detail_presence(source, &sanitized) {
                 anyhow::bail!("polished brief document added or dropped release detail blocks");
             }
+            if !crate::brief_content::preserves_social_summary_items(source, &sanitized) {
+                anyhow::bail!("polished brief document changed the social summary items");
+            }
             if crate::brief_content::brief_has_trivial_release_publish_summaries(&sanitized) {
                 anyhow::bail!("polished brief document contains placeholder summaries");
             }
@@ -9974,6 +9977,49 @@ mod tests {
         ] {
             assert!(validate_output(raw, &target_slots, &source_blocks).is_err());
         }
+    }
+
+    /// The brief document is the whole daily brief, so a polish that keeps the
+    /// canonical shape while swapping real social activity for the empty state
+    /// must be refused: nothing downstream would notice the loss.
+    #[test]
+    fn brief_document_output_keeps_the_social_summary_items() {
+        let source = concat!(
+            "## 项目更新\n\n",
+            "### [acme/rocket](https://github.com/acme/rocket)\n\n",
+            "- [v1.0.0](/acme/rocket/releases/tag/v1.0.0?from=briefs) · 2026-12-05T02:00:00Z\n",
+            "  - 修复：重试不再丢弃队列。\n\n",
+            "## 获星与关注\n\n",
+            "### 获星\n\n",
+            "- [acme/rocket](https://github.com/acme/rocket)：@alice、@bob\n\n",
+            "### 关注\n\n",
+            "- @carol\n",
+        );
+        let slot = crate::postgres_content::BRIEF_DOCUMENT_SLOT.to_owned();
+        let target_slots = [slot.clone()];
+        let source_blocks = [translations::TranslationSourceBlock {
+            slot: "body_markdown".to_owned(),
+            text: source.to_owned(),
+        }];
+        let accepted = json!({ slot.clone(): source }).to_string();
+        validate_output(&accepted, &target_slots, &source_blocks)
+            .expect("the document the engine built is acceptable");
+
+        let emptied = source.replace(
+            "### 获星\n\n- [acme/rocket](https://github.com/acme/rocket)：@alice、@bob\n\n### 关注\n\n- @carol\n",
+            "- 本时间窗口内没有新的获星或关注动态。\n",
+        );
+        assert_ne!(emptied, source, "the social items are the point");
+        let error = validate_output(
+            &json!({ slot: emptied }).to_string(),
+            &target_slots,
+            &source_blocks,
+        )
+        .expect_err("losing the social items must be refused");
+        assert!(
+            error.to_string().contains("social summary"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

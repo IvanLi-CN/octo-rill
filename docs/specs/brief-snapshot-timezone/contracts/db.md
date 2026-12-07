@@ -36,7 +36,7 @@
   - 词表定义在 `src/briefs.rs::generation_source`，并由 `migrations_pg/0028_brief_generation_source.sql` 的 CHECK（`NOT VALID`）约束新写入：
     `legacy | scheduled | manual | history_recompute | history_recompute_failed | content_refresh | content_refresh_failed | postgres_deterministic`。
   - `postgres_deterministic` 只由已退役的占位执行器写入，保留可读并等待修复批次改写；本运行时不再产生该值。
-  - `content_refresh_failed` 与 `history_recompute_failed` 是失败标记，分别由 `brief.refresh_content` 与 `brief.history_recompute` 写入，`retry.recent_failures` 车道据此重新入队。
+  - `content_refresh_failed` 与 `history_recompute_failed` 是失败标记：前者由 `brief.refresh_content`（以及 `brief.generate` 的失败路径）写入，并由 `retry.recent_failures` 车道重新入队；后者由 `brief.history_recompute` 写入，由该车道自身的候选谓词在下一轮重新选中。
 - `content_markdown TEXT NOT NULL`
 - `created_at TEXT NOT NULL`
 - `updated_at TEXT NOT NULL`

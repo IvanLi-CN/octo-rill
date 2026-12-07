@@ -298,12 +298,19 @@ async fn user_has_brief_access_to_release(
         return Ok(true);
     }
     // Only briefs that may lack `brief_release_memberships` need the markdown
-    // link fallback; the generation-source vocabulary decides that in exactly
-    // one place instead of an SQL list every reader has to keep in sync.
+    // link fallback; the generation-source vocabulary decides which those are
+    // instead of an SQL list every reader has to keep in sync. The engine writes
+    // a snapshot's body and memberships in one transaction and never links a
+    // Release outside that set, so the fetch stays bounded to the imported and
+    // unrepaired rows plus any snapshot without a projection.
     let briefs = sqlx::query_as::<_, (String, String)>(
-        "SELECT generation_source, content_markdown FROM public.briefs WHERE user_id = $1",
+        "SELECT b.generation_source, b.content_markdown FROM public.briefs b \
+         WHERE b.user_id = $1 \
+           AND (b.generation_source = ANY($2::text[]) \
+                OR NOT EXISTS (SELECT 1 FROM public.brief_release_memberships m WHERE m.brief_id = b.id))",
     )
     .bind(user_id)
+    .bind(crate::briefs::generation_source::MAY_LACK_MEMBERSHIPS)
     .fetch_all(pool)
     .await
     .map_err(ApiError::internal)?;

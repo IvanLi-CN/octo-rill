@@ -117,19 +117,27 @@ struct Claim {
     route_models: Vec<String>,
 }
 
-/// SQL `IN` list naming every pipeline the shared polishing worker owns.
+/// SQL predicate naming the work the shared polishing worker owns.
 ///
 /// `claim_next`, `recover_expired_leases` and `unblock_reconfigured_work` all
 /// build their predicate through this, so a pipeline added to
 /// [`POLISH_PIPELINES`] can never be accepted by one site and forgotten by the
-/// others.
-fn polish_pipeline_predicate(column: &str) -> String {
+/// others, and none of them can pick up the single-summary Release variant
+/// ADR 0030 retired. The admission batch is not the only way into the worker:
+/// a row left queued, deferred or blocked before the deploy is claimable
+/// until the retirement travels with the predicate.
+///
+/// `qualifier` is the alias the caller's query uses for `content_work_items`,
+/// empty when the query leaves the table unqualified.
+fn polish_work_predicate(qualifier: &str) -> String {
     let list = POLISH_PIPELINES
         .iter()
         .map(|pipeline| format!("'{pipeline}'"))
         .collect::<Vec<_>>()
         .join(", ");
-    format!("{column} IN ({list})")
+    format!(
+        "{qualifier}pipeline IN ({list}) AND NOT ({qualifier}canonical_resource_type = 'release' AND {qualifier}variant = 'smart')"
+    )
 }
 
 fn configuration_fingerprint(route_models: &[String]) -> String {
@@ -211,7 +219,7 @@ async fn claim_next(pool: &PgPool, fallback_model: &str) -> Result<Option<Claim>
         FOR UPDATE SKIP LOCKED
         LIMIT 1
         "#,
-        polish_pipeline_predicate("pipeline"),
+        polish_work_predicate(""),
     ))
     .fetch_optional(&mut *tx)
     .await
@@ -957,10 +965,25 @@ async fn execute(pool: &PgPool, http: &Client, ai_config: &AiConfig, claim: &Cla
 }
 
 /// Requeue work whose worker lease expired without a terminal attempt.
+///
+/// A retired Release summary left `running` by the deploy is ended here rather
+/// than requeued: [`polish_work_predicate`] keeps every claim site off it, so
+/// recovery would only stamp attempts on work nobody may execute.
+pub(crate) async fn retire_legacy_release_smart_work(pool: &PgPool) -> Result<u64> {
+    let retired = sqlx::query(
+        "UPDATE public.content_work_items SET status = 'superseded', failure_class = NULL, next_retry_at = NULL, retry_expires_at = NULL, retry_after_at = NULL, finished_at = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = now() WHERE canonical_resource_type = 'release' AND pipeline = 'polishing' AND variant = 'smart' AND status NOT IN ('cancelled', 'superseded')",
+    )
+    .execute(pool)
+    .await
+    .context("retire the legacy release summary variant")?
+    .rows_affected();
+    Ok(retired)
+}
+
 pub(crate) async fn recover_expired_leases(pool: &PgPool) -> Result<u64> {
     let rows = sqlx::query_as::<_, (String, i32)>(&format!(
         "UPDATE public.content_work_items SET status = CASE WHEN retry_expires_at IS NOT NULL AND retry_expires_at::timestamptz <= now() THEN 'failed' ELSE 'queued' END, lease_owner = NULL, lease_expires_at = NULL, next_retry_at = CASE WHEN retry_expires_at IS NOT NULL AND retry_expires_at::timestamptz <= now() THEN NULL ELSE now() + interval '60 seconds' END, retry_expires_at = COALESCE(retry_expires_at::timestamptz, now() + interval '24 hours'), retry_after_at = now() + interval '60 seconds', updated_at = now() WHERE id IN (SELECT id FROM public.content_work_items WHERE status = 'running' AND {} AND lease_expires_at IS NOT NULL AND lease_expires_at::timestamptz <= now() ORDER BY lease_expires_at::timestamptz LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING id, attempt_count::integer AS attempt_count",
-        polish_pipeline_predicate("pipeline"),
+        polish_work_predicate(""),
     ))
         .bind(RECOVERY_BATCH)
         .fetch_all(pool)
@@ -1083,7 +1106,7 @@ pub(crate) async fn unblock_reconfigured_work(pool: &PgPool, fallback_model: &st
         )
         RETURNING id, attempt_count::integer AS attempt_count
         "#,
-        polish_pipeline_predicate("blocked.pipeline"),
+        polish_work_predicate("blocked."),
     ))
     .bind(&fingerprint)
     .bind(RECOVERY_BATCH)
@@ -1147,6 +1170,9 @@ async fn run_recovery_loop(pool: PgPool, ai_config: AiConfig, mut shutdown: watc
             _ = recovery.tick() => {
                 if let Err(error) = recover_expired_leases(&pool).await {
                     warn!(%error, "content worker lease recovery failed");
+                }
+                if let Err(error) = retire_legacy_release_smart_work(&pool).await {
+                    warn!(%error, "content worker legacy variant retirement failed");
                 }
                 if let Err(error) =
                     unblock_reconfigured_work(&pool, ai_config.model.as_str()).await
@@ -2270,16 +2296,6 @@ pub(crate) async fn admit_release_polish(
     // past the cap would otherwise be re-examined on every sync.
     let mut admitted = 0usize;
     let mut considered = 0usize;
-    // The legacy single-summary variant is retired: no new work for it may be
-    // produced, so work that is still queued for it is retired before the batch
-    // runs and the worker cannot mint another summary projection.
-    let retire_ids: Vec<String> = release_ids.iter().map(i64::to_string).collect();
-    sqlx::query(
-        "UPDATE public.content_work_items SET status = 'superseded', failure_class = NULL, next_retry_at = NULL, retry_expires_at = NULL, retry_after_at = NULL, finished_at = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = now() WHERE canonical_resource_type = 'release' AND canonical_resource_id = ANY($1) AND pipeline = 'polishing' AND variant = 'smart' AND status IN ('queued', 'running', 'deferred_provider', 'blocked_config')",
-    )
-    .bind(&retire_ids)
-    .execute(pool)
-    .await?;
     for release_id in release_ids {
         if considered >= POLISH_ADMISSION_CAP {
             break;
@@ -2849,7 +2865,7 @@ mod tests {
             .execute(&pool)
             .await?;
             sqlx::query(
-                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, cache_hit, token_estimate, attempt_count, evidence_status, lease_owner, lease_expires_at, created_at, updated_at) VALUES ('expired-work', 'release', '45', 'polishing', 'smart', 'zh-CN', 'expired', $1, 'postgres-default', '{}', 'fingerprint', 'running', 0, DEFAULT, 0, 1, 'not_required', 'dead-worker', (now() - interval '5 minutes')::text, (now() - interval '10 minutes')::text, (now() - interval '10 minutes')::text)",
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, cache_hit, token_estimate, attempt_count, evidence_status, lease_owner, lease_expires_at, created_at, updated_at) VALUES ('expired-work', 'release', '45', 'polishing', 'smart_public', 'zh-CN', 'expired', $1, 'postgres-default', '{}', 'fingerprint', 'running', 0, DEFAULT, 0, 1, 'not_required', 'dead-worker', (now() - interval '5 minutes')::text, (now() - interval '10 minutes')::text, (now() - interval '10 minutes')::text)",
             )
             .bind(GLOBAL_PROTOCOL_VERSION)
             .execute(&pool)
@@ -2873,7 +2889,7 @@ mod tests {
             // A malformed snapshot must end in a recorded content failure, not a
             // permanently running claim that recovery requeues forever.
             sqlx::query(
-                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, cache_hit, token_estimate, attempt_count, evidence_status, created_at, updated_at) VALUES ('poison-work', 'release', '43', 'polishing', 'smart', 'zh-CN', 'poison', $1, 'postgres-default', 'not-json', 'fingerprint', 'queued', 0, DEFAULT, 0, 0, 'not_required', now(), now())",
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, cache_hit, token_estimate, attempt_count, evidence_status, created_at, updated_at) VALUES ('poison-work', 'release', '43', 'polishing', 'smart_public', 'zh-CN', 'poison', $1, 'postgres-default', 'not-json', 'fingerprint', 'queued', 0, DEFAULT, 0, 0, 'not_required', now(), now())",
             )
             .bind(GLOBAL_PROTOCOL_VERSION)
             .execute(&pool)
@@ -2907,7 +2923,7 @@ mod tests {
                 "target_slots": ["title_zh", "summary_md"]
             }))?;
             sqlx::query(
-                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, cache_hit, token_estimate, attempt_count, evidence_status, created_at, updated_at) VALUES ('length-work', 'release', '44', 'polishing', 'smart', 'zh-CN', 'length', $1, 'postgres-default', $2, 'fingerprint', 'queued', 0, DEFAULT, 0, 0, 'not_required', now(), now())",
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, cache_hit, token_estimate, attempt_count, evidence_status, created_at, updated_at) VALUES ('length-work', 'release', '44', 'polishing', 'smart_public', 'zh-CN', 'length', $1, 'postgres-default', $2, 'fingerprint', 'queued', 0, DEFAULT, 0, 0, 'not_required', now(), now())",
             )
             .bind(GLOBAL_PROTOCOL_VERSION)
             .bind(&sd)
@@ -3645,7 +3661,7 @@ mod tests {
         fingerprint: &str,
     ) -> anyhow::Result<()> {
         sqlx::query(
-            "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, created_at, updated_at) VALUES ($1, 'release', '42', 'polishing', 'smart', 'zh-CN', 'source', $2, 'postgres-default', '{}', $3, 'queued', 0, now()::text, now()::text)",
+            "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, created_at, updated_at) VALUES ($1, 'release', '42', 'polishing', 'smart_public', 'zh-CN', 'source', $2, 'postgres-default', '{}', $3, 'queued', 0, now()::text, now()::text)",
         )
         .bind(id)
         .bind(GLOBAL_PROTOCOL_VERSION)
@@ -3712,7 +3728,7 @@ mod tests {
             // Production shape: the stored fingerprint already equals the live
             // route, so the old `<>` predicate matched nothing.
             sqlx::query(
-                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, failure_class, created_at, updated_at) VALUES ('blocked-work', 'release', '42', 'polishing', 'smart', 'zh-CN', 'source', $1, 'postgres-default', '{}', $2, 'blocked_config', 1, 'configuration', now()::text, now()::text)",
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, failure_class, created_at, updated_at) VALUES ('blocked-work', 'release', '42', 'polishing', 'smart_public', 'zh-CN', 'source', $1, 'postgres-default', '{}', $2, 'blocked_config', 1, 'configuration', now()::text, now()::text)",
             )
             .bind(GLOBAL_PROTOCOL_VERSION)
             .bind(&live_route_fingerprint)
@@ -3766,7 +3782,7 @@ mod tests {
         let result = async {
             let live_route_fingerprint = configuration_fingerprint(&["m1".to_owned()]);
             sqlx::query(
-                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, failure_class, created_at, updated_at) VALUES ('rejected-work', 'release', '42', 'polishing', 'smart', 'zh-CN', 'source', $1, 'postgres-default', '{}', $2, 'blocked_config', 1, 'configuration', now()::text, now()::text)",
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, failure_class, created_at, updated_at) VALUES ('rejected-work', 'release', '42', 'polishing', 'smart_public', 'zh-CN', 'source', $1, 'postgres-default', '{}', $2, 'blocked_config', 1, 'configuration', now()::text, now()::text)",
             )
             .bind(GLOBAL_PROTOCOL_VERSION)
             .bind(&live_route_fingerprint)
@@ -4045,8 +4061,60 @@ mod tests {
             assert_eq!(inserted, 1, "the truncated Release starts with smart only");
             assert_eq!(polished_variants(&pool, 9_100).await?, vec!["smart"]);
 
-            // The next sync must admit the reading variants and retire the
-            // summary, which contributes zero to the insert count.
+            // The retirement is not scoped to admission: a row left queued by an
+            // earlier deployment is not claimable, while a live reading variant
+            // is. The control row is newer, so ordering alone would not explain
+            // which row the claim takes.
+            sqlx::query(
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, created_at, updated_at) VALUES ('control-work', 'release', '9101', 'polishing', 'smart_public', 'zh-CN', 'control', $1, 'postgres-default', '{}', 'fingerprint', 'queued', 0, now()::text, now()::text)",
+            )
+            .bind(GLOBAL_PROTOCOL_VERSION)
+            .execute(&pool)
+            .await?;
+            let claimed = claim_next(&pool, "m1")
+                .await?
+                .expect("a live reading variant stays claimable");
+            assert_eq!(claimed.work.id, "control-work");
+            let untouched: (String, i32) = sqlx::query_as(
+                "SELECT status, attempt_count FROM public.content_work_items WHERE canonical_resource_type = 'release' AND canonical_resource_id = '9100' AND pipeline = 'polishing' AND variant = 'smart'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                untouched,
+                ("queued".to_owned(), 0),
+                "the retired summary is never claimed"
+            );
+
+            // The sweep is global rather than batch-scoped, and an announcement
+            // keeps its own single-summary variant.
+            sqlx::query(
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, created_at, updated_at) VALUES ('announcement-summary', 'announcement', 'acme/demo#7', 'polishing', 'smart', 'zh-CN', 'announcement', $1, 'postgres-default', '{}', 'fingerprint', 'queued', 0, now()::text, now()::text)",
+            )
+            .bind(GLOBAL_PROTOCOL_VERSION)
+            .execute(&pool)
+            .await?;
+            assert_eq!(
+                retire_legacy_release_smart_work(&pool).await?,
+                1,
+                "only the retired Release summary is superseded"
+            );
+            assert_eq!(
+                retire_legacy_release_smart_work(&pool).await?,
+                0,
+                "the sweep is idempotent"
+            );
+            let announcement_status: String = sqlx::query_scalar(
+                "SELECT status FROM public.content_work_items WHERE id = 'announcement-summary'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                announcement_status, "queued",
+                "an announcement summary is not retired"
+            );
+
+            // The next sync admits the reading variants for the same Release.
             let admitted = admit_release_polish(&pool, &[9_100], "m1", false).await?;
             assert_eq!(admitted, 2, "both reading variants are admitted");
             assert_eq!(
