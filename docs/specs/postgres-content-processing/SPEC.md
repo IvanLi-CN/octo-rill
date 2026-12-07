@@ -101,7 +101,7 @@
 
 - 翻译完成后 MUST 发布结果投影；公开详情与已授权读取 MUST 按既有 audience/variant 规则命中翻译结果，MUST NOT 返回 `translated.status=missing`。
 - 润色 MUST 发布对应受众变体（`smart_public` / `smart_authorized`）；公开读取 MUST NOT 依赖 legacy `smart` 变体。
-- Release 阅读内容 MUST 只保留 V2 变体：运行时 MUST NOT 再写 legacy `smart` 变体（未终态的存量工作项在 admission 时置为 `superseded`），且受众变体集合 MUST 不回退到它；历史 `smart` 行作为不可读的审计事实保留，数据退役另计。理由与边界见 [ADR 0030](../../adr/0030-release-reading-v2-only.md)。
+- Release 阅读内容 MUST 只保留 V2 变体：运行时 MUST NOT 再写 legacy `smart` 变体（worker 的领取谓词 MUST 拒绝它，且仍未终态的存量工作项 MUST 由 recovery loop 的全局扫描置为 `superseded`），且受众变体集合 MUST 不回退到它；历史 `smart` 行作为不可读的审计事实保留，数据退役另计。理由与边界见 [ADR 0030](../../adr/0030-release-reading-v2-only.md)。
 - 翻译尚在旧入队路径期间，旧路径 MUST 只作为 admission 来源；结果投影的唯一发布者 MUST 是全局 content worker 或其委托的单一发布适配器，旧入队路径 MUST NOT 直接写投影。
 - Inputs: 已完成的翻译输出与 `source_hash`。
 - Outputs: `content_result_projections`、`content_current_result_projections` 与可读的公开翻译。

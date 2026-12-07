@@ -19,7 +19,7 @@ Release 阅读内容有两代产物，共用一个 `polishing` pipeline、按 `v
 
 ## Decision
 
-- **Release 阅读内容只保留 V2。** 运行时 MUST NOT 再写 `smart` 变体：`admit_release_polish` 只为陈述了变化的原文投递两个阅读变体，且在任何 admission 之前把该批 Release 未终态的 `smart` 工作置为 `superseded`，使 worker 无法再生产新的摘要投影。
+- **Release 阅读内容只保留 V2。** 运行时 MUST NOT 再写 `smart` 变体：`admit_release_polish` 只为陈述了变化的原文投递两个阅读变体；worker 的领取谓词本身拒绝该变体（claim、租约恢复与配置解锁三处共用同一谓词），recovery loop 每一轮再把仍未终态的 `smart` 工作置为 `superseded`。两层都不依赖某次 admission 的批次范围，因此部署前遗留的行与任何绕过 producer 写入的行都不可能再生产摘要投影。
 - **读侧只认 V2 变体。** 受众变体集合收敛为各自的阅读变体（`smart_public` / `smart_authorized`），不再回退到 `smart`；日报、feed 与 Release 详情因此消费同一份结构化事实。
 - **"无有效变更信息"由发布文本判定，不由缺失的产物推断。** 原文未陈述变化的 Release 没有任何阅读产物；消费端用流水线自己的判据（`published_release_states_a_change`，admission 的 `actionable` 就是它）得出"无有效变更信息"，输出最简发布记录（无子要点、无处理标签）。原文陈述了变化但结果不可消费时才保留「阅读内容格式不兼容」。
 - **历史数据保留为惰性数据。** 已存在的 `smart` 工作项与投影不删除、不改写：没有任何读路径再解析该变体，因此它们不可读但仍是审计事实。数据退役（压缩或删除）是独立步骤，需要单独的迁移与导出前提，本决定不包含它。
