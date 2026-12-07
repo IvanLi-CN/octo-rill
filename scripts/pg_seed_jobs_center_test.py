@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Validate the PostgreSQL job center read surface with synthetic isolated data.
 
-Covers `GET /api/admin/jobs/overview` (six KPI counters and their 24h windows),
+Covers `GET /api/admin/jobs/overview` (the top-level counters and their 24h
+windows, plus the per-consumer-group queue view),
 `GET /api/admin/jobs/realtime` (`task_group` semantics, status/task_type
 filters, exact totals, page metadata, the complete item shape and subscription
 diagnostics) and `GET /api/admin/jobs/events` (real `text/event-stream`
@@ -298,8 +299,8 @@ def main():
                 'running',
                 'failed_24h',
                 'succeeded_24h',
-                'enabled_scheduled_slots',
-                'total_scheduled_slots',
+                'generated_at',
+                'queues',
             }, overview
             assert overview['queued'] == 1, overview
             assert overview['queued'] == 1, overview
@@ -309,8 +310,27 @@ def main():
             assert overview['failed_24h'] == 1, overview
             # rt-old finished 48h ago and must stay outside the window.
             assert overview['succeeded_24h'] == 6, overview
-            assert overview['enabled_scheduled_slots'] == 24, overview
-            assert overview['total_scheduled_slots'] == 24, overview
+            # The queue view reports depth per consumer group, and each group's
+            # job-task source carries the waiting state the runtime produces.
+            assert [queue['key'] for queue in overview['queues']] == [
+                'star', 'release', 'brief', 'polish', 'ops',
+            ], overview
+            for queue in overview['queues']:
+                job_source = next(
+                    source for source in queue['sources'] if source['source'] == 'job_tasks'
+                )
+                assert job_source['state'] == 'ok', job_source
+                assert isinstance(job_source['awaiting_session'], int), job_source
+            polish = next(queue for queue in overview['queues'] if queue['key'] == 'polish')
+            assert polish['sources'][0]['awaiting_session'] == 0, polish
+            # The blocked segment belongs to the content source; a job-task
+            # source leaves it null rather than reporting a fabricated zero.
+            assert all(
+                source['blocked'] is None
+                for queue in overview['queues']
+                for source in queue['sources']
+                if source['source'] == 'job_tasks'
+            ), overview
 
             # ---- task_group semantics ------------------------------------------
             code, realtime_page = realtime(

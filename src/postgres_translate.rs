@@ -442,6 +442,26 @@ pub(crate) async fn translate_work_item_for_task(
         smart_kind,
     );
     let now = Utc::now();
+    let models = route_models(pool, ai.model.as_str())
+        .await
+        .map_err(|failure| anyhow!("{}", failure.message))?;
+    // No configured model at all is a configuration failure, not something to
+    // wait for: parking would hide the misconfiguration behind a backoff.
+    if models.is_empty() {
+        return Err(anyhow!("no model is configured for polishing"));
+    }
+    let candidates = session_candidates_from(pool, &models, now).await?;
+    let owner = crate::postgres_llm_sessions::SessionOwner::task(parent_task_id, work_item_id);
+    let Some(session) =
+        crate::postgres_llm_sessions::acquire(pool, &candidates, owner, now).await?
+    else {
+        return Err(crate::postgres_worker::AwaitingSession {
+            retry_after: chrono::Duration::seconds(
+                crate::postgres_llm_sessions::SESSION_WAIT_BACKOFF_SECONDS,
+            ),
+        }
+        .into());
+    };
     let scope = {
         let mut tx = pool.begin().await.context("begin PostgreSQL polishing")?;
         let attempt_no = start_attempt(
@@ -478,6 +498,20 @@ pub(crate) async fn translate_work_item_for_task(
     let result = run_polish(&mut audit, &target).await;
     let call_ids_json = serde_json::to_string(&audit.call_ids).unwrap_or_else(|_| "[]".to_owned());
     let now = Utc::now();
+    // One close point for every exit below, so a failed attempt cannot leak its
+    // slot into the next one.
+    crate::postgres_llm_sessions::finish(
+        pool,
+        &session.id,
+        if result.is_ok() {
+            "succeeded"
+        } else {
+            "failed"
+        },
+        now,
+    )
+    .await
+    .context("close the polishing session")?;
     match result {
         Ok((title, summary)) => {
             finish_request(

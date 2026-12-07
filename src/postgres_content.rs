@@ -624,6 +624,26 @@ async fn publish_failure(
     Ok(())
 }
 
+/// Park a claimed work item until a model session can be granted.
+///
+/// The item releases its lease and waits as `awaiting_session`; `next_retry_at`
+/// carries the backoff, which is the same gate the claim filter already applies.
+async fn defer_for_session(pool: &PgPool, claim: &Claim) -> Result<()> {
+    let now = Utc::now();
+    let retry_at =
+        now + chrono::Duration::seconds(crate::postgres_llm_sessions::SESSION_WAIT_BACKOFF_SECONDS);
+    sqlx::query(
+        "UPDATE public.content_work_items SET status = 'awaiting_session', next_retry_at = $1, lease_owner = NULL, lease_expires_at = NULL, updated_at = $2 WHERE id = $3 AND status = 'running'",
+    )
+    .bind(retry_at)
+    .bind(now)
+    .bind(&claim.work.id)
+    .execute(pool)
+    .await
+    .context("defer content work for a model session")?;
+    Ok(())
+}
+
 /// Run one claimed work item end to end.
 ///
 /// The item runs inside one model session, so every call it makes comes from
@@ -631,6 +651,44 @@ async fn publish_failure(
 /// instead of holding the worker, and the session is closed on every exit:
 /// nothing else ever rewrites a running session row.
 async fn execute(pool: &PgPool, http: &Client, ai_config: &AiConfig, claim: &Claim) -> Result<()> {
+    let now = Utc::now();
+    let candidates =
+        postgres_translate::session_candidates_from(pool, &claim.route_models, now).await?;
+    let owner = crate::postgres_llm_sessions::SessionOwner::work_item(
+        &claim.work.id,
+        i64::from(claim.work.attempt_count),
+    );
+    let Some(session) =
+        crate::postgres_llm_sessions::acquire(pool, &candidates, owner, now).await?
+    else {
+        return defer_for_session(pool, claim).await;
+    };
+    let outcome = execute_claimed(pool, http, ai_config, claim, &session).await;
+    if let Err(error) = crate::postgres_llm_sessions::finish(
+        pool,
+        &session.id,
+        if outcome.is_ok() {
+            "succeeded"
+        } else {
+            "failed"
+        },
+        Utc::now(),
+    )
+    .await
+    {
+        warn!(%error, session_id = %session.id, "closing the content session failed");
+    }
+    outcome
+}
+
+/// Run one claimed work item inside an already granted session.
+async fn execute_claimed(
+    pool: &PgPool,
+    http: &Client,
+    ai_config: &AiConfig,
+    claim: &Claim,
+    session: &crate::postgres_llm_sessions::SessionGrant,
+) -> Result<()> {
     let work = &claim.work;
     // A malformed snapshot is a content failure, not an infrastructure error:
     // leaving the claim running would requeue the same poison row forever.
