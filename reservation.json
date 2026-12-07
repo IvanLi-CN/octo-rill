@@ -1,0 +1,17 @@
+{
+  "artifact_digest": null,
+  "attempts": 0,
+  "created_at": "2026-12-07T10:11:17Z",
+  "deploy_receipt": null,
+  "merge_sha": null,
+  "owner": "IvanLi-CN",
+  "policy_version": 1,
+  "release_url": null,
+  "reservation_id": "v2.96.7",
+  "schema_version": 1,
+  "source_sha": "ff23389865e37fd2c09ce1fa61753d7e046b5224",
+  "state": "claimed",
+  "target": "patch",
+  "updated_at": "2026-12-07T10:11:17Z",
+  "version": "2.96.7"
+}
