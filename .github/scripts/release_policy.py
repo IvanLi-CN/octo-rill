@@ -67,6 +67,19 @@ def is_prerelease(version: str) -> bool:
     return "-rc." in version
 
 
+def image_tags(version: str, image: str) -> list[str]:
+    """Tags one release publishes.
+
+    The floating `latest` tag is the channel the deployment follows, so every
+    stable release has to move it. A prerelease must not: it is a candidate
+    that never advances the stable baseline.
+    """
+    tags = [f"{image}:v{version}"]
+    if not is_prerelease(version):
+        tags.append(f"{image}:latest")
+    return tags
+
+
 # --------------------------------------------------------------------------
 # GitHub API
 # --------------------------------------------------------------------------
@@ -953,6 +966,12 @@ def write_output(key: str, value: str) -> None:
             handle.write(f"{key}={value}\n")
 
 
+def cmd_image_tags(args: argparse.Namespace) -> int:
+    for tag in image_tags(args.version.strip(), args.image.strip()):
+        print(tag)
+    return 0
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="OctoRill manual release policy")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
@@ -1023,6 +1042,11 @@ def parse_args() -> argparse.Namespace:
     check.add_argument("--pr-number", required=True)
     check.add_argument("--base", default="main")
     check.set_defaults(func=cmd_check_pr)
+
+    image_tags_parser = sub.add_parser("image-tags")
+    image_tags_parser.add_argument("--version", required=True)
+    image_tags_parser.add_argument("--image", required=True)
+    image_tags_parser.set_defaults(func=cmd_image_tags)
 
     return parser.parse_args()
 

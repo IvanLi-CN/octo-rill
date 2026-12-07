@@ -196,10 +196,18 @@ jobs:
           version="${{ steps.identity.outputs.version }}"
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          # The deployment follows the floating stable tag, so the tags come from
+          # the policy module: a stable release moves `latest`, a prerelease does not.
+          tag_args=()
+          while IFS= read -r tag; do
+            tag_args+=(--tag "$tag")
+          done < <(python3 ./.github/scripts/release_policy.py image-tags \
+            --version "${version}" \
+            --image "${image}")
           docker buildx build \
             --platform "${PLATFORMS}" \
             --build-arg APP_EFFECTIVE_VERSION="$version" \
-            --tag "${image}:v${version}" \
+            "${tag_args[@]}" \
             --metadata-file /tmp/build-metadata.json \
             --push .
           digest="$(jq -r '."containerimage.digest"' /tmp/build-metadata.json)"
