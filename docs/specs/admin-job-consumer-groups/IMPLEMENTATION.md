@@ -3,33 +3,38 @@
 ## 当前状态
 
 - Lifecycle: active
-- Implementation: 进行中；后端消费组划分与 `overview` 队列视图已落地，前端仍待接入（PR #470）。
+- Implementation: 进行中；消费组划分、`overview` 队列深度与前端队列视图已落地于 PR #470（草稿，head `f80e15b2`）；会话实体与限流（M4）、`awaiting_session`（M5）未开始，资格记录与工厂重编排由后续主题承接。
 - Created: 2026-12-07
 - Last: 2026-12-07
-- Summary: M1/M2/M6 已实现；会话实体与限流（M4）、`awaiting_session`（M5）、顶部视图（M7）与 fixtures/Storybook/e2e（M8）未完成。
+- Summary: M1/M2/M6/M7 已实现，M8 部分完成（Storybook story、demo fixtures、端到端用例；视觉证据与 Storybook 交互套件执行受阻）；M3/M4/M5 未开始。
 - Spec: [SPEC.md](./SPEC.md)
 - History: [HISTORY.md](./HISTORY.md)
 
 ## 交付清单（Delivery checklist）
 
 - [x] M1：`admin_job_groups.rs` 增加消费组声明，消费循环与观测分组共用该声明。
-- [x] M2：`job_tasks` 按消费组起独立 claim 循环，并发取自既有运行时设置。
+- [x] M2：`job_tasks` 按消费组起独立 claim 循环，`release` 组并发取自 `repo_release_worker_concurrency`，其余组单循环。
 - [ ] M3：`content_work_items` 停止写入重试语义字段；读取端兼容历史行。
-- [ ] M4：会话实体与 LLM 调度器限流落地，`llm_calls` 关联会话。
+- [ ] M4：会话实体与 LLM 调度器限流落地，`llm_calls` 关联会话，`llm/status` 的等待与并发改由会话表提供。
 - [ ] M5：`awaiting_session` 状态与释放并发名额的语义落地。
 - [x] M6：`GET /api/admin/jobs/overview` 按消费组与来源分组返回计数。
-- [ ] M7：任务中心顶部替换为五段队列深度视图，删除原三张 KPI 卡。
-- [ ] M8：Storybook、demo fixtures、端到端用例与视觉证据补齐。
+- [x] M7：任务中心顶部替换为五段队列深度视图，删除原三张 KPI 卡，分段可下钻。
+- [ ] M8：Storybook 交互套件执行与视觉证据补齐（story、demo fixtures 与端到端用例已落地）。
+- [ ] M9：失败资格记录与任务工厂重编排（后续主题，不在本主题交付）。
 
 ## 验证结果
 
 - `cargo clippy --all-targets`：无警告。
-- `cargo test --bin octo-rill -- admin_job_groups:: postgres_worker:: postgres_admin_jobs::`：`33 passed; 0 failed`。
-- `cd web && bun run lint`：仅存量警告；`bunx tsc -b`：通过。
-- 未执行：PG 集成用例（需 `postgres-tests` 工作流环境）。
+- `cargo test --bin octo-rill -- admin_job_groups:: postgres_worker:: postgres_admin_jobs::`：`34 passed; 0 failed`（PR #470 head `f80e15b2`）。
+- `cd web && bun run lint`：exit 0（仅既有存量警告）；`bunx tsc -b`：通过；`bun run storybook:build`：成功。
+- `python3 bin/spec_contract_check.py --path docs/specs/admin-job-consumer-groups/SPEC.md`：`requirements=19 verifications=17`。
+- `bash ./scripts/check-spec-lifecycle.sh`：`spec-lifecycle: ok`。
+- 未执行：PG 集成用例（需 `postgres-tests` 工作流环境）；`bun run test:storybook` 在本机对每个带标签的 story 文件都报 `No test suite found`（含 13 个与本次改动无关的既有文件），原因未定位。
+- 视觉证据：未产出；本机无可用浏览器采集通道。
 
 ## 变更记录
 
 - 2026-12-07：创建主题，冻结需求与接口契约。
 - 2026-12-07：沿用“消费组”而非 `lane` 作为分组术语；`lane` 在仓库中已指阅读模式与入队方式。
 - 2026-12-07：M1/M2/M6 落地于 PR #470（草稿）；待办总数与遗留类型不计入分组深度，因为它们不属于任何消费组。
+- 2026-12-07：按两位 reviewer 的结论修订契约——日报欠账改为由资格查询提供并计入待编排、`task_group` 取值补全入队方式别名、逐组写明循环数来源、来源 key 固定为上表六个字符串、补齐三项验收、`brief.daily_slot` 的执行事实更正、`llm/status` 纳入范围。

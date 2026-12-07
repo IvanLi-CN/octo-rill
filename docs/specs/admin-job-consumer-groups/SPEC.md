@@ -7,7 +7,7 @@
 本主题引入“消费组”作为任务消费的划分单位。它与三个既有概念不同，任何实现与文档都不得把它们混用：
 
 - **消费组**（本主题）：`star` / `release` / `brief` / `polish` / `ops`。回答“哪些任务类型共用一个消费循环与一份并发额度”。
-- **`task_group`**（既存）：任务中心列表的筛选维度，取值 `sync` / `briefs` / `operations`，语义不变。
+- **`task_group`**（既存）：任务中心列表的筛选维度。取值包括任务分组 `sync` / `briefs` / `operations`，以及既有的入队方式别名 `scheduled` / `user_sync` / `realtime`（另有 `legacy` 与 `all`）；语义不变。
 - **`AdminJobTaskLane`**（既存代码）：任务的入队方式，取值 `Scheduled` / `UserSync` / `Realtime`。
 
 原因：`lane` 在仓库里已经指代阅读模式（feed 的 `原文 / 润色`，见 `docs/product.md`）与入队方式，本主题不再复用它。
@@ -29,6 +29,7 @@
 ### Non-goals
 
 - 不实现任务工厂的编排策略本身（装箱、上下文长度分组、任务包成员选择），只定义其对外契约与观测位。
+- 不交付资格记录的写入与工厂重编排：本主题只要求失败不再表现为自动重试行，见 REQ-CONSUMER-004 的范围说明。
 - 不实现日报生成器的内容修复，该工作见 issue #462。
 - 不合并 `job_tasks` 与 `content_work_items` 的存储。
 - 不新增 LLM 队列；模型访问只由 LLM 调度器按会话授权。
@@ -40,7 +41,7 @@
 ### In scope
 
 - 后端：`src/postgres_worker.rs`、`src/postgres_jobs.rs`、`src/admin_job_groups.rs`、`src/postgres_content.rs`、`src/postgres_admin_jobs.rs`。
-- 后端：新增会话实体与其限流查询，`llm_calls` 关联会话。
+- 后端：新增会话实体与其限流查询，`llm_calls` 关联会话；`GET /api/admin/jobs/llm/status` 的等待与并发数字改由会话表提供（Modify）。
 - 迁移：`migrations_pg/` 新增会话表与必要索引；`content_work_items` 不再写入重试语义字段。
 - 前端：`web/src/admin/JobManagement.tsx` 顶部统计区、`web/src/api.ts` 类型与请求、demo fixtures 与 Storybook。
 - 自动化测试：Rust 单测 + Playwright 管理页用例。
@@ -50,6 +51,7 @@
 - 任务详情的既有渲染与 LLM 调用详情页。
 - 计划任务手动触发入口的交互。
 - 退役 SQLite 运行时的任何改动。
+- 资格记录写入与任务工厂编排（后续主题）。
 
 ## 需求（Requirements）
 
@@ -57,10 +59,10 @@
 
 - REQ-CONSUMER-001：消费组必须是单一声明源。消费循环的 task_type 白名单、`GET /api/admin/jobs/overview` 的分组、前端图例三者都从 `src/admin_job_groups.rs` 的同一声明派生，不得各存一份清单。
 - REQ-CONSUMER-002：每个消费组由独立的 claim 循环消费，循环之间不共享进度。claim 仍使用现有的事务与 `FOR UPDATE SKIP LOCKED` 语义，隔离通过白名单实现，而不是通过新的调度算法。
-- REQ-CONSUMER-003：每个消费组的并发数来自 `admin_runtime_settings` 的既有旋钮，不新增并行的第二套配置项；`repo_release_worker_concurrency` 在 PostgreSQL 运行时必须真正成为 `release` 组的并发来源，而不是只参与新鲜度估算。
-- REQ-CONSUMER-004：任务失败不再产生“待重跑的任务”。失败只写一条资格记录（最早可再编排时间与尝试次数），由任务工厂在下一个时机按目标状态重新编排；`available_at` 继续只表达“延迟可运行”。
+- REQ-CONSUMER-003：每个消费组的循环数来自声明，而不是散落的字面量：`release` 组读 `admin_runtime_settings.repo_release_worker_concurrency`（该旋钮此前只参与新鲜度估算），其余组各一条循环；不新增并行的第二套配置项。provider 侧并发由会话限流器统一约束，不由循环数表达。
+- REQ-CONSUMER-004：本主题范围内，任务失败不再产生“待重跑的任务”，也不出现自动重试行；`available_at` 继续只表达“延迟可运行”。失败之后的资格记录与按目标状态的重新编排由任务工厂主题承接，其存储与写入不在本主题交付。
 - REQ-CONSUMER-005：`content_work_items` 不再写入 `next_retry_at` / `retry_expires_at` / `deferred_provider` / `blocked_config` 作为重试决策；迁移期内读取端可兼容历史行，但不得双写。
-- REQ-CONSUMER-006：会话是一等实体。会话在开始时固定模型，会话期间不更换；`llm_calls` 必须能归因到所属会话与所属任务。
+- REQ-CONSUMER-006：会话是一等实体。任务向调度器申请会话，会话在开始时固定调度器给出的模型，会话期间不更换；`llm_calls` 必须能归因到所属会话与所属任务。
 - REQ-CONSUMER-007：LLM 调度器按“模型 × 并行会话数”限流，且限额在多实例部署下不随实例数放大；调度器不持有等待派发的会话。
 - REQ-CONSUMER-008：取不到会话槽位的任务进入明确的 `awaiting_session` 状态并释放执行并发名额，不得占用“执行中”名额空转。
 - REQ-CONSUMER-009：`sync.notifications`、`sync.all`、`sync.access_refresh` 归入 `star` 组；复合任务保持单一任务类型，不拆分为多个入队单位。
@@ -71,7 +73,7 @@
 - REQ-OBS-003：现有三张 KPI 卡必须删除，不得与新口径并存。
 - REQ-OBS-004：图表中每个可点击单元必须能下钻到已按消费组与状态筛选的任务列表。
 - REQ-OBS-005：观测必须区分“没有工作”与“数据不可用”。任一来源查询失败时必须显式标记该来源不可用，不得以 0 代替。
-- REQ-OBS-006：日报必须在队列视图中作为一等分组可见：既包含已派发的日报任务（待派发 / 执行中 / 等待会话），也包含“已到期但仍无可见当日日报”的用户欠账（待编排）。欠账判定必须复用 `brief_snapshot_is_visible` 的可见性规则，不得在 SQL 里另写一份近似口径。
+- REQ-OBS-006：日报必须在队列视图中作为一等分组可见：既包含已派发的日报任务（待派发 / 执行中 / 等待会话），也包含“已到期但仍无可见当日日报”的用户欠账，后者计入待编排。欠账判定必须复用 `brief_snapshot_is_visible` 的可见性规则，不得在 SQL 里另写一份近似口径。
 - REQ-OBS-007：日报欠账只统计已过期仍未生成的部分；本地生成时间尚未到达的用户不计入待编排。
 - REQ-OBS-008：移除 `overview` 中前端从未使用的 `enabled_scheduled_slots` / `total_scheduled_slots`，并同步更新 demo fixtures 与端到端 mock。
 
@@ -84,33 +86,38 @@
 
 ### 消费组声明
 
-消费组的 key、标签与 task_type 集合在 `src/admin_job_groups.rs` 声明，映射如下。
+消费组的 key、标签、task_type 集合与循环数来源在 `src/admin_job_groups.rs` 声明，映射如下。
 
-| 消费组 | 标签 | task_type | 备注 |
-| --- | --- | --- | --- |
-| `star` | 星标与账号采集 | `sync.starred`、`sync.notifications`、`sync.all`、`sync.access_refresh` | `sync.all` / `sync.access_refresh` 是内部串行的复合任务，保留为单个任务，不拆分 |
-| `release` | Release 同步与仓库刷新 | `sync.releases`、`sync.repo_release` | 仓库刷新账本为 `repo_release_work_items` |
-| `brief` | 日报 | `brief.daily_slot`、`brief.generate` | `brief.daily_slot` 只做槽位派发，不承载内容生成；日报必须在队列视图中始终可见 |
-| `polish` | 润色 | `translation.generate`、`polish.backfill` | 用户按需请求与工厂派发共用同一执行路径与并发；按需请求是工厂的一种准入理由 |
-| `ops` | 运维 | `webhook.push.manage`、`webhook.push.reconcile`、`retry.recent_failures`、`release.reading_backfill` | 失败重试与回填属运维域 |
+| 消费组 | 标签 | task_type | 循环数来源 | 备注 |
+| --- | --- | --- | --- | --- |
+| `star` | 星标与账号采集 | `sync.starred`、`sync.notifications`、`sync.all`、`sync.access_refresh` | 单循环 | `sync.all` / `sync.access_refresh` 是内部串行的复合任务，保留为单个任务，不拆分 |
+| `release` | Release 同步与仓库刷新 | `sync.releases`、`sync.repo_release` | `repo_release_worker_concurrency` | 仓库刷新账本为 `repo_release_work_items` |
+| `brief` | 日报 | `brief.daily_slot`、`brief.generate` | 单循环 | 两个 id 当前由同一个 executor 执行：槽位入队与内容生成尚未分离；日报必须在队列视图中始终可见 |
+| `polish` | 润色 | `translation.generate`、`polish.backfill` | 单循环 | 用户按需请求与工厂派发共用同一执行路径与并发；按需请求是工厂的一种准入理由 |
+| `ops` | 运维 | `webhook.push.manage`、`webhook.push.reconcile`、`retry.recent_failures`、`release.reading_backfill` | 单循环 | 失败重试与回填属运维域 |
 
 ### 队列来源
 
-每个消费组的观测由一到多个来源组成，来源之间不合并成一个数字。
+`queues[].sources[].source` 是前端直接渲染的契约字符串，取值固定为下表列出的六个；每个消费组由其中一到多个来源组成，来源之间不合并成一个数字。
 
-| 消费组 | 来源 |
-| --- | --- |
-| `star` | `job_tasks`（`sync.starred` 等）；`star_sync_epochs` 未收口的 epoch |
-| `release` | `job_tasks`（`sync.releases`、`sync.repo_release`）；`repo_release_work_items`；`repo_release_sync_state.backoff_until` |
-| `brief` | `job_tasks`（`brief.*`）；已到期但仍无可见当日日报的用户欠账；`briefs` 中失败或降级的快照 |
-| `polish` | `job_tasks`（`translation.generate`、`polish.backfill`）；`content_work_items`（`pipeline='polishing'`） |
-| `ops` | `job_tasks`（Webhook 与回填类） |
+| 消费组 | `sources[].source` | 数据来源 |
+| --- | --- | --- |
+| `star` | `job_tasks` | `job_tasks` 中 `sync.starred` 等类型的待派发与执行中 |
+| `star` | `star_sync_epochs` | 未收口的星标对账 epoch |
+| `release` | `job_tasks` | `sync.releases`、`sync.repo_release` |
+| `release` | `repo_release_work_items` | 仓库刷新账本 |
+| `release` | `repo_release_backoff` | `repo_release_sync_state.backoff_until` 仍在退避窗内的仓库 |
+| `brief` | `job_tasks` | `brief.*` |
+| `brief` | `briefs_backlog` | 已到期但仍无可见当日日报的用户欠账 |
+| `polish` | `job_tasks` | `translation.generate`、`polish.backfill` |
+| `polish` | `content_work_items` | `pipeline='polishing'` 的工作项 |
+| `ops` | `job_tasks` | Webhook 与回填类类型 |
 
 ### `GET /api/admin/jobs/overview`（Modify）
 
 ```json
 {
-  "queued": 0,
+  "queued": 3,
   "running": 1,
   "failed_24h": 2,
   "succeeded_24h": 8,
@@ -119,7 +126,7 @@
     {
       "key": "polish",
       "label": "润色",
-      "concurrency": 5,
+      "concurrency": 1,
       "oldest_wait_seconds": 320,
       "failed_24h": 1,
       "sources": [
@@ -131,18 +138,24 @@
 }
 ```
 
+- 样例中顶层 `queued` / `running` 是迁移期保留的全链路计数，与被展示消费组的来源数字不是同一口径的求和关系；实现时不得用来源数字覆盖它们。
 - `queues[].key` 取值即消费组 key；`queues` 是消费组维度的队列深度，与列表筛选维度 `task_group` 无关。
-- `queues[].concurrency` 在设置读取失败时为 `null`，前端显示为 `—`，不得回退成 1 冒充已生效的并发。
+- `queues[].concurrency` 是该组当前生效的循环数；设置读取失败时为 `null`，前端显示为 `—`，不得回退成 1 冒充已生效的并发。
 - `sources[].state` 取值为 `ok` 或 `unavailable`；`unavailable` 时该来源的计数不得以 0 解释（REQ-OBS-005）。
-- `awaiting_plan` 由任务工厂的资格查询提供；工厂尚未落地的消费组返回 `null` 并在前端显示为“未接入”，不得显示为 0。
-- `awaiting_session` 与 `blocked` 同理：该状态尚未由运行时产生时返回 `null`。`blocked` 在 `content_work_items` 来源上已可用，计入 `blocked_config` 与 `deferred_provider`。
-- `repo_release_backoff` 来源把退避窗内的仓库计为 `queued`：它们的刷新工作已知且在等待，而不是未接入。
+- `sources[].awaiting_plan` 由该消费组的资格查询提供：日报欠账（`briefs_backlog`）是第一个这样的来源，它计入待编排。尚未接入资格查询的消费组返回 `null`，前端显示为“未接入”，不得显示为 0。
+- `sources[].awaiting_session` 与 `sources[].blocked` 同理：该状态尚未由运行时产生时返回 `null`。`blocked` 当前只在 `content_work_items` 来源上可用，计入 `blocked_config` 与 `deferred_provider`；REQ-CONSUMER-005 落地后这两个状态只存在于迁移期历史行，新的阻塞来源（模型健康与工厂资格条件）随工厂主题接入。
+- `repo_release_backoff` 来源把退避窗内的仓库计为待派发：它们的刷新工作已知且在等待，而不是未接入。
+
+### `GET /api/admin/jobs/llm/status`（Modify）
+
+- 等待与并发数字改由会话表提供：等待中的请求数取调度器未发放槽位的申请数，并行数取按模型统计的进行中会话数；`max_concurrency` 语义不变。
 
 ### 数据与存储（internal / Modify）
 
-- 新增会话表（会话 id、固定模型、状态、所属任务与工作项、起止时间），索引按 `(model, status)` 支持限流计数。
+- 新增会话表（会话 id、调度器给出的固定模型、状态、所属任务与工作项、起止时间），索引按 `(model, status)` 支持限流计数。
 - `llm_calls` 增加会话关联列；历史行为空的调用继续可读。
-- `content_work_items` 的既有重试列保留可读，但写入端停止写入。
+- `content_work_items` 的既有重试列保留可读，但写入端停止写入；`deferred_provider` 与 `blocked_config` 只作为迁移期历史状态被读取。
+- 失败资格记录（最早可再编排时间与尝试次数）的存储与写入由任务工厂主题定义，不在本主题交付；本主题只要求它不以 `job_tasks` 自动重试行的形式出现。
 
 ## 观测呈现
 
@@ -153,15 +166,18 @@
 
 ## 验收
 
+- VER-CONSUMER-DECLARATION：消费组声明是唯一来源——用夹具断言 claim 白名单、`overview` 分组与前端图例同源（新增或改名一个任务类型只需改声明一处即可同时生效）。
 - VER-CONSUMER-ISOLATION：一条长任务（例如润色）执行期间，`sync.starred` 仍能被 claim 并完成；用固定夹具在同一进程内验证。
 - VER-CONSUMER-CONFIG：修改 `repo_release_worker_concurrency` 后，`release` 组的并发循环数随之变化且无需重启。
-- VER-CONSUMER-NORETRY：任务失败后 `job_tasks` 不出现自动重试行；同一工作只能由工厂的下一次编排重新进入队列，且任务包成员可与上次不同。
+- VER-CONSUMER-NORETRY：任务失败后 `job_tasks` 不出现自动重试行；`available_at` 只表达延迟可运行。
+- VER-CONSUMER-NOWRITE：`content_work_items` 的写入端不再写 `next_retry_at` / `retry_expires_at` / `deferred_provider` / `blocked_config`，且读取端仍能读历史行。
 - VER-CONSUMER-COMPOSITE：`sync.all` 与 `sync.access_refresh` 保持单一任务类型并归入 `star` 组；`/api/me/resume` 与仪表盘同步入口语义不变。
 - VER-CONSUMER-ONDEMAND：用户按需润色请求与工厂派发的润色任务在同一消费组并发下执行，不存在第二条执行路径与第二套失败语义。
 - VER-CONSUMER-NAMING：代码与文档中不存在以 `lane` 命名的消费分组；阅读 lane 与 `AdminJobTaskLane` 的既有语义保持不变。
 - VER-SESSION-PIN：同一会话内的全部 `llm_calls` 具有相同模型；模型失败并进入冷却后，会话不切换到 fallback 模型。
 - VER-SESSION-LIMIT：并行会话数达到模型限额时，新任务进入 `awaiting_session`，且限额在启动多个实例时保持一致。
 - VER-OBS-OVERVIEW：`overview` 返回按消费组与来源分组的计数；来源查询失败时该来源标记为 `unavailable` 而不是 0。
+- VER-OBS-SEGMENTS：顶部渲染五段队列深度与全局合计；缺省分段不显示为 0。
 - VER-OBS-DRILLDOWN：点击任一分段后列表筛选与分段口径一致。
 - VER-OBS-NO-LEGACY-KPI：任务中心顶部不再渲染原三张 KPI 卡，相关端到端断言同步更新。
 - VER-OBS-BRIEF-VISIBLE：日报在队列视图中始终可见；已到期但仍无可见当日日报的用户计入待编排，而已生成但被仪表盘可见性规则隐藏的历史行不得计入。
