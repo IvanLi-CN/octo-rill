@@ -6,7 +6,7 @@
 
 本主题引入“消费组”作为任务消费的划分单位。它与三个既有概念不同，任何实现与文档都不得把它们混用：
 
-- **消费组**（本主题）：`star` / `release` / `brief` / `polish` / `ops`。回答“哪些任务类型共用一个消费循环与一份并发额度”。
+- **消费组**（本主题）：`star` / `release` / `brief` / `polish` / `ops`。回答“哪些任务类型共用一条 claim 循环”；一个组只有一条循环，没有组级并发配置，组的处理能力来自执行器完成一个任务的速度。
 - **`task_group`**（既存）：任务中心列表的筛选维度。取值包括任务分组 `sync` / `briefs` / `operations`，以及既有的入队方式别名 `scheduled` / `user_sync` / `realtime`（另有 `legacy` 与 `all`）；语义不变。
 - **`AdminJobTaskLane`**（既存代码）：任务的入队方式，取值 `Scheduled` / `UserSync` / `Realtime`。
 
@@ -22,7 +22,7 @@
 
 ### Goals
 
-- 每个消费组拥有独立的消费循环与并发，长任务不再阻塞其他消费组。
+- 每个消费组拥有独立的 claim 循环，长任务不再阻塞其他消费组。
 - 任务中心顶部按消费组 × 队列来源展示“待编排 / 待派发 / 执行中 / 等待会话 / 阻塞”，并在同一行给出近 24 小时失败量。
 - 消费组声明、消费循环、观测分组共用同一份声明源，避免出现第二份清单。
 
@@ -42,7 +42,7 @@
 
 - 后端：`src/postgres_worker.rs`、`src/postgres_jobs.rs`、`src/admin_job_groups.rs`、`src/postgres_content.rs`、`src/postgres_admin_jobs.rs`。
 - 后端：新增会话实体与其限流查询，`llm_calls` 关联会话；`GET /api/admin/jobs/llm/status` 的等待与并发数字改由会话表提供（Modify）。
-- 迁移：`migrations_pg/` 新增会话表与必要索引；`content_work_items` 不再写入重试语义字段。
+- 迁移：`migrations_pg/` 新增会话表与必要索引；`content_work_items` 不再写入 `next_retry_at` / `retry_expires_at` / `deferred_provider` / `blocked_config`（`retry_after_at` 仍作为手动重试冷却门槛写入）。
 - 前端：`web/src/admin/JobManagement.tsx` 顶部统计区、`web/src/api.ts` 类型与请求、demo fixtures 与 Storybook。
 - 自动化测试：Rust 单测 + Playwright 管理页用例。
 
@@ -139,11 +139,16 @@
 
 - 样例中顶层 `queued` / `running` 是迁移期保留的全链路计数，与被展示消费组的来源数字不是同一口径的求和关系；实现时不得用来源数字覆盖它们。
 - `queues[].key` 取值即消费组 key；`queues` 是消费组维度的队列深度，与列表筛选维度 `task_group` 无关。
-
 - `sources[].state` 取值为 `ok` 或 `unavailable`；`unavailable` 时该来源的计数不得以 0 解释（REQ-OBS-005）。
 - `sources[].awaiting_plan` 由该消费组的资格查询提供：日报欠账（`briefs_backlog`）是第一个这样的来源，它计入待编排。尚未接入资格查询的消费组返回 `null`，前端显示为“未接入”，不得显示为 0。
 - `sources[].awaiting_session` 与 `sources[].blocked` 同理：该状态尚未由运行时产生时返回 `null`。`blocked` 当前只在 `content_work_items` 来源上可用，计入 `blocked_config` 与 `deferred_provider`；REQ-CONSUMER-005 落地后这两个状态只存在于迁移期历史行，新的阻塞来源（模型健康与工厂资格条件）随工厂主题接入。
 - `repo_release_backoff` 来源把退避窗内的仓库计为待派发：它们的刷新工作已知且在等待，而不是未接入。
+
+### `GET /api/admin/jobs/realtime`（Modify）
+
+- 新增查询参数 `consumer_group`，取值为消费组 key（`star` / `release` / `brief` / `polish` / `ops`）或 `all`；空值与 `all` 不筛选。
+- 该参数是队列视图分段下钻的契约：点击消费组的分段时，前端按该组 key 传参，列表只返回该组的任务类型；响应结构不变（`items` / `page` / `page_size` / `total`）。
+- 未知取值按“失败关闭”处理：返回空列表，而不是忽略筛选后返回全部任务。
 
 ### `GET /api/admin/jobs/llm/status`（Modify）
 
@@ -153,7 +158,7 @@
 
 - 新增会话表（会话 id、调度器给出的固定模型、状态、所属任务与工作项、起止时间），索引按 `(model, status)` 支持限流计数。
 - `llm_calls` 增加会话关联列；历史行为空的调用继续可读。
-- `content_work_items` 的既有重试列保留可读，但写入端停止写入；`deferred_provider` 与 `blocked_config` 只作为迁移期历史状态被读取。
+- `content_work_items` 的 `next_retry_at` / `retry_expires_at` 保留可读，但写入端停止写入；`retry_after_at` 继续作为手动重试的冷却门槛被写入；`deferred_provider` 与 `blocked_config` 只作为迁移期历史状态被读取。
 - 失败资格记录（最早可再编排时间与尝试次数）的存储与写入由任务工厂主题定义，不在本主题交付；本主题只要求它不以 `job_tasks` 自动重试行的形式出现。
 
 ## 观测呈现
@@ -169,15 +174,15 @@
 - VER-CONSUMER-ISOLATION：一条长任务（例如润色）执行期间，`sync.starred` 仍能被 claim 并完成；用固定夹具在同一进程内验证。
 - VER-CONSUMER-CONFIG：消费组的循环数不随任何设置变化；调大 `repo_release_worker_concurrency` 不会增加 claim 循环数，该旋钮仍只作用于 `sync.releases` 任务内部的 in-flight 请求上限。
 - VER-CONSUMER-NORETRY：任务失败后 `job_tasks` 不出现自动重试行；`available_at` 只表达延迟可运行。
-- VER-CONSUMER-NOWRITE：`content_work_items` 的写入端不再写 `next_retry_at` / `retry_expires_at` / `deferred_provider` / `blocked_config`，且读取端仍能读历史行。
+- VER-CONSUMER-NOWRITE：`content_work_items` 的写入端不再写 `next_retry_at` / `retry_expires_at` / `deferred_provider` / `blocked_config`，且读取端仍能读历史行；`retry_after_at` 仍被写入，不被一并停写。
 - VER-CONSUMER-COMPOSITE：`sync.all` 与 `sync.access_refresh` 保持单一任务类型并归入 `star` 组；`/api/me/resume` 与仪表盘同步入口语义不变。
 - VER-CONSUMER-ONDEMAND：用户按需润色请求与工厂派发的润色任务在同一消费组并发下执行，不存在第二条执行路径与第二套失败语义。
 - VER-CONSUMER-NAMING：代码与文档中不存在以 `lane` 命名的消费分组；阅读 lane 与 `AdminJobTaskLane` 的既有语义保持不变。
-- VER-SESSION-PIN：同一会话内的全部 `llm_calls` 具有相同模型；模型失败并进入冷却后，会话不切换到 fallback 模型。
-- VER-SESSION-LIMIT：并行会话数达到模型限额时，新任务进入 `awaiting_session`，且限额在启动多个实例时保持一致。
-- VER-OBS-OVERVIEW：`overview` 返回按消费组与来源分组的计数；来源查询失败时该来源标记为 `unavailable` 而不是 0。
+- VER-SESSION-PIN：同一会话内的全部 `llm_calls` 具有相同模型；模型失败并进入冷却后，会话不切换到 fallback 模型；每条 `llm_calls` 都能归因到所属会话与所属任务，未关联会话的历史行仍可读。
+- VER-SESSION-LIMIT：并行会话数达到模型限额时，新任务进入 `awaiting_session`，等待期间不计入“执行中”并释放执行并发名额，且限额在启动多个实例时保持一致。
+- VER-OBS-OVERVIEW：`overview` 返回按消费组与来源分组的计数，每个消费组的 `failed_24h` 与该组的失败任务数一致，顶层 `queued` / `running` 仍按全链路口径返回；来源查询失败时该来源标记为 `unavailable` 而不是 0。
 - VER-OBS-SEGMENTS：顶部渲染五段队列深度与全局合计；缺省分段不显示为 0。
-- VER-OBS-DRILLDOWN：点击任一分段后列表筛选与分段口径一致。
+- VER-OBS-DRILLDOWN：点击任一分段后，列表以该消费组 key 作为 `consumer_group` 参数请求，返回的筛选口径与分段一致；未知消费组 key 返回空列表。
 - VER-OBS-NO-LEGACY-KPI：任务中心顶部不再渲染原三张 KPI 卡，相关端到端断言同步更新。
 - VER-OBS-BRIEF-VISIBLE：日报在队列视图中始终可见；已到期但仍无可见当日日报的用户计入待编排，而已生成但被仪表盘可见性规则隐藏的历史行不得计入。
 - VER-OBS-BRIEF-DUE：本地生成时间尚未到达的用户不计入日报待编排。

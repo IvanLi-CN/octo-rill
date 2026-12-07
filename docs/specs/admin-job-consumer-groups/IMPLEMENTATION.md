@@ -3,7 +3,7 @@
 ## 当前状态
 
 - Lifecycle: active
-- Implementation: 进行中；消费组划分、`overview` 队列深度与前端队列视图已落地于 PR #470（草稿，head `f80e15b2`）；会话实体与限流（M4）、`awaiting_session`（M5）未开始，资格记录与工厂重编排由后续主题承接。
+- Implementation: 进行中；消费组划分、`overview` 队列深度与前端队列视图已落地于 PR #470（草稿，head `e04e56d7`）；会话实体与限流（M4）、`awaiting_session`（M5）未开始，资格记录与工厂重编排由后续主题承接。
 - Created: 2026-12-07
 - Last: 2026-12-07
 - Summary: M1/M2/M6/M7 已实现，M8 部分完成（Storybook story、demo fixtures、端到端用例；视觉证据与 Storybook 交互套件执行受阻）；M3/M4/M5 未开始。
@@ -25,7 +25,7 @@
 ## 验证结果
 
 - `cargo clippy --all-targets`：无警告。
-- `cargo test --bin octo-rill -- admin_job_groups:: postgres_worker:: postgres_admin_jobs::`：`34 passed; 0 failed`（PR #470 head `f80e15b2`）。
+- `cargo test --bin octo-rill -- admin_job_groups:: postgres_worker:: postgres_admin_jobs::`：`34 passed; 0 failed`（PR #470 head `e04e56d7`；同一总数，但 `every_consumer_group_runs_one_loop_with_a_non_empty_claim_list` 已取代旧的循环数用例）。
 - `cd web && bun run lint`：exit 0（仅既有存量警告）；`bunx tsc -b`：通过；`bun run storybook:build`：成功。
 - `python3 bin/spec_contract_check.py --path docs/specs/admin-job-consumer-groups/SPEC.md`：`requirements=19 verifications=17`。
 - `bash ./scripts/check-spec-lifecycle.sh`：`spec-lifecycle: ok`。
@@ -39,3 +39,4 @@
 - 2026-12-07：M1/M2/M6 落地于 PR #470（草稿）；待办总数与遗留类型不计入分组深度，因为它们不属于任何消费组。
 - 2026-12-07：按两位 reviewer 的结论修订契约——日报欠账改为由资格查询提供并计入待编排、`task_group` 取值补全入队方式别名、逐组写明循环数来源、来源 key 固定为上表六个字符串、补齐三项验收、`brief.daily_slot` 的执行事实更正、`llm/status` 纳入范围。
 - 2026-12-07：复审发现 `release` 组把 `repo_release_worker_concurrency` 当循环数用会把该旋钮原本的 in-flight 预算乘成 N²；改为每组恰好一条循环，队列视图不再携带 `concurrency` 字段（实现侧同步于 PR #470 `e04e56d7`）。
+- 2026-12-07：第三轮复审把契约对齐到 `e04e56d7`——消费组定义去掉组级并发额度、`consumer_group` 下钻参数写入接口契约、`retry_after_at` 明确仍作为手动重试冷却门槛写入、补齐四条 MUST 的验收覆盖，交付记录里的实现 head 与证据从 `f80e15b2` 改为 `e04e56d7`。
