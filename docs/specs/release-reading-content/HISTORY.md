@@ -14,7 +14,7 @@
 
 ## Related Changes
 
-- 阅读输出写入放宽了不影响读者的差异：`reading.version` 按 tag 自身可派生的形式比对（原 tag、去掉一个前导 `v`、最后一个 `/` 或 `@` 分段、仓库或 npm scope 前缀之后的版本尾部、去掉 build 元数据、`x.y.0` 纯发布号的 `major.minor`）并保存 tag 原文，同号但不同标签的预发布、日期片段、多出的分段与省略的词后缀记为 `output_contract_invalid`；`machine_materials` 由服务端从冻结证据派生，模型副本只保留 JSON 形状要求；仅版本号的标题按缺省发布。
+- 阅读输出写入放宽了不影响读者的差异：`reading.version` 按 tag 自身可派生的形式比对（原 tag、去掉一个前导 `v`、最后一个 `/` 或 `@` 分段、仓库或 npm scope 前缀之后的版本尾部、去掉 build 元数据、`x.y.0` 纯发布号的 `major.minor`）并保存 tag 原文，同号但不同标签的预发布、大小写差异（除开头一个 `v` 外不归一化）、日期片段、多出的分段与省略的词后缀记为 `output_contract_invalid`；`machine_materials` 由服务端从冻结证据派生，模型副本只保留 JSON 形状要求；仅版本号的标题按缺省发布。
 
 ## References
 

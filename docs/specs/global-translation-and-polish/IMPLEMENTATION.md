@@ -212,16 +212,19 @@ truncation rather than an empty answer: the worker spends its single
 at the budget. A recovery call that fails any other way is classified like a
 primary failure — including a route-exhaustion `configuration` verdict with no
 disposition after a provider answer, which becomes `output_contract_invalid`.
-Only a call that produced the published output is linked into the attempt's
-call relation; a failed call stays in the call audit with its class and
-`finish_reason`. Release reading accepts `reading.version` only when it names
+The attempt's call relation holds the calls whose provider response carried
+content — including a provider-success call recorded when the attempt itself
+failed the output contract — while a call that failed at the provider level
+stays only in the call audit with its class and `finish_reason`. Release
+reading accepts `reading.version` only when it names
 the same Release as the source tag: the report is compared against the forms
 the tag itself can take (the whole tag, one dropped leading `v`, the last `/`
 or `@` segment, the version tail after a repository or npm-scope prefix, the
 tag without build metadata, and the `major.minor` form of a plain `x.y.0`
-release), and the tag is stored verbatim. A sibling prerelease label, a build
-number, a date, an extra segment or a dropped word suffix is a different
-Release, so such a report fails the contract as `output_contract_invalid`,
+release), and the tag is stored verbatim. A sibling prerelease label, a case
+difference, a build number, a date, an extra segment or a dropped word suffix
+is a different Release, so such a report fails the contract as
+`output_contract_invalid`,
 which retries once and then fails terminally. It ignores the model's
 `machine_materials` because the server derives them from frozen evidence, and
 treats a version-only `reading.title` as absent. A
@@ -232,15 +235,18 @@ ladder instead of parking; the sweep's matching arm drains rows an earlier
 version already persisted as `blocked_config`, and never releases a row whose
 blocking attempt recorded a credential or quota disposition.
 
-A budget truncation is not recorded as a model health failure: the same model
-answers at the recovery budget, and a cooldown written by the failed walk would
-filter every model it just tried out of the recovery call. A failure that
-carries no `finish_reason=length` keeps the existing model-health accounting.
+A budget truncation is not recorded as a model health failure: the attempt
+retries at the recovery budget against the same route (the content worker pins
+the truncating model, the polish worker re-walks the live route), and a cooldown
+written by the failed walk would gate the models it just tried out of that
+recovery. A failure that carries no `finish_reason=length` keeps the existing
+model-health accounting.
 
 When output validation fails, the worker keeps the attempt's frozen route
 snapshot and calls at most two additional currently ready models that have not
 yet produced output for this attempt. Each fallback call uses the provider
-admission guard and is linked to the same attempt; the first valid output
+admission guard and stays in the same attempt's audit; a fallback whose provider
+response carried content is linked to the attempt, and the first valid output
 publishes normally. If the primary call and both contract fallbacks fail
 `output_contract_invalid`, or no untried ready model remains, the attempt fails.
 The work item is retried at most once after the initial attempt; a second

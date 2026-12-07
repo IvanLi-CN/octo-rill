@@ -850,10 +850,14 @@ async fn execute(pool: &PgPool, http: &Client, ai_config: &AiConfig, claim: &Cla
                     // A recovery that answers with no content settles the
                     // truncation verdict itself, exactly like the empty-primary
                     // arm above; any other failure keeps its own classification.
+                    //
+                    // The primary's provider answer is already recorded in
+                    // `completions` above, so a route-exhaustion verdict on this
+                    // recovery is an output-contract failure, never a park.
                     let outcome = if failure.is_length_truncated() {
                         truncated_outcome()
                     } else {
-                        provider_failure_outcome(&failure, !completions.is_empty())
+                        provider_failure_outcome(&failure, true)
                     };
                     return publish_failure(pool, claim, outcome, &completions).await;
                 }
@@ -2354,6 +2358,14 @@ mod tests {
                             && payload["max_tokens"]
                                 .as_u64()
                                 .is_some_and(|limit| limit >= 6000);
+                        // The success-path recovery meets a route-exhaustion
+                        // verdict: a 4xx with no credential or quota disposition,
+                        // so only the provider-answered classification decides the
+                        // outcome.
+                        let reject_recovery = user.contains("reject recovery")
+                            && payload["max_tokens"]
+                                .as_u64()
+                                .is_some_and(|limit| limit >= 6000);
                         let index = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         let finish_reason =
                             if truncate || empty_truncate || always_empty || empty_on_recovery {
@@ -2384,15 +2396,24 @@ mod tests {
                             "{\"title_zh\":\"é¡¹ç›® v1 å‘å¸ƒ\",\"summary_md\":\"- æ–°å¢žäº†å¹¶å‘Œå¤„ç†\"}"
                                 .to_owned()
                         };
-                        Json(json!({
-                            "id": format!("provider-call-{index}"),
-                            "model": model,
-                            "choices": [{
-                                "message": {"content": content},
-                                "finish_reason": finish_reason
-                            }],
-                            "usage": {"prompt_tokens": 11, "completion_tokens": 5, "total_tokens": 16}
-                        }))
+                        if reject_recovery {
+                            return (
+                                axum::http::StatusCode::BAD_REQUEST,
+                                Json(json!({"error": {"message": "upstream rejected"}})),
+                            );
+                        }
+                        (
+                            axum::http::StatusCode::OK,
+                            Json(json!({
+                                "id": format!("provider-call-{index}"),
+                                "model": model,
+                                "choices": [{
+                                    "message": {"content": content},
+                                    "finish_reason": finish_reason
+                                }],
+                                "usage": {"prompt_tokens": 11, "completion_tokens": 5, "total_tokens": 16}
+                            })),
+                        )
                     }
                 }
             }),
@@ -2800,6 +2821,48 @@ mod tests {
                 recovery_state.1.as_deref(),
                 Some("output_truncated"),
                 "a recovery that truncates reports truncation, not an empty answer"
+            );
+            // A success-path recovery that meets a route-exhaustion verdict: the
+            // primary already answered the provider, so the block is an output
+            // contract failure and the work item keeps its retry ladder instead of
+            // parking as `blocked_config`.
+            let rejected_recovery = serde_json::to_string(&json!({
+                "source_blocks": [
+                    {"slot": "metadata", "text": "acme/demo\nv1"},
+                    {"slot": "title", "text": "v1"},
+                    {"slot": "body_markdown", "text": "Release notes body truncate once reject recovery"}
+                ],
+                "target_slots": ["title_zh", "summary_md"]
+            }))?;
+            sqlx::query(
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, cache_hit, token_estimate, attempt_count, evidence_status, created_at, updated_at) VALUES ('recovery-reject-work', 'release', '50', 'polishing', 'smart', 'zh-CN', 'recovery-reject', $1, 'postgres-default', $2, 'fingerprint', 'queued', 0, DEFAULT, 0, 0, 'not_required', now(), now())",
+            )
+            .bind(GLOBAL_PROTOCOL_VERSION)
+            .bind(&rejected_recovery)
+            .execute(&pool)
+            .await?;
+            let reject_work = claim_next(&pool, "m1")
+                .await?
+                .expect("recovery-reject work is claimable");
+            execute(&pool, &http, &ai, &reject_work).await?;
+            let reject_state: (String, Option<String>) = sqlx::query_as(
+                "SELECT status, failure_class FROM public.content_work_items WHERE id = 'recovery-reject-work'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                reject_state.0, "queued",
+                "a route-exhaustion verdict after a provider answer is not a configuration block"
+            );
+            assert_eq!(reject_state.1.as_deref(), Some("output_contract_invalid"));
+            let reject_links: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.content_attempt_llm_calls call JOIN public.content_attempt_events event ON event.id = call.attempt_event_id WHERE event.work_item_id = 'recovery-reject-work'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                reject_links, 1,
+                "the primary that answered is linked, so a parked row stays releasable"
             );
             Ok::<_, anyhow::Error>(())
         }

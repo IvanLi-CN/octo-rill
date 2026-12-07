@@ -263,11 +263,16 @@ fn release_reading_text_is_low_value(text: &str) -> bool {
         )
 }
 
-/// A version string as the comparison sees it: trimmed, case-folded, and with one
-/// leading `v` removed.
+/// A version string as the comparison sees it: trimmed, with one leading `v` or
+/// `V` removed. Case stays significant, so `2.0.0-RC.1` and `2.0.0-rc.1` are
+/// different versions.
 fn release_version_key(raw: &str) -> String {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    trimmed.strip_prefix('v').unwrap_or(&trimmed).to_owned()
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
+        .to_owned()
 }
 
 /// Every version form the tag itself can name, each already reduced to a key.
@@ -292,36 +297,40 @@ fn release_version_forms(tag: &str) -> Vec<String> {
     for candidate in &candidates {
         // The tag itself, and the version-bearing tail that follows repository,
         // scope or path decoration (`chrome-devtools-mcp-v1.0.0` → `1.0.0`,
-        // `Android-Dex-v.0.3` → `0.3`).
-        let push = |forms: &mut Vec<String>, raw: &str| {
-            let key = release_version_key(raw);
-            if !key.is_empty() && !forms.contains(&key) {
-                forms.push(key);
-            }
-        };
-        push(&mut forms, candidate);
+        // `Android-Dex-v.0.3` → `0.3`). Each one carries the semver-derived
+        // forms, so a prefixed tag keeps the build-dropped form of its tail.
+        let mut versions = vec![candidate.to_owned()];
         if let Some(start) = candidate.find(|character: char| character.is_ascii_digit()) {
-            push(&mut forms, &candidate[start..]);
+            versions.push(candidate[start..].to_owned());
         }
-        let key = release_version_key(candidate);
-        if let Ok(parsed) = semver::Version::parse(&key) {
-            // Build metadata never changes a version's precedence.
-            if !parsed.build.is_empty() {
-                let prerelease = if parsed.pre.is_empty() {
-                    String::new()
-                } else {
-                    format!("-{}", parsed.pre)
-                };
-                push(
-                    &mut forms,
-                    &format!(
-                        "{}.{}.{}{}",
-                        parsed.major, parsed.minor, parsed.patch, prerelease
-                    ),
-                );
-            }
-            if parsed.pre.is_empty() && parsed.build.is_empty() && parsed.patch == 0 {
-                push(&mut forms, &format!("{}.{}", parsed.major, parsed.minor));
+        for version in &versions {
+            let push = |forms: &mut Vec<String>, raw: &str| {
+                let key = release_version_key(raw);
+                if !key.is_empty() && !forms.contains(&key) {
+                    forms.push(key);
+                }
+            };
+            push(&mut forms, version);
+            let key = release_version_key(version);
+            if let Ok(parsed) = semver::Version::parse(&key) {
+                // Build metadata never changes a version's precedence.
+                if !parsed.build.is_empty() {
+                    let prerelease = if parsed.pre.is_empty() {
+                        String::new()
+                    } else {
+                        format!("-{}", parsed.pre)
+                    };
+                    push(
+                        &mut forms,
+                        &format!(
+                            "{}.{}.{}{}",
+                            parsed.major, parsed.minor, parsed.patch, prerelease
+                        ),
+                    );
+                }
+                if parsed.pre.is_empty() && parsed.build.is_empty() && parsed.patch == 0 {
+                    push(&mut forms, &format!("{}.{}", parsed.major, parsed.minor));
+                }
             }
         }
     }

@@ -607,7 +607,7 @@ async fn run_polish(
         Err(failure) if failure.is_length_truncated() => {
             audit
                 .complete(
-                    "primary",
+                    "length_recovery",
                     SMART_POLISH_SYSTEM,
                     &prompt,
                     POLISH_LENGTH_RECOVERY_MAX_TOKENS,
@@ -1503,7 +1503,7 @@ async fn link_attempt_call(
     ordinal: i64,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO public.translation_attempt_llm_calls (id, work_item_id, attempt_no, llm_call_id, stage, ordinal, relation_role, evidence_availability, created_at) VALUES ($1, $2, $3, $4, $5, $6, 'primary', 'available', $7) ON CONFLICT DO NOTHING",
+        "INSERT INTO public.translation_attempt_llm_calls (id, work_item_id, attempt_no, llm_call_id, stage, ordinal, relation_role, evidence_availability, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, 'available', $8) ON CONFLICT DO NOTHING",
     )
     .bind(local_id::generate_local_id())
     .bind(work_item_id)
@@ -1511,10 +1511,24 @@ async fn link_attempt_call(
     .bind(call_id)
     .bind(stage)
     .bind(ordinal)
+    .bind(call_relation_role(stage))
     .bind(Utc::now())
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// The relation role the attempt audit records for one call of this path.
+///
+/// The polish worker labels its truncation recovery by stage, so the recovery
+/// keeps the audit vocabulary the content path already uses instead of passing
+/// as the attempt's primary call.
+fn call_relation_role(stage: &str) -> &'static str {
+    if stage == "length_recovery" {
+        "length_recovery"
+    } else {
+        "primary"
+    }
 }
 
 /// One logical provider completion with its persisted audit identity.
@@ -2842,6 +2856,16 @@ mod tests {
                 ordinals,
                 vec![0, 1],
                 "the recovery continues this attempt's ordinal sequence"
+            );
+            let roles: Vec<String> = sqlx::query_scalar(
+                "SELECT relation_role FROM public.translation_attempt_llm_calls ORDER BY ordinal",
+            )
+            .fetch_all(&pool)
+            .await?;
+            assert_eq!(
+                roles,
+                vec!["primary".to_owned(), "length_recovery".to_owned()],
+                "the recovery keeps the audit vocabulary the content path uses"
             );
             let health: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM public.llm_model_health")
                 .fetch_one(&pool)

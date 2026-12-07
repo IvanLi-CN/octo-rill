@@ -9670,6 +9670,12 @@ mod tests {
             ("chrome-devtools-mcp-v1.0.0", "1.0.0"),
             ("stagehand-server-v3/v3.6.8", "v3.6.8"),
             ("v1.2.0", "1.2"),
+            // The version-bearing tail of a prefixed tag carries its own build
+            // and `x.y.0` forms.
+            ("chrome-devtools-mcp-v1.2.3+build.4", "1.2.3"),
+            ("chrome-devtools-mcp-v1.2.3-rc.1+build.2", "1.2.3-rc.1"),
+            ("chrome-devtools-mcp-v1.0.0", "1.0"),
+            ("stagehand-server-v3/v1.0.0", "1.0"),
             ("v1.2.0-beta2", "1.2.0-beta2"),
             ("v1.2.3-rc.1", "1.2.3-rc.1"),
             ("1.2.3-rc.1+build.2", "1.2.3-rc.1"),
@@ -9712,6 +9718,12 @@ mod tests {
             // A date- or word-suffixed tag is its own Release: dropping the
             // suffix is a different string, and failing the attempt is the safe
             // direction when the alternative is publishing another version.
+            // Only one leading `v` is dropped: case and the rest of the string
+            // stay significant, so a case-differing sibling label is another
+            // Release.
+            ("v2.0.0-RC.1", "2.0.0-rc.1"),
+            ("Sing-Box", "sing-box"),
+            ("chrome-devtools-mcp-v1.2.3+build.4", "1.2.4"),
             ("1.2.3-2024.10.01", "1.2.3"),
             ("release-2024-1.2.3", "1.2.3"),
             ("release-1.4.0-tag", "release-1.4.0"),

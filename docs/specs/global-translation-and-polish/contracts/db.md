@@ -34,7 +34,7 @@ The model-independent result projection has the same complete identity, includin
 | `content_current_result_projections` | scheduler | one validated current payload per registry identity, optional source-projection provenance and active work item |
 | `content_request_links` | API adapter | requester/system producer, authorization snapshot, request source, delivery mode, global work item and returned response fact |
 | `content_attempt_events` | scheduler | append-only attempt number, trigger, nullable safe attempt-start configuration/route snapshots and fingerprint, state transition, safe error, retry disposition and timing |
-| `content_attempt_llm_calls` | scheduler | attempt-to-call relation for the calls that produced the attempt's published output, call identifier and safe metrics |
+| `content_attempt_llm_calls` | scheduler | attempt-to-call relation for the attempt's provider-successful calls (a failed call stays in the call audit), call identifier and safe metrics |
 | `content_work_admission_events` | scheduler | append-only admission/no-op/rejection/supersession facts, source revision, producer/requester and reason; admission facts expire after seven days |
 | `content_attempt_provider_admissions` | scheduler | exact provider-admission linearization facts for each primary or bounded recovery call |
 | `content_legacy_observations` | migration/read model | old table, old primary key, canonical resource facts where known, classification and immutable observation basis |
