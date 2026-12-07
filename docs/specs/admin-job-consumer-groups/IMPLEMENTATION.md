@@ -3,7 +3,7 @@
 ## 当前状态
 
 - Lifecycle: active
-- Implementation: 进行中；消费组划分、`overview` 队列深度、前端队列视图、会话实体与模型限流（M4）、`awaiting_session`（M5）已落地于 PR #470（草稿，head `2efeea3f`）；视觉证据（M8）未产出，资格记录与工厂重编排由后续主题承接。
+- Implementation: 进行中；消费组划分、`overview` 队列深度、前端队列视图、会话实体与模型限流（M4）、`awaiting_session`（M5）已落地于 PR #470（草稿，head `ff1424fd`）；视觉证据（M8）未产出，资格记录与工厂重编排由后续主题承接。
 - Created: 2026-12-07
 - Last: 2026-12-07
 - Summary: M1/M2/M4/M5/M6/M7 已实现，M8 部分完成（Storybook story、demo fixtures、端到端用例；视觉证据与 Storybook 交互套件执行受阻）；M3 移至任务工厂主题。
@@ -26,12 +26,13 @@
 
 - `cargo fmt --all --check`：无差异；`cargo clippy --all-targets --all-features`：无警告。
 - `cargo test --locked --all-features --bin octo-rill`：`1309 passed; 0 failed`（含本主题新增的会话单测）。
-- `cargo test --locked --all-features --bin octo-rill -- --ignored`（本机一次性 PostgreSQL 18.7 集群，head `2efeea3f`）：`31 passed; 0 failed`；其中会话授予/并发上限/遗弃回收/health fail closed 5 项、重写后的 `postgres_translate_complete_pins_the_session_model_and_audits_calls`、以及补过夹具的两个内容用例全部通过。
-- `cd web && bun run lint`：exit 0（仅既有存量警告）；`bunx tsc -b`：通过；`bun run storybook:build`：成功。
+- `cargo test --locked --all-features --bin octo-rill -- --ignored`（本机一次性 PostgreSQL 18.7 集群）：`31 passed; 0 failed`；其中会话授予/并发上限/遗弃回收/health fail closed 5 项、重写后的 `postgres_translate_complete_pins_the_session_model_and_audits_calls`、以及补过夹具的两个内容用例全部通过。
+- `cd web && bun run lint`：exit 0；`bunx tsc -b`：通过；`bun run storybook:build`：成功；完整 Playwright 套件：`314 passed`（另 1 项单独复跑通过、8 项 flaky、7 项 skipped）。
 - `python3 bin/spec_contract_check.py --path docs/specs/admin-job-consumer-groups/SPEC.md`：`requirements=19 verifications=17`。
 - `bash ./scripts/check-spec-lifecycle.sh`：`spec-lifecycle: ok`。
-- 未执行：`postgres-tests` 工作流（本机集群已覆盖同一批 `--ignored` 用例，工作流会在 PR 上再跑一遍）；`bun run test:storybook` 在本机对每个带标签的 story 文件都报 `No test suite found`（含 13 个与本次改动无关的既有文件），原因未定位。
-- 视觉证据：未产出；本机无可用浏览器采集通道。
+- CI（`workflow_dispatch`，head `ff1424fd`）：`postgres-tests.yml` 的 `PostgreSQL 18 Tests` success（含 seed 套件）；`ci.yml` 的 `Frontend E2E` success、`Backend Tests` success、两个 `Worktree Bootstrap Smoke` success；仅 `Lint & Checks` 失败于**仓库设置漂移**（`main` 分支保护缺 `Review Policy Gate`、`strict_required_status_checks_policy=false`），与代码无关，未自行修改分支保护。
+- `bun run test:storybook` 在本机对每个带标签的 story 文件都报 `No test suite found`（含 13 个与本次改动无关的既有文件），原因未定位。
+- 视觉证据：未产出。阻塞项有两处：`snapshot_local_image.ts` 在本机未安装（`~/.agents/skills/ui-visual-evidence/scripts` 只有 `trim_whitespace.ts` 与 `compare_visual_evidence.ts`），无法产出 `视觉证据` 合同要求的绝对 `snapshot_path`；且 `JobQueueOverview.stories.tsx` 尚未声明 `data-visual-evidence-surface` / `data-visual-evidence-target`，组件证据需先由 `$storybook-stories` 补齐该表面契约。浏览器采集通道本身可用（`ego-browser` 与 Playwright Chromium 均已安装），先前“无可用浏览器采集通道”的记录不准确。
 
 ## 变更记录
 
@@ -43,3 +44,4 @@
 - 2026-12-07：第三轮复审把契约对齐到 `e04e56d7`——消费组定义去掉组级并发额度、`consumer_group` 下钻参数写入接口契约、`retry_after_at` 明确仍作为手动重试冷却门槛写入、补齐四条 MUST 的验收覆盖，交付记录里的实现 head 与证据从 `f80e15b2` 改为 `e04e56d7`。
 - 2026-12-07：实现 M4/M5 前发现两处契约空白并补齐：等待会话的可见性必须在内容工作项一侧也有落点（否则回填路径的等待不可见），且 `next_retry_at` 继续作为“最早可领取”门控；M3 的停写移到任务工厂主题。
 - 2026-12-07：M4/M5 落地于 PR #470（head `2efeea3f`）——新增 `llm_sessions` 并在会话内固定模型，两个执行路径都在会话内运行、按模型计数限流，`awaiting_session` 两侧可见且可回收；同时把 `postgresql-runtime` REQ-PGR-010 的“调用内候选切换与 8 次上限”改写为会话语义，该主题取代其相应条款。
+- 2026-12-07：修正两处端到端失败（均为队列视图遗留，非会话语义引入）：下钻筛选原先存在组件本地 state，而本页导航会经 pending 组件重挂载，状态随之丢失——改为 `RealtimeRouteFilters` 路由状态（`rt_status` / `consumer_group`），下钻、状态下拉与清除 chip 共用；另一处把“无『等待』徽标”断言限定到 badge 容器，避开队列视图的“最老等待”文案（head `ff1424fd`）。
