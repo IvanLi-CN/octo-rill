@@ -762,7 +762,6 @@ async function installAdminJobsMocks(
 					{
 						key: "star",
 						label: "星标与账号采集",
-						concurrency: 1,
 						oldest_wait_seconds: 20,
 						failed_24h: 0,
 						sources: [
@@ -780,7 +779,6 @@ async function installAdminJobsMocks(
 					{
 						key: "polish",
 						label: "润色",
-						concurrency: 1,
 						oldest_wait_seconds: 90,
 						failed_24h: 1,
 						sources: [

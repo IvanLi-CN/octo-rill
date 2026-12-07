@@ -1819,7 +1819,6 @@ function buildAdminJobs(): DemoJobsModel {
 				{
 					key: "star",
 					label: "星标与账号采集",
-					concurrency: 1,
 					oldest_wait_seconds: 12,
 					failed_24h: 0,
 					sources: [
@@ -1837,7 +1836,6 @@ function buildAdminJobs(): DemoJobsModel {
 				{
 					key: "polish",
 					label: "润色",
-					concurrency: 1,
 					oldest_wait_seconds: 96,
 					failed_24h: 1,
 					sources: [

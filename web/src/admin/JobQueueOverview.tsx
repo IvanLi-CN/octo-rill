@@ -239,10 +239,6 @@ export function JobQueueOverview({
 								<span className="truncate text-sm font-medium">
 									{queue.label}
 								</span>
-								<span className="text-muted-foreground shrink-0 text-xs">
-									并发{" "}
-									{queue.concurrency === null ? "—" : String(queue.concurrency)}
-								</span>
 								{folded.unavailableSources > 0 ? (
 									<Badge
 										variant="outline"

@@ -797,7 +797,6 @@ export type AdminJobsQueueSource = {
 export type AdminJobsQueueView = {
 	key: string;
 	label: string;
-	concurrency: number | null;
 	oldest_wait_seconds: number | null;
 	failed_24h: number;
 	sources: AdminJobsQueueSource[];

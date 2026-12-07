@@ -8,7 +8,6 @@ const queues: AdminJobsQueueView[] = [
 	{
 		key: "star",
 		label: "星标与账号采集",
-		concurrency: 1,
 		oldest_wait_seconds: 24,
 		failed_24h: 0,
 		sources: [
@@ -35,7 +34,6 @@ const queues: AdminJobsQueueView[] = [
 	{
 		key: "release",
 		label: "Release 同步与仓库刷新",
-		concurrency: 4,
 		oldest_wait_seconds: 320,
 		failed_24h: 1,
 		sources: [
@@ -71,7 +69,6 @@ const queues: AdminJobsQueueView[] = [
 	{
 		key: "brief",
 		label: "日报",
-		concurrency: 1,
 		oldest_wait_seconds: 95,
 		failed_24h: 2,
 		sources: [
@@ -98,7 +95,6 @@ const queues: AdminJobsQueueView[] = [
 	{
 		key: "polish",
 		label: "润色",
-		concurrency: 5,
 		oldest_wait_seconds: 640,
 		failed_24h: 3,
 		sources: [
@@ -125,7 +121,6 @@ const queues: AdminJobsQueueView[] = [
 	{
 		key: "ops",
 		label: "运维",
-		concurrency: 1,
 		oldest_wait_seconds: 0,
 		failed_24h: 0,
 		sources: [
@@ -146,7 +141,6 @@ const awaitingProducerQueues: AdminJobsQueueView[] = [
 	{
 		key: "polish",
 		label: "润色",
-		concurrency: null,
 		oldest_wait_seconds: null,
 		failed_24h: 0,
 		sources: [
@@ -164,7 +158,6 @@ const awaitingProducerQueues: AdminJobsQueueView[] = [
 	{
 		key: "release",
 		label: "Release 同步与仓库刷新",
-		concurrency: 4,
 		oldest_wait_seconds: 30,
 		failed_24h: 0,
 		sources: [
@@ -230,7 +223,6 @@ export const AwaitingProducerStates: Story = {
 		// No producer reports these yet: they must be absent rather than zero.
 		expect(canvas.queryByRole("button", { name: /待编排/ })).toBeNull();
 		expect(canvas.queryByRole("button", { name: /等待会话/ })).toBeNull();
-		expect(canvas.getByText("并发 —")).toBeVisible();
 		await expect(canvas.getByText("1 个来源不可用")).toBeVisible();
 	},
 };

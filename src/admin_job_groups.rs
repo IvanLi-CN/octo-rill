@@ -317,24 +317,17 @@ pub(crate) const ADMIN_JOB_TASK_GROUPS: &[AdminJobTaskGroup] = &[
 /// This is deliberately not a `lane`: `lane` already names the reading mode in
 /// the product and [`AdminJobTaskLane`] names how a type enters the queue. A
 /// consumer group answers a different question — which types share one claim
-/// loop and one concurrency budget.
+/// loop.
+///
+/// Exactly one loop per group, always. A group's throughput comes from how fast
+/// its executor finishes a task, never from loop count: `sync.releases` already
+/// bounds its own in-flight requests with `repo_release_worker_concurrency`, so
+/// extra loops would multiply that budget instead of sharing it.
 #[derive(Debug)]
 pub(crate) struct AdminJobConsumerGroup {
     pub(crate) key: &'static str,
     pub(crate) label: &'static str,
     pub(crate) task_types: &'static [&'static str],
-    /// Where this group's concurrent claim loop count comes from.
-    pub(crate) concurrency: AdminJobConsumerConcurrency,
-}
-
-/// Runtime setting that bounds one consumer group's concurrent claim loops.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AdminJobConsumerConcurrency {
-    /// `admin_runtime_settings.repo_release_worker_concurrency`.
-    RepoReleaseWorkerConcurrency,
-    /// A single loop: provider-bound work is bounded by the LLM session
-    /// limiter, not by the number of job claim loops.
-    Single,
 }
 
 /// Group -> label -> task types for the current PostgreSQL runtime.
@@ -352,7 +345,6 @@ pub(crate) const ADMIN_JOB_CONSUMER_GROUPS: &[AdminJobConsumerGroup] = &[
             jobs::TASK_SYNC_ALL,
             jobs::TASK_SYNC_ACCESS_REFRESH,
         ],
-        concurrency: AdminJobConsumerConcurrency::Single,
     },
     AdminJobConsumerGroup {
         key: "release",
@@ -361,13 +353,11 @@ pub(crate) const ADMIN_JOB_CONSUMER_GROUPS: &[AdminJobConsumerGroup] = &[
             crate::postgres_tasks::TASK_SYNC_RELEASES,
             TASK_SYNC_REPO_RELEASE,
         ],
-        concurrency: AdminJobConsumerConcurrency::RepoReleaseWorkerConcurrency,
     },
     AdminJobConsumerGroup {
         key: "brief",
         label: "日报",
         task_types: &[jobs::TASK_BRIEF_DAILY_SLOT, jobs::TASK_BRIEF_GENERATE],
-        concurrency: AdminJobConsumerConcurrency::Single,
     },
     AdminJobConsumerGroup {
         key: "polish",
@@ -376,7 +366,6 @@ pub(crate) const ADMIN_JOB_CONSUMER_GROUPS: &[AdminJobConsumerGroup] = &[
             TASK_TRANSLATION_GENERATE,
             crate::postgres_tasks::TASK_POLISH_BACKFILL,
         ],
-        concurrency: AdminJobConsumerConcurrency::Single,
     },
     AdminJobConsumerGroup {
         key: "ops",
@@ -387,9 +376,18 @@ pub(crate) const ADMIN_JOB_CONSUMER_GROUPS: &[AdminJobConsumerGroup] = &[
             jobs::TASK_RETRY_RECENT_FAILURES,
             jobs::TASK_RELEASE_READING_BACKFILL,
         ],
-        concurrency: AdminJobConsumerConcurrency::Single,
     },
 ];
+
+/// What the worker has to spawn: one claim loop per group, with its allow-list.
+///
+/// Keeping the plan in the declaration's file means a new group cannot be
+/// declared without a loop, and no loop can exist without a declaration.
+pub(crate) fn consumer_group_loop_plan() -> Vec<(&'static str, Vec<String>)> {
+    consumer_groups()
+        .map(|group| (group.key, consumer_group_claim_types(group.key)))
+        .collect()
+}
 
 pub(crate) fn consumer_groups() -> impl Iterator<Item = &'static AdminJobConsumerGroup> {
     ADMIN_JOB_CONSUMER_GROUPS.iter()
@@ -789,11 +787,19 @@ mod tests {
         assert_eq!(group_of(jobs::TASK_RELEASE_READING_BACKFILL), Some("ops"));
         assert_eq!(group_of("unknown.task.type"), None);
 
-        assert_eq!(
-            find_consumer_group("release").map(|group| group.concurrency),
-            Some(AdminJobConsumerConcurrency::RepoReleaseWorkerConcurrency)
-        );
         assert_eq!(consumer_group_claim_types("polish").len(), 2);
         assert!(consumer_group_claim_types("unknown").is_empty());
+    }
+
+    #[test]
+    fn every_consumer_group_runs_one_loop_with_a_non_empty_claim_list() {
+        let plan = consumer_group_loop_plan();
+        assert_eq!(plan.len(), consumer_groups().count());
+        for (key, claim_types) in &plan {
+            assert!(!claim_types.is_empty(), "group {key} claims nothing");
+            assert_eq!(*claim_types, consumer_group_claim_types(key));
+        }
+        let keys = plan.iter().map(|(key, _)| *key).collect::<Vec<_>>();
+        assert_eq!(keys, vec!["star", "release", "brief", "polish", "ops"]);
     }
 }

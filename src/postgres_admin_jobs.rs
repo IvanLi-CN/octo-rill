@@ -190,8 +190,6 @@ impl AdminJobQueueSource {
 struct AdminJobQueueView {
     key: &'static str,
     label: &'static str,
-    /// `None` when the persisted setting could not be read.
-    concurrency: Option<usize>,
     oldest_wait_seconds: Option<i64>,
     failed_24h: i64,
     sources: Vec<AdminJobQueueSource>,
@@ -294,7 +292,6 @@ async fn collect_queue_view(
         views.push(AdminJobQueueView {
             key: group.key,
             label: group.label,
-            concurrency: crate::postgres_worker::desired_loop_count(pool, group).await,
             oldest_wait_seconds: counts
                 .oldest_queued
                 .map(|oldest| (now - oldest).num_seconds().max(0)),
