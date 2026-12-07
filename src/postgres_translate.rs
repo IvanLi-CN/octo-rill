@@ -473,6 +473,7 @@ pub(crate) async fn translate_work_item_for_task(
         work_item_id,
         scope.attempt_no,
         Some((parent_task_id, parent_task_type)),
+        session.clone(),
     );
     let result = run_polish(&mut audit, &target).await;
     let call_ids_json = serde_json::to_string(&audit.call_ids).unwrap_or_else(|_| "[]".to_owned());
@@ -807,6 +808,23 @@ fn health_for_model<'a>(
         .or_else(|| health.get(normalized.as_str()))
 }
 
+/// Models a new session may be granted on, in administrator order.
+///
+/// Shared by both session owners: the route being attempted, minus the models
+/// the health gate is holding back. "Which model may I use" is decided in one
+/// place, so a session only falls through to a later model when the earlier
+/// ones are cooling down.
+pub(crate) async fn session_candidates_from(
+    pool: &PgPool,
+    models: &[String],
+    now: DateTime<Utc>,
+) -> anyhow::Result<Vec<String>> {
+    let health = load_route_health(pool)
+        .await
+        .map_err(|failure| anyhow!("{}", failure.message))?;
+    Ok(route_candidates(models, &health, now))
+}
+
 /// Order candidates by administrator order.
 ///
 /// A model in a future backoff is not a candidate, not even as a last resort:
@@ -948,6 +966,7 @@ struct AuditRecorder<'a> {
     attempt_no: i32,
     parent_task_id: Option<String>,
     parent_task_type: Option<String>,
+    session: crate::postgres_llm_sessions::SessionGrant,
     call_ids: Vec<String>,
     ordinal: i64,
 }
@@ -963,6 +982,7 @@ fn audit_recorder<'a>(
     work_item_id: &'a str,
     attempt_no: i32,
     parent: Option<(&str, &str)>,
+    session: crate::postgres_llm_sessions::SessionGrant,
 ) -> AuditRecorder<'a> {
     AuditRecorder {
         pool,
@@ -974,6 +994,7 @@ fn audit_recorder<'a>(
         attempt_no,
         parent_task_id: parent.map(|(task_id, _)| task_id.to_owned()),
         parent_task_type: parent.map(|(_, task_type)| task_type.to_owned()),
+        session,
         call_ids: Vec::new(),
         ordinal: 0,
     }
@@ -1002,12 +1023,12 @@ impl AuditRecorder<'_> {
         user: &str,
         max_tokens: u32,
     ) -> Result<String, LlmFailure> {
-        let models = route_models(self.pool, self.ai.model.as_str()).await?;
-        let health = load_route_health(self.pool).await?;
-        let candidates = route_candidates(&models, &health, Utc::now());
-        if candidates.is_empty() {
-            return Err(LlmFailure::configuration());
-        }
+        // The session fixed the model when it was granted. An attempt never
+        // changes model, not even to a configured fallback: the whole
+        // conversation has to come from one model for its audit to be
+        // attributable.
+        let models = vec![self.session.model.clone()];
+        let candidates = models.clone();
         let mut remaining = ROUTE_MAX_UPSTREAM_ATTEMPTS;
         let mut last_failure: Option<LlmFailure> = None;
         for (candidate_index, model) in candidates.into_iter().enumerate() {
@@ -1030,6 +1051,7 @@ impl AuditRecorder<'_> {
                     Some(self.requested_by),
                     self.parent_task_id.as_deref(),
                     self.parent_task_type.as_deref(),
+                    Some(self.session.id.as_str()),
                     max_tokens,
                     &prompt_text,
                     &json!([
@@ -1311,13 +1333,14 @@ async fn insert_call(
     requested_by: Option<&str>,
     parent_task_id: Option<&str>,
     parent_task_type: Option<&str>,
+    session_id: Option<&str>,
     max_tokens: u32,
     prompt_text: &str,
     input_messages_json: &str,
 ) -> bool {
     let now = Utc::now().to_rfc3339();
     let result = sqlx::query(
-        "INSERT INTO public.llm_calls (id, status, source, model, requested_by, parent_task_id, parent_task_type, max_tokens, attempt_count, scheduler_wait_ms, prompt_text, input_messages_json, created_at, updated_at) VALUES ($1, 'queued', $2, $3, $4, $5, $6, $7, 1, 0, $8, $9, $10, $10)",
+        "INSERT INTO public.llm_calls (id, status, source, model, requested_by, parent_task_id, parent_task_type, session_id, max_tokens, attempt_count, scheduler_wait_ms, prompt_text, input_messages_json, created_at, updated_at) VALUES ($1, 'queued', $2, $3, $4, $5, $6, $7, $8, 1, 0, $9, $10, $11, $11)",
     )
     .bind(call_id)
     .bind(source)
@@ -1325,6 +1348,7 @@ async fn insert_call(
     .bind(requested_by)
     .bind(parent_task_id)
     .bind(parent_task_type)
+    .bind(session_id)
     .bind(i64::from(max_tokens))
     .bind(prompt_text)
     .bind(input_messages_json)
@@ -1583,6 +1607,9 @@ pub(crate) struct CompletionRequest<'a> {
     pub max_tokens: u32,
     /// The attempt's frozen route. `None` reads the current persisted route.
     pub route_snapshot: Option<&'a [String]>,
+    /// Session this call belongs to. The session fixes the model, so a caller
+    /// that passes one pins the route it passes as well.
+    pub session_id: Option<&'a str>,
     /// Relation role for admission. Contract fallback calls use `fallback`.
     pub role: Option<&'a str>,
 }
@@ -1602,6 +1629,7 @@ pub(crate) async fn complete_with_audit(
         user,
         max_tokens,
         route_snapshot,
+        session_id,
         role: role_override,
     } = request;
     let models = match route_snapshot {
@@ -1660,6 +1688,7 @@ pub(crate) async fn complete_with_audit(
                 requested_by,
                 parent_task_id,
                 parent_task_type,
+                session_id,
                 max_tokens,
                 &prompt_text,
                 &json!([
@@ -1869,13 +1898,24 @@ fn truncate_chars(raw: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ModelRouteHealth, TargetKind, audit_recorder, classify_upstream_failure,
+        AuditRecorder, ModelRouteHealth, TargetKind, audit_recorder, classify_upstream_failure,
         is_credential_rejection, load_route_health, model_backoff_seconds, record_model_failure,
         record_model_success, route_candidates, route_models, smart_target_from_persisted,
         start_attempt, task_target_kind,
     };
 
-    type LlmCallAuditRow = (String, String, Option<String>, i64, Option<String>);
+    type LlmCallAuditRow = (
+        String,
+        String,
+        Option<String>,
+        i64,
+        Option<String>,
+        Option<String>,
+    );
+
+    /// One audited call reduced to the fields the session assertions compare:
+    /// status, model, fallback count, failure class and owning session.
+    type AuditedCallSummary = (String, String, i64, Option<String>, Option<String>);
 
     #[test]
     fn smart_kinds_route_to_the_polish_target() {
@@ -2334,14 +2374,41 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
-    async fn postgres_translate_complete_routes_failures_and_audits_switch() -> anyhow::Result<()> {
+    async fn postgres_translate_complete_pins_the_session_model_and_audits_calls()
+    -> anyhow::Result<()> {
         use axum::{Json, Router, http::StatusCode, routing::post};
         use sqlx::PgPool;
-        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// Build a recorder the way the worker does once `acquire` granted the
+        /// session: the grant fixes the model of every call it writes, so the
+        /// provider answer is chosen by that model alone.
+        fn session_recorder<'a>(
+            pool: &'a PgPool,
+            http: &'a reqwest::Client,
+            ai: &'a crate::config::AiConfig,
+            session_id: &str,
+            model: &str,
+            attempt_no: i32,
+        ) -> AuditRecorder<'a> {
+            audit_recorder(
+                pool,
+                http,
+                ai,
+                "test.source",
+                "user-a",
+                "work-a",
+                attempt_no,
+                None,
+                crate::postgres_llm_sessions::SessionGrant {
+                    id: session_id.to_owned(),
+                    model: model.to_owned(),
+                },
+            )
+        }
         let admin_url = std::env::var("TEST_PG_TRANSLATE_URL")?;
         let admin = PgPool::connect(&admin_url).await?;
         let database = format!(
-            "translate_failover_{}",
+            "translate_pinned_session_{}",
             crate::local_id::generate_local_id()
         );
         sqlx::query(&format!("CREATE DATABASE {database}"))
@@ -2351,9 +2418,7 @@ mod tests {
         url.set_path(&database);
         let pool = PgPool::connect(url.as_str()).await?;
         let observed = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
-        let fail_all = std::sync::Arc::new(AtomicBool::new(false));
         let recorder = observed.clone();
-        let handler_fail_all = fail_all.clone();
         let app = Router::new().route(
             "/chat/completions",
             post(move |Json(payload): Json<serde_json::Value>| {
@@ -2361,18 +2426,14 @@ mod tests {
                 async move {
                     let model = payload["model"].as_str().unwrap_or_default().to_owned();
                     recorder.lock().await.push(model.clone());
-                    let status = if model == "model-a" || handler_fail_all.load(Ordering::SeqCst) {
+                    // The provider keys on the requested model, so the
+                    // session's pinned model decides the answer.
+                    let status = if model == "model-a" {
                         StatusCode::TOO_MANY_REQUESTS
                     } else if model == "park-401" {
                         StatusCode::UNAUTHORIZED
-                    } else if model == "park-403" {
-                        StatusCode::FORBIDDEN
                     } else if model == "bad-400" {
                         StatusCode::BAD_REQUEST
-                    } else if model == "bad-404" {
-                        StatusCode::NOT_FOUND
-                    } else if model == "bad-422" {
-                        StatusCode::UNPROCESSABLE_ENTITY
                     } else {
                         StatusCode::OK
                     };
@@ -2411,52 +2472,66 @@ mod tests {
                 CREATE TABLE public.admin_runtime_settings(id integer PRIMARY KEY, llm_models_json text NOT NULL);
                 INSERT INTO public.admin_runtime_settings(id, llm_models_json) VALUES (1, '["model-a", "model-b"]');
                 CREATE TABLE public.llm_model_health(model text PRIMARY KEY, relevant_failure_count integer NOT NULL DEFAULT 0, window_started_at timestamptz, cooldown_until timestamptz, last_failure_class text, last_failure_at timestamptz, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL);
-                CREATE TABLE public.llm_calls(id text PRIMARY KEY, status text NOT NULL, source text NOT NULL, model text NOT NULL, requested_by text NOT NULL, parent_task_id text, parent_task_type text, max_tokens bigint, attempt_count bigint, scheduler_wait_ms bigint, prompt_text text, input_messages_json text, created_at text NOT NULL, updated_at text NOT NULL, started_at text, final_model text, provider_request_id text, provider_http_status bigint, input_tokens bigint, output_tokens bigint, total_tokens bigint, finish_reason text, failure_class text, error_text text, response_text text, duration_ms bigint, fallback_count bigint, recovery_attempt_count bigint, finished_at text, runtime_owner_id text, lease_heartbeat_at text);
+                CREATE TABLE public.llm_calls(id text PRIMARY KEY, status text NOT NULL, source text NOT NULL, model text NOT NULL, requested_by text NOT NULL, parent_task_id text, parent_task_type text, session_id text, max_tokens bigint, attempt_count bigint, scheduler_wait_ms bigint, prompt_text text, input_messages_json text, created_at text NOT NULL, updated_at text NOT NULL, started_at text, final_model text, provider_request_id text, provider_http_status bigint, input_tokens bigint, output_tokens bigint, total_tokens bigint, finish_reason text, failure_class text, error_text text, response_text text, duration_ms bigint, fallback_count bigint, recovery_attempt_count bigint, finished_at text, runtime_owner_id text, lease_heartbeat_at text);
                 CREATE TABLE public.llm_call_events(id text PRIMARY KEY, call_id text NOT NULL, event_type text NOT NULL, status text NOT NULL, source text NOT NULL, requested_by text NOT NULL, parent_task_id text, failure_class text, model text NOT NULL, attempt bigint NOT NULL, payload_json text NOT NULL, created_at text NOT NULL);
                 CREATE TABLE public.translation_attempt_llm_calls(id text PRIMARY KEY, work_item_id text NOT NULL, attempt_no bigint NOT NULL, llm_call_id text NOT NULL, stage text NOT NULL, ordinal bigint NOT NULL, relation_role text NOT NULL, evidence_availability text NOT NULL, created_at timestamptz NOT NULL);
                 "#,
             )
             .execute(&pool)
             .await?;
-            let mut audit = audit_recorder(
-                &pool,
-                &http,
-                &ai,
-                "test.source",
-                "user-a",
-                "work-a",
-                1,
-                None,
+            // 1. Pin across attempts: the session fixed model-a, so both attempts
+            // the recorder allows go to model-a and the failure is never handed to
+            // another model.
+            let mut audit = session_recorder(&pool, &http, &ai, "session-a", "model-a", 1);
+            let failure = audit
+                .complete("body", "system", "user", 64)
+                .await
+                .expect_err("a pinned session never falls over to another model");
+            assert_eq!(
+                failure.class,
+                crate::llm_contract::LlmFailureClass::RateLimited,
+                "the last upstream failure class is what surfaces"
             );
-            let content = audit.complete("body", "system", "user", 64).await?;
-            assert_eq!(content, "ok");
             assert_eq!(
                 observed.lock().await.clone(),
-                vec![
-                    "model-a".to_owned(),
-                    "model-a".to_owned(),
-                    "model-b".to_owned()
-                ]
+                vec!["model-a".to_owned(), "model-a".to_owned()],
+                "the pinned model gets both attempts and no other model is called"
             );
-            let rows: Vec<LlmCallAuditRow> = sqlx::query_as(
-                    "SELECT c.status, c.model, c.final_model, c.fallback_count, c.failure_class FROM public.llm_calls c JOIN public.translation_attempt_llm_calls l ON l.llm_call_id = c.id ORDER BY l.ordinal",
+            let pinned: Vec<LlmCallAuditRow> = sqlx::query_as(
+                    "SELECT c.status, c.model, c.final_model, c.fallback_count, c.failure_class, c.session_id FROM public.llm_calls c JOIN public.translation_attempt_llm_calls l ON l.llm_call_id = c.id WHERE c.session_id = 'session-a' ORDER BY l.ordinal",
                 )
                 .fetch_all(&pool)
                 .await?;
-            assert_eq!(rows.len(), 3);
-            assert_eq!(rows[0].0, "failed");
-            assert_eq!(rows[0].1, "model-a");
-            assert_eq!(rows[0].3, 0);
-            assert_eq!(rows[0].4.as_deref(), Some("rate_limited"));
-            assert_eq!(rows[1].0, "failed");
-            assert_eq!(rows[1].1, "model-a");
-            assert_eq!(rows[1].3, 0);
-            assert_eq!(rows[1].4.as_deref(), Some("rate_limited"));
-            assert_eq!(rows[2].0, "succeeded");
-            assert_eq!(rows[2].1, "model-b");
-            assert_eq!(rows[2].2.as_deref(), Some("model-b"));
-            assert_eq!(rows[2].3, 1, "one model switch is one fallback");
-            assert_eq!(rows[2].4, None);
+            assert_eq!(
+                pinned.len(),
+                2,
+                "two attempts on the pinned model, never a model switch"
+            );
+            for (index, row) in pinned.iter().enumerate() {
+                assert_eq!(row.0, "failed", "attempt {index} failed on the pinned model");
+                assert_eq!(row.1, "model-a", "attempt {index} kept the session model");
+                assert_eq!(
+                    row.2.as_deref(),
+                    Some("model-a"),
+                    "attempt {index} finished on the session model"
+                );
+                assert_eq!(
+                    row.3, 0,
+                    "attempt {index} is not a fallback: a session never switches model"
+                );
+                assert_eq!(
+                    row.4.as_deref(),
+                    Some("rate_limited"),
+                    "attempt {index} carries the upstream failure class"
+                );
+                assert_eq!(
+                    row.5.as_deref(),
+                    Some("session-a"),
+                    "attempt {index} is attributed to the session that wrote it"
+                );
+            }
+            // 3. One logical model failure per session: two attempts record one
+            // failure with the short backoff, not one per attempt.
             let (count, cooldown, class): (
                 i64,
                 Option<chrono::DateTime<chrono::Utc>>,
@@ -2470,138 +2545,225 @@ mod tests {
             let cooldown = cooldown.expect("a model failure sets its backoff");
             assert!(
                 cooldown > chrono::Utc::now()
-                    && cooldown <= chrono::Utc::now() + chrono::Duration::seconds(10)
+                    && cooldown <= chrono::Utc::now() + chrono::Duration::seconds(10),
+                "the first failure backs the model off for the short window"
             );
             assert_eq!(class.as_deref(), Some("rate_limited"));
-            fail_all.store(true, Ordering::SeqCst);
+            // 4. A route change does not move the pinned model: this session was
+            // granted on model-b, the administrator then replaced the route, and
+            // its call still goes to model-b.
+            let mut audit = session_recorder(&pool, &http, &ai, "session-b", "model-b", 2);
             sqlx::query(
-                "UPDATE public.admin_runtime_settings SET llm_models_json = '[\"f1\", \"f2\", \"f3\", \"f4\", \"f5\"]' WHERE id = 1",
+                "UPDATE public.admin_runtime_settings SET llm_models_json = '[\"f1\", \"f2\"]' WHERE id = 1",
             )
             .execute(&pool)
             .await?;
+            let route = route_models(&pool, "fallback")
+                .await
+                .map_err(|failure| anyhow::anyhow!("{}", failure.message))?;
+            assert_eq!(
+                route,
+                vec!["f1".to_owned(), "f2".to_owned()],
+                "the administrator's edit really replaced the persisted route"
+            );
+            let content = audit.complete("body", "system", "user", 64).await?;
+            assert_eq!(content, "ok");
+            let moved: (String, Option<String>, i64, Option<String>) = sqlx::query_as(
+                    "SELECT model, final_model, fallback_count, session_id FROM public.llm_calls WHERE session_id = 'session-b'",
+                )
+                .fetch_one(&pool)
+                .await?;
+            assert_eq!(
+                moved.0, "model-b",
+                "the call keeps the session model, not the new route"
+            );
+            assert_eq!(moved.1.as_deref(), Some("model-b"));
+            assert_eq!(moved.2, 0, "no model switch means no fallback");
+            assert_eq!(moved.3.as_deref(), Some("session-b"));
+            assert_eq!(
+                observed.lock().await.clone(),
+                vec![
+                    "model-a".to_owned(),
+                    "model-a".to_owned(),
+                    "model-b".to_owned()
+                ],
+                "the replaced route's models are never called"
+            );
+            // 5. A credential rejection parks its model once: 401 is a
+            // configuration failure, so the session makes one attempt and records
+            // one short backoff.
+            let mut audit = session_recorder(&pool, &http, &ai, "session-c", "park-401", 3);
             let failure = audit
                 .complete("body", "system", "user", 64)
                 .await
-                .expect_err("all failing candidates must exhaust the attempt budget");
-            assert_eq!(failure.class, crate::llm_contract::LlmFailureClass::RateLimited);
-            let observed_after_budget = observed.lock().await.clone();
-            assert_eq!(observed_after_budget.len(), 11);
+                .expect_err("a credential rejection is not handed to another model");
             assert_eq!(
-                observed_after_budget[3..].to_vec(),
-                vec![
-                    "f1".to_owned(),
-                    "f1".to_owned(),
-                    "f2".to_owned(),
-                    "f2".to_owned(),
-                    "f3".to_owned(),
-                    "f3".to_owned(),
-                    "f4".to_owned(),
-                    "f4".to_owned()
-                ]
+                failure.class,
+                crate::llm_contract::LlmFailureClass::Configuration
             );
-            let calls: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM public.llm_calls")
+            let parked: LlmCallAuditRow = sqlx::query_as(
+                    "SELECT c.status, c.model, c.final_model, c.fallback_count, c.failure_class, c.session_id FROM public.llm_calls c JOIN public.translation_attempt_llm_calls l ON l.llm_call_id = c.id WHERE c.session_id = 'session-c'",
+                )
                 .fetch_one(&pool)
                 .await?;
-            assert_eq!(calls, 11, "the logical call stops after eight attempts");
-            let f5_health: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM public.llm_model_health WHERE model = 'f5'")
-                    .fetch_one(&pool)
-                    .await?;
-            assert_eq!(f5_health, 0, "the ninth candidate is never attempted");
-            fail_all.store(false, Ordering::SeqCst);
-            sqlx::query(
-                "UPDATE public.admin_runtime_settings SET llm_models_json = '[\"park-401\", \"park-403\", \"after-park\"]' WHERE id = 1",
+            assert_eq!(parked.0, "failed");
+            assert_eq!(parked.1, "park-401");
+            assert_eq!(parked.3, 0);
+            assert_eq!(parked.4.as_deref(), Some("configuration"));
+            assert_eq!(parked.5.as_deref(), Some("session-c"));
+            let attempts: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.llm_calls WHERE session_id = 'session-c'",
             )
-            .execute(&pool)
+            .fetch_one(&pool)
             .await?;
-            let content = audit.complete("body", "system", "user", 64).await?;
-            assert_eq!(content, "ok");
-            let observed_after_park = observed.lock().await.clone();
-            assert_eq!(observed_after_park.len(), 14);
             assert_eq!(
-                observed_after_park[11..].to_vec(),
-                vec![
-                    "park-401".to_owned(),
-                    "park-403".to_owned(),
-                    "after-park".to_owned()
-                ]
+                attempts, 1,
+                "a credential rejection is one attempt, never a second one"
             );
-            let backed_off: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM public.llm_model_health WHERE model IN ('park-401', 'park-403') AND last_failure_class = 'configuration' AND relevant_failure_count = 1 AND cooldown_until > now() AND cooldown_until <= now() + interval '10 seconds'",
+            let (count, cooldown, class): (
+                i64,
+                Option<chrono::DateTime<chrono::Utc>>,
+                Option<String>,
+            ) = sqlx::query_as(
+                "SELECT relevant_failure_count::bigint, cooldown_until, last_failure_class FROM public.llm_model_health WHERE model = 'park-401'",
             )
             .fetch_one(&pool)
             .await?;
-            assert_eq!(backed_off, 2);
-            let after_park_health: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM public.llm_model_health WHERE model = 'after-park'",
-            )
-            .fetch_one(&pool)
-            .await?;
-            assert_eq!(after_park_health, 0);
-            let last_row: (String, i64) = sqlx::query_as(
-                "SELECT c.model, c.fallback_count FROM public.llm_calls c JOIN public.translation_attempt_llm_calls l ON l.llm_call_id = c.id ORDER BY l.ordinal DESC LIMIT 1",
-            )
-            .fetch_one(&pool)
-            .await?;
-            assert_eq!(last_row.0, "after-park");
-            assert_eq!(last_row.1, 2);
-            sqlx::query(
-                "UPDATE public.admin_runtime_settings SET llm_models_json = '[\"bad-400\", \"bad-404\", \"bad-422\", \"after-bad\"]' WHERE id = 1",
-            )
-            .execute(&pool)
-            .await?;
-            let content = audit.complete("body", "system", "user", 64).await?;
-            assert_eq!(content, "ok");
-            let observed_after_bad = observed.lock().await.clone();
-            assert_eq!(observed_after_bad.len(), 18);
+            assert_eq!(count, 1, "one credential park per session, not one per attempt");
+            let cooldown = cooldown.expect("a credential rejection backs the model off");
+            assert!(
+                cooldown > chrono::Utc::now()
+                    && cooldown <= chrono::Utc::now() + chrono::Duration::seconds(10),
+                "a credential rejection parks on the short window"
+            );
+            assert_eq!(class.as_deref(), Some("configuration"));
+            // A request-level 4xx is the request's fault, not the model's: the
+            // session fails without cooling the model.
+            let mut audit = session_recorder(&pool, &http, &ai, "session-d", "bad-400", 4);
+            let failure = audit
+                .complete("body", "system", "user", 64)
+                .await
+                .expect_err("a rejected request is not retried on another model");
             assert_eq!(
-                observed_after_bad[14..].to_vec(),
-                vec![
-                    "bad-400".to_owned(),
-                    "bad-404".to_owned(),
-                    "bad-422".to_owned(),
-                    "after-bad".to_owned()
-                ]
+                failure.class,
+                crate::llm_contract::LlmFailureClass::Configuration
             );
             let bad_health: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM public.llm_model_health WHERE model IN ('bad-400', 'bad-404', 'bad-422')",
+                "SELECT COUNT(*) FROM public.llm_model_health WHERE model = 'bad-400'",
             )
             .fetch_one(&pool)
             .await?;
             assert_eq!(bad_health, 0, "request-level 4xx must not cool models");
-            let after_bad_health: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM public.llm_model_health WHERE model = 'after-bad'",
-            )
-            .fetch_one(&pool)
-            .await?;
-            assert_eq!(after_bad_health, 0);
-            let last_row: (String, i64) = sqlx::query_as(
-                "SELECT c.model, c.fallback_count FROM public.llm_calls c JOIN public.translation_attempt_llm_calls l ON l.llm_call_id = c.id ORDER BY l.ordinal DESC LIMIT 1",
-            )
-            .fetch_one(&pool)
-            .await?;
-            assert_eq!(last_row.0, "after-bad");
-            assert_eq!(last_row.1, 3);
+            // 6. Recovery: a later session on a healthy model succeeds.
+            let mut audit = session_recorder(&pool, &http, &ai, "session-e", "after-park", 5);
+            let content = audit.complete("body", "system", "user", 64).await?;
+            assert_eq!(content, "ok", "a healthy pinned model answers the session");
+            assert_eq!(
+                observed.lock().await.clone(),
+                vec![
+                    "model-a".to_owned(),
+                    "model-a".to_owned(),
+                    "model-b".to_owned(),
+                    "park-401".to_owned(),
+                    "bad-400".to_owned(),
+                    "after-park".to_owned()
+                ],
+                "every session calls its own pinned model only"
+            );
+            // 2. Attribution: every audited call links to its attempt and carries
+            // the session it was written under, in attempt order.
+            let rows: Vec<LlmCallAuditRow> = sqlx::query_as(
+                    "SELECT c.status, c.model, c.final_model, c.fallback_count, c.failure_class, c.session_id FROM public.llm_calls c JOIN public.translation_attempt_llm_calls l ON l.llm_call_id = c.id ORDER BY l.attempt_no, l.ordinal",
+                )
+                .fetch_all(&pool)
+                .await?;
+            let summary: Vec<AuditedCallSummary> = rows
+                .iter()
+                .map(|row| {
+                    (
+                        row.0.clone(),
+                        row.1.clone(),
+                        row.3,
+                        row.4.clone(),
+                        row.5.clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                summary,
+                vec![
+                    (
+                        "failed".to_owned(),
+                        "model-a".to_owned(),
+                        0,
+                        Some("rate_limited".to_owned()),
+                        Some("session-a".to_owned())
+                    ),
+                    (
+                        "failed".to_owned(),
+                        "model-a".to_owned(),
+                        0,
+                        Some("rate_limited".to_owned()),
+                        Some("session-a".to_owned())
+                    ),
+                    (
+                        "succeeded".to_owned(),
+                        "model-b".to_owned(),
+                        0,
+                        None,
+                        Some("session-b".to_owned())
+                    ),
+                    (
+                        "failed".to_owned(),
+                        "park-401".to_owned(),
+                        0,
+                        Some("configuration".to_owned()),
+                        Some("session-c".to_owned())
+                    ),
+                    (
+                        "failed".to_owned(),
+                        "bad-400".to_owned(),
+                        0,
+                        Some("configuration".to_owned()),
+                        Some("session-d".to_owned())
+                    ),
+                    (
+                        "succeeded".to_owned(),
+                        "after-park".to_owned(),
+                        0,
+                        None,
+                        Some("session-e".to_owned())
+                    )
+                ],
+                "each attempt is audited once under the session that made it"
+            );
             let calls: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM public.llm_calls")
                 .fetch_one(&pool)
                 .await?;
-            assert_eq!(calls, 18);
-            sqlx::raw_sql(
-                "DROP TABLE public.llm_model_health; CREATE TABLE public.llm_model_health(model text PRIMARY KEY, cooldown_until text, last_failure_class text); INSERT INTO public.llm_model_health(model, cooldown_until, last_failure_class) VALUES ('broken', 'not-a-time', 'rate_limited');",
+            assert_eq!(calls, 6, "only the pinned attempts were issued");
+            let unlinked: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.llm_calls c WHERE NOT EXISTS (SELECT 1 FROM public.translation_attempt_llm_calls l WHERE l.llm_call_id = c.id)",
             )
-            .execute(&pool)
+            .fetch_one(&pool)
             .await?;
-            let before_health_failure = observed.lock().await.len();
-            let failure = audit
-                .complete("body", "system", "user", 64)
-                .await
-                .expect_err("malformed health must fail closed");
-            assert_eq!(failure.class, crate::llm_contract::LlmFailureClass::Transient);
-            assert_eq!(observed.lock().await.len(), before_health_failure);
-            let calls: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM public.llm_calls")
+            assert_eq!(unlinked, 0, "every audited call links back to its attempt");
+            let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM public.llm_call_events")
                 .fetch_one(&pool)
                 .await?;
-            assert_eq!(calls, 18, "malformed health must not create a provider call");
+            assert_eq!(
+                events, 18,
+                "queued, running and terminal events for all six calls"
+            );
+            let health: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM public.llm_model_health")
+                .fetch_one(&pool)
+                .await?;
+            assert_eq!(health, 2, "only the two failed models have health rows");
+            let healthy: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.llm_model_health WHERE model IN ('model-b', 'after-park')",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(healthy, 0, "a success writes no health row");
             Ok::<_, anyhow::Error>(())
         }
         .await;
@@ -2801,6 +2963,7 @@ mod tests {
                     user: "user",
                     max_tokens: 64,
                     route_snapshot: None,
+                    session_id: None,
                     role: None,
                 },
                 None,

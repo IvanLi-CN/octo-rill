@@ -109,7 +109,8 @@ pub async fn finalize_task(
     Err(anyhow!("PostgreSQL task finalize retry loop exhausted"))
 }
 
-/// Request cancellation for a queued or running task and append an audit event.
+/// Request cancellation for a task that is queued, running or waiting for a
+/// model session, and append an audit event.
 /// When `requested_by` is supplied, the update is scoped to that requester.
 pub async fn request_cancel_task(
     pool: &PgPool,
@@ -122,7 +123,7 @@ pub async fn request_cancel_task(
         .await
         .context("begin PostgreSQL task cancellation")?;
     let updated = sqlx::query(
-        "UPDATE public.job_tasks SET cancel_requested = 1, updated_at = $1 WHERE id = $2 AND status IN ('queued', 'running') AND ($3::text IS NULL OR requested_by = $3)",
+        "UPDATE public.job_tasks SET cancel_requested = 1, updated_at = $1 WHERE id = $2 AND status IN ('queued', 'running', 'awaiting_session') AND ($3::text IS NULL OR requested_by = $3)",
     )
     .bind(now)
     .bind(task_id)
@@ -196,6 +197,54 @@ pub async fn heartbeat_task(
     .await
     .context("heartbeat PostgreSQL task lease")?;
     Ok(updated.rows_affected() == 1)
+}
+
+/// Park a claimed task until a model session can be granted.
+///
+/// The task releases its execution slot: `job_tasks` keeps no owner or lease,
+/// so no claim loop counts it as running work, and `available_at` carries the
+/// backoff. Waiting is visible as `awaiting_session`, which is the state the
+/// queue view reports and the state the claim gate looks for.
+pub async fn defer_task_for_session(
+    pool: &PgPool,
+    task_id: &str,
+    runtime_owner_id: &str,
+    retry_after: chrono::Duration,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let available_at = now + retry_after.max(chrono::Duration::seconds(1));
+    let mut tx = pool
+        .begin()
+        .await
+        .context("begin PostgreSQL task session deferral")?;
+    let updated = sqlx::query(
+        "UPDATE public.job_tasks SET status = 'awaiting_session', available_at = $1, runtime_owner_id = NULL, lease_heartbeat_at = NULL, updated_at = $2 WHERE id = $3 AND status = 'running' AND runtime_owner_id = $4",
+    )
+    .bind(available_at)
+    .bind(now)
+    .bind(task_id)
+    .bind(runtime_owner_id)
+    .execute(&mut *tx)
+    .await
+    .context("defer PostgreSQL task for a model session")?;
+    if updated.rows_affected() == 0 {
+        tx.rollback()
+            .await
+            .context("rollback a deferral the task already left")?;
+        return Ok(false);
+    }
+    append_event(
+        &mut tx,
+        task_id,
+        "task.awaiting_session",
+        serde_json::json!({"status": "awaiting_session", "available_at": available_at.to_rfc3339()}),
+        now,
+    )
+    .await?;
+    tx.commit()
+        .await
+        .context("commit PostgreSQL task session deferral")?;
+    Ok(true)
 }
 
 /// Return tasks whose worker lease expired to the queue.
@@ -311,12 +360,15 @@ async fn claim_once(
     allowed_task_types: Option<&Vec<String>>,
 ) -> Result<Option<ClaimedTask>> {
     let mut tx = pool.begin().await.context("begin PostgreSQL task claim")?;
-    let task = sqlx::query_as::<Postgres, ClaimedTask>(
+    // Waiting work becomes claimable again while the limiter would still grant
+    // a session: the backoff alone would burn claims against a saturated model.
+    let claim_sql = format!(
         r#"
         SELECT id, task_type, source, requested_by, payload_json, cancel_requested
         FROM job_tasks AS candidate
-        WHERE candidate.status = 'queued'
+        WHERE candidate.status IN ('queued', 'awaiting_session')
           AND (candidate.available_at IS NULL OR candidate.available_at <= $1)
+          AND (candidate.status = 'queued' OR {slot_gate})
           AND (
             candidate.task_type NOT IN ('sync.subscriptions', 'retry.recent_failures')
             OR NOT EXISTS (
@@ -336,7 +388,7 @@ async fn claim_once(
               FROM public.repo_release_sync_state AS backoff
               WHERE backoff.repo_id = CASE
                       WHEN pg_input_is_valid(candidate.payload_json, 'jsonb')
-                        AND (candidate.payload_json::jsonb ->> 'repo_id') ~ '^[0-9]{1,18}$'
+                        AND (candidate.payload_json::jsonb ->> 'repo_id') ~ '^[0-9]{{1,18}}$'
                       THEN (candidate.payload_json::jsonb ->> 'repo_id')::bigint
                     END
                 AND backoff.backoff_until IS NOT NULL
@@ -348,12 +400,14 @@ async fn claim_once(
         FOR UPDATE SKIP LOCKED
         LIMIT 1
         "#,
-    )
-    .bind(now)
-    .bind(allowed_task_types)
-    .fetch_optional(&mut *tx)
-    .await
-    .context("select PostgreSQL queued task")?;
+        slot_gate = crate::postgres_llm_sessions::slot_available_sql(),
+    );
+    let task = sqlx::query_as::<Postgres, ClaimedTask>(&claim_sql)
+        .bind(now)
+        .bind(allowed_task_types)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("select PostgreSQL queued task")?;
 
     let Some(task) = task else {
         tx.commit().await.context("commit empty PostgreSQL claim")?;
@@ -368,7 +422,7 @@ async fn claim_once(
             runtime_owner_id = $2,
             lease_heartbeat_at = $1,
             updated_at = $1
-        WHERE id = $3 AND status = 'queued'
+        WHERE id = $3 AND status IN ('queued', 'awaiting_session')
         RETURNING id, task_type, source, requested_by, payload_json, cancel_requested
         "#,
     )
@@ -424,5 +478,9 @@ mod tests {
         assert!(source.contains("request_cancel_task"));
         assert!(source.contains("recover_expired_tasks"));
         assert!(source.contains("task.lease_expired"));
+        assert!(source.contains("status IN ('queued', 'awaiting_session')"));
+        assert!(source.contains("defer_task_for_session"));
+        assert!(source.contains("task.awaiting_session"));
+        assert!(source.contains("slot_available_sql"));
     }
 }

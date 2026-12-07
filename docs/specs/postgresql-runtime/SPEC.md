@@ -85,10 +85,10 @@
 
 ### REQ-PGR-010
 
-- 每个 `translation.generate` 内的 title/body chunk `AuditRecorder::complete` 逻辑调用 MUST 按 `admin_runtime_settings.llm_models_json` 的顺序选择候选，并读取 `llm_model_health`：只有退避已到期的模型是候选；退避中的模型 MUST 被排除，包括不再作为“最早到期”探针。全部候选都在退避时 MUST NOT 发起上游请求，返回 `configuration`。任一候选成功 MUST 清零该模型的连续失败计数与退避。
-- `transient`/`rate_limited` 在同一候选最多尝试两次；`empty_content` 不重试同一候选，直接切换下一候选。单次 `complete` 的上游尝试总数 MUST NOT 超过 8；一个 `translation.generate` 任务包含多个 `complete` 时分别受该上限约束。
-- 每个模型 MUST 维护连续相关失败计数并按指数退避：第 1–3 次失败各退避 10 秒，第 4 次起按 1、2、4、8、16 分钟翻倍，MUST 以 30 分钟封顶。HTTP 401/403 的凭证拒绝 MUST 计入同一退避并继续尝试下一候选；其他 4xx（如 400/404/422）MUST NOT 写入健康退避，直接切换下一候选。任一成功 MUST 清零该模型的连续失败计数与退避。管理员保存 LLM 运行时配置 MUST 清零所有模型的连续失败计数与退避。
-- `llm_calls` MUST 记录实际 `model`、`final_model` 与 `fallback_count`；`fallback_count` 表示本次逻辑调用已经切换的模型数量。
+- 每个逻辑调用 MUST 在自己的**会话**内执行：会话开始时由调度器按 `admin_runtime_settings.llm_models_json` 的顺序与 `llm_model_health` 选出一个模型，只有退避已到期的模型可被选中，并在整个会话期间保持不变。会话内的模型固定取代了本节原来的“调用内候选切换”（见 ADR 0029 与 `docs/specs/admin-job-consumer-groups/SPEC.md`）。全部候选都在退避时 MUST NOT 发起上游请求：任务或工作项挂起为 `awaiting_session` 等退避到期，而不是立即失败；一个模型都没配置时 MUST fail closed。任一候选成功 MUST 清零该模型的连续失败计数与退避。
+- `transient`/`rate_limited` 在同一会话内最多尝试两次；`empty_content` 与 HTTP 401/403 凭证拒绝 MUST NOT 重试同一会话。会话不跨候选累计尝试次数，因此单次 `complete` 的上游请求上界是两次；跨模型的继续尝试由任务在下一个会话里决定，而不是在同一次调用里换模型。
+- 每个模型 MUST 维护连续相关失败计数并按指数退避：第 1–3 次失败各退避 10 秒，第 4 次起按 1、2、4、8、16 分钟翻倍，MUST 以 30 分钟封顶。HTTP 401/403 的凭证拒绝 MUST 计入同一退避；凭证拒绝后本会话结束，下一个会话选模时会跳过已进入退避的模型。其他 4xx（如 400/404/422）MUST NOT 写入健康退避。任一成功 MUST 清零该模型的连续失败计数与退避。管理员保存 LLM 运行时配置 MUST 清零所有模型的连续失败计数与退避。
+- `llm_calls` MUST 记录实际 `model`、`final_model` 与所属会话（`session_id`）；同一会话内 `model` 与 `final_model` MUST 相同。`fallback_count` 保留为历史列，会话路径写 0：模型不再在一次逻辑调用内切换。
 - `AI_MODEL` 仅为成功读取 settings 行且持久化模型列表为空时的运行期 fallback，MUST NOT 覆盖非空列表。settings 行缺失、settings/health 读取或解析失败 MUST fail closed，不得静默回退到 `AI_MODEL` 或把缺失的 health 当作全部可用。
 - Inputs: 持久化模型列表、`llm_model_health`、provider 响应。
 - Outputs: 选中的模型、候选切换与冷却事实、可归因的 LLM 审计行。

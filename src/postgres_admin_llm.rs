@@ -247,7 +247,7 @@ pub(super) async fn status(State(state): State<PostgresServerState>, session: Se
     }
     let result=async {
         let (models,context,max)=configured_models(&state.runtime.pool,state.ai_model.as_deref()).await?;
-        let stats=sqlx::query("SELECT COUNT(*) FILTER(WHERE created_at::timestamptz >= now()-interval '24 hours') AS calls,COUNT(*) FILTER(WHERE status='failed' AND created_at::timestamptz >= now()-interval '24 hours') AS failed,AVG(scheduler_wait_ms::float8) FILTER(WHERE created_at::timestamptz >= now()-interval '24 hours') AS wait,AVG(duration_ms::float8) FILTER(WHERE created_at::timestamptz >= now()-interval '24 hours') AS duration,MAX(finished_at) FILTER(WHERE status='succeeded') AS success,MAX(finished_at) FILTER(WHERE status='failed') AS failure,COUNT(*) FILTER(WHERE status='queued') AS waiting,COUNT(*) FILTER(WHERE status='running') AS running FROM public.llm_calls").fetch_one(&state.runtime.pool).await?;
+        let stats=sqlx::query("SELECT COUNT(*) FILTER(WHERE created_at::timestamptz >= now()-interval '24 hours') AS calls,COUNT(*) FILTER(WHERE status='failed' AND created_at::timestamptz >= now()-interval '24 hours') AS failed,AVG(scheduler_wait_ms::float8) FILTER(WHERE created_at::timestamptz >= now()-interval '24 hours') AS wait,AVG(duration_ms::float8) FILTER(WHERE created_at::timestamptz >= now()-interval '24 hours') AS duration,MAX(finished_at) FILTER(WHERE status='succeeded') AS success,MAX(finished_at) FILTER(WHERE status='failed') AS failure FROM public.llm_calls").fetch_one(&state.runtime.pool).await?;
         let health=sqlx::query_scalar::<_,Value>("SELECT to_jsonb(h) FROM public.llm_model_health h").fetch_all(&state.runtime.pool).await?;
         let recovery=sqlx::query_scalar::<_,Value>("SELECT to_jsonb(f) FROM public.llm_recovery_flags f WHERE id=1").fetch_optional(&state.runtime.pool).await?.unwrap_or(json!({}));
         let mut selected=None;let mut statuses=Vec::new();
@@ -262,9 +262,18 @@ pub(super) async fn status(State(state): State<PostgresServerState>, session: Se
             statuses.push(json!({"model":model,"priority":i+1,"status":status,"consecutive_final_failures":failures,"relevant_failure_count":failures,"cooldown_until":cooldown.filter(|v|*v>Utc::now()).map(|v|v.to_rfc3339()),"effective_input_limit":limit,"effective_input_limit_source":source}));
         }
         let (limit,source)=context.map(|n|(n.max(1) as u32,"admin_override")).unwrap_or_else(||crate::llm_contract::resolve_model_input_limit_for_model(selected.as_deref().unwrap_or_default()));
-        let in_flight:i64=stats.try_get("running")?;let enabled=state.ai_model.is_some()&&std::env::var("OCTORILL_PG_WORKER_ENABLED").as_deref()!=Ok("0");let actual_max=if enabled{1}else{0};
+        // Sessions are the counting truth source, so these numbers do not grow
+        // with the number of runtime instances. The limit is per model, so what
+        // is left is measured against the busiest model, not their sum.
+        let running_sessions=crate::postgres_llm_sessions::running_counts(&state.runtime.pool).await?;
+        let in_flight:i64=running_sessions.iter().map(|(_,total)|*total).sum();
+        let busiest=running_sessions.iter().map(|(_,total)|*total).max().unwrap_or(0);
+        let waiting=crate::postgres_llm_sessions::awaiting_total(&state.runtime.pool).await?;
+        let enabled=state.ai_model.is_some()&&std::env::var("OCTORILL_PG_WORKER_ENABLED").as_deref()!=Ok("0");
+        let per_model_max=max.max(1);
+        let available_slots=(per_model_max-busiest).max(0);
         let recovery_enabled=recovery.get("llm_recovery_enabled").is_some_and(|v|v.as_bool().unwrap_or_else(||v.as_i64().unwrap_or(0)!=0));
-        Ok::<_,sqlx::Error>(json!({"scheduler_enabled":enabled,"llm_models":models,"selected_model_for_new_calls":selected,"max_concurrency":max,"ai_model_context_limit":context,"effective_model_input_limit":limit,"effective_model_input_limit_source":source,"model_statuses":statuses,"available_slots":(actual_max-in_flight).max(0),"waiting_calls":stats.try_get::<i64,_>("waiting")?,"in_flight_calls":in_flight,"calls_24h":stats.try_get::<i64,_>("calls")?,"failed_24h":stats.try_get::<i64,_>("failed")?,"avg_wait_ms_24h":stats.try_get::<Option<f64>,_>("wait")?.map(|v|v.round() as i64),"avg_duration_ms_24h":stats.try_get::<Option<f64>,_>("duration")?.map(|v|v.round() as i64),"last_success_at":stats.try_get::<Option<String>,_>("success")?,"last_failure_at":stats.try_get::<Option<String>,_>("failure")?,"llm_recovery_enabled":recovery_enabled,"llm_recovery_rollout_percent":recovery.get("llm_recovery_rollout_percent").and_then(|v|v.as_i64()).unwrap_or(0)}))
+        Ok::<_,sqlx::Error>(json!({"scheduler_enabled":enabled,"llm_models":models,"selected_model_for_new_calls":selected,"max_concurrency":max,"ai_model_context_limit":context,"effective_model_input_limit":limit,"effective_model_input_limit_source":source,"model_statuses":statuses,"available_slots":available_slots,"waiting_calls":waiting,"in_flight_calls":in_flight,"calls_24h":stats.try_get::<i64,_>("calls")?,"failed_24h":stats.try_get::<i64,_>("failed")?,"avg_wait_ms_24h":stats.try_get::<Option<f64>,_>("wait")?.map(|v|v.round() as i64),"avg_duration_ms_24h":stats.try_get::<Option<f64>,_>("duration")?.map(|v|v.round() as i64),"last_success_at":stats.try_get::<Option<String>,_>("success")?,"last_failure_at":stats.try_get::<Option<String>,_>("failure")?,"llm_recovery_enabled":recovery_enabled,"llm_recovery_rollout_percent":recovery.get("llm_recovery_rollout_percent").and_then(|v|v.as_i64()).unwrap_or(0)}))
     }.await;
     match result {
         Ok(body) => Json(body).into_response(),

@@ -200,6 +200,7 @@ struct AdminJobQueueView {
 struct ConsumerGroupTaskCounts {
     queued: i64,
     running: i64,
+    awaiting_session: i64,
     oldest_queued: Option<DateTime<Utc>>,
 }
 
@@ -209,7 +210,7 @@ const RELEASE_WORK_ITEM_STATUS_SQL: &str = "SELECT status, COUNT(*)::bigint FROM
      WHERE status IN ('pending', 'running', 'deferred') GROUP BY status";
 const CONTENT_WORK_STATUS_SQL: &str = "SELECT status, COUNT(*)::bigint FROM public.content_work_items \
      WHERE pipeline = 'polishing' \
-       AND status IN ('queued', 'running', 'blocked_config', 'deferred_provider') \
+       AND status IN ('queued', 'running', 'awaiting_session', 'blocked_config', 'deferred_provider') \
      GROUP BY status";
 
 /// Asset the queue view for every declared consumer group.
@@ -255,6 +256,9 @@ async fn collect_queue_view(
             let mut job_source = AdminJobQueueSource::ok("job_tasks");
             job_source.queued = counts.queued;
             job_source.running = counts.running;
+            // The runtime parks a task here when no model session could be
+            // granted, so this source can report the state for real.
+            job_source.awaiting_session = Some(counts.awaiting_session);
             sources.push(job_source);
         } else {
             sources.push(AdminJobQueueSource::unavailable("job_tasks"));
@@ -266,6 +270,7 @@ async fn collect_queue_view(
                 "queued",
                 "running",
                 &[],
+                None,
             )),
             "release" => {
                 sources.push(status_source(
@@ -274,6 +279,7 @@ async fn collect_queue_view(
                     "pending",
                     "running",
                     &["deferred"],
+                    None,
                 ));
                 sources.push(backoff_source(&backoff));
             }
@@ -286,6 +292,7 @@ async fn collect_queue_view(
                 // A configuration or provider block is not runnable work: it
                 // waits on a condition, not on a claim slot.
                 &["blocked_config", "deferred_provider"],
+                Some("awaiting_session"),
             )),
             _ => {}
         }
@@ -308,6 +315,7 @@ fn status_source(
     queued_key: &str,
     running_key: &str,
     blocked_keys: &[&str],
+    awaiting_session_key: Option<&str>,
 ) -> AdminJobQueueSource {
     let Ok(counts) = counts else {
         return AdminJobQueueSource::unavailable(source);
@@ -322,6 +330,9 @@ fn status_source(
                 .map(|key| counts.get(*key).copied().unwrap_or(0))
                 .sum(),
         );
+    }
+    if let Some(key) = awaiting_session_key {
+        entry.awaiting_session = Some(counts.get(key).copied().unwrap_or(0));
     }
     entry
 }
@@ -358,7 +369,7 @@ async fn load_group_task_counts(
     let rows = sqlx::query_as::<_, (String, String, i64, Option<DateTime<Utc>>)>(
         "SELECT task_type, status, COUNT(*)::bigint, MIN(created_at)
          FROM public.job_tasks
-         WHERE status IN ('queued', 'running')
+         WHERE status IN ('queued', 'running', 'awaiting_session')
          GROUP BY task_type, status",
     )
     .fetch_all(pool)
@@ -389,6 +400,7 @@ fn merge_group_task_counts(
                 };
             }
             "running" => entry.running += total,
+            "awaiting_session" => entry.awaiting_session += total,
             _ => {}
         }
     }

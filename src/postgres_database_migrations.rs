@@ -140,8 +140,14 @@ mod tests {
 
     #[test]
     fn postgres_migrator_has_an_independent_baseline() {
-        assert_eq!(MIGRATOR.iter().count(), 26);
+        assert_eq!(MIGRATOR.iter().count(), 27);
         assert_eq!(MIGRATOR.iter().next().expect("baseline").version, 1);
+        let sessions = MIGRATOR
+            .iter()
+            .find(|migration| migration.version == 27)
+            .expect("llm session migration");
+        assert!(sessions.sql.contains("public.llm_sessions"));
+        assert!(sessions.sql.contains("session_id"));
         let content = MIGRATOR
             .iter()
             .find(|migration| migration.version == 6)

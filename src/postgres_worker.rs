@@ -57,6 +57,49 @@ impl TaskExecutorRegistry {
     }
 }
 
+/// Returned by an executor that cannot start its model work because no session
+/// slot could be granted.
+///
+/// The runtime parks the task in `awaiting_session` instead of failing it: the
+/// task holds no execution slot while it waits, and the claim gate picks it up
+/// again once its backoff elapsed and a model has room again.
+#[derive(Debug)]
+pub(crate) struct AwaitingSession {
+    pub retry_after: chrono::Duration,
+}
+
+impl std::fmt::Display for AwaitingSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "no model session available")
+    }
+}
+
+impl std::error::Error for AwaitingSession {}
+
+/// Park a claimed task when its executor reported that it is waiting for a
+/// session, and report whether the error was that report. Any other error keeps
+/// the failure path.
+async fn park_awaiting_session(
+    pool: &PgPool,
+    runtime_owner_id: &str,
+    task_id: &str,
+    error: &anyhow::Error,
+) -> Result<bool> {
+    let Some(awaiting) = error.downcast_ref::<AwaitingSession>() else {
+        return Ok(false);
+    };
+    crate::postgres_jobs::defer_task_for_session(
+        pool,
+        task_id,
+        runtime_owner_id,
+        awaiting.retry_after,
+        Utc::now(),
+    )
+    .await
+    .with_context(|| format!("park task {task_id} awaiting a model session"))?;
+    Ok(true)
+}
+
 #[derive(Default)]
 pub struct TaskExecutorRegistryBuilder {
     handlers: HashMap<String, Arc<dyn TaskExecutor>>,
@@ -137,6 +180,9 @@ pub async fn run_once<E: TaskExecutor + ?Sized>(
             .with_context(|| format!("finalize succeeded task {} ({})", task.id, task.task_type))?;
         }
         Err(error) => {
+            if park_awaiting_session(pool, runtime_owner_id, &task.id, &error).await? {
+                return Ok(true);
+            }
             let message = error.to_string();
             crate::postgres_jobs::finalize_task(
                 pool,
@@ -221,6 +267,9 @@ async fn finish_claimed_task<E: TaskExecutor + ?Sized>(
             .with_context(|| format!("finalize succeeded task {} ({})", task.id, task.task_type))?;
         }
         Err(error) => {
+            if park_awaiting_session(pool, runtime_owner_id, &task.id, &error).await? {
+                return Ok(true);
+            }
             let message = error.to_string();
             crate::postgres_jobs::finalize_task(
                 pool,
@@ -360,6 +409,14 @@ async fn run_recovery_until_shutdown(pool: PgPool, mut shutdown: watch::Receiver
                     tracing::warn!(
                         %error,
                         "PostgreSQL expired task recovery failed; continuing"
+                    );
+                }
+                // A process that died mid-session would otherwise hold its
+                // model's slot forever: nothing else rewrites a running row.
+                if let Err(error) = crate::postgres_llm_sessions::recover_stale(&pool, Utc::now()).await {
+                    tracing::warn!(
+                        %error,
+                        "abandoned model session recovery failed; continuing"
                     );
                 }
             }
