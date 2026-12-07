@@ -43,7 +43,7 @@
 ## 修复顺序
 
 1. 管理读真实状态：去掉无 observation 时对当前 legacy 工作行的 `legacy_conflict` 合成，按真实状态与尝试数展示（REQ-PGCP-010）。
-2. 翻译投影发布 + 受众润色变体：翻译完成写投影，producer 补 `smart_public`/`smart_authorized`（REQ-PGCP-011）。
+2. 翻译投影发布：翻译完成写投影（REQ-PGCP-011，翻译侧由退役主题接管）；受众润色变体已由 PG producer 准入并执行（REQ-PGCP-005）。
 3. 既有 366 条输出回填为投影：零新增尝试、按 identity + `source_hash` 幂等写入。
 4. 翻译 admission 迁入全局生产者；按用户端点变适配器。
 5. 退役旧 `translation.generate` 自动入队（SQLite 退役 PR 4 的功能门禁）。
@@ -53,7 +53,7 @@
 - 契约抽取：`build_prompt`/`validate_output` 已共用，但失败分类仍分属于两条链路。
 - PG admission：请求关联、缓存命中与 supersede 仍走 `translation.generate` 路径；Release 阅读变体与整篇日报润色有了 PG 侧准入。
 - 生产入口：`/api/translate/requests` 仍写 `translation_work_items`；全局通路尚未切换。
-- 润色/阅读：`smart_public`/`smart_authorized` 需要 PostgreSQL evidence producer；公告与通知未接入。
+- 润色/阅读：Release 阅读变体（`smart_public`/`smart_authorized`）已由 PG worker 执行并发布投影（admission 写 `evidence_status = 'not_required'`，领取直接接受）；公告与通知的润色适配仍未接入。
 - 指标：worker 目前只有结构化日志，未接 Prometheus 计数。
 - 退役 legacy `translation.generate` 自动入队尚未开始。
 - 管理读模型：切换后翻译只落按用户工作行且无 observation，管理端与活动图把它合成为 `legacy_conflict`；`REQ-PGCP-010` 未实现（2026-11-25 实测 48/48 活动 cell 为中性）。

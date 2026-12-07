@@ -7,7 +7,7 @@
 ## Context and Scope
 
 - Context: 全局翻译与润色流水线（`content_processing`）目前只有 SQLite 写入实现。PostgreSQL 运行时切换后，读路径已经从 `content_current_result_projections` 取内容，但没有任何生产者继续写入工作项、尝试事件和结果投影，导致切换后的内容面停更。
-- In scope: PostgreSQL 原生的全局内容 admission、claim/lease、provider 调用、输出契约、结果投影发布、失败恢复、调度接线与自动生产入口；覆盖 Release 润色/阅读、公告与通知的润色。Release 与公告读侧沿用 `postgres_content_overlay` 的投影；翻译 pipeline 与通知翻译读取随退役删除。
+- In scope: PostgreSQL 原生的全局内容 admission、claim/lease、provider 调用、输出契约、结果投影发布、失败恢复、调度接线与自动生产入口；覆盖 Release 润色/阅读、公告与通知的润色、整篇日报润色。Release 与公告读侧沿用 `postgres_content_overlay` 的投影；翻译 pipeline 与通知翻译读取随退役删除。
 - Out of scope: 修改现有 Release 润色的 prompt 与输出字段契约；日报内容生成（窗口、快照、release memberships）；重新设计管理端读模型；SQLite 历史数据回填。
 - 删除退役 SQLite 运行时代码、schema 收敛与共用核心抽取由 [`../sqlite-runtime-retirement/SPEC.md`](../sqlite-runtime-retirement/SPEC.md) 拥有；本主题只拥有功能等价与读侧真实状态。
 
@@ -166,7 +166,7 @@
 
 - Method: 对刚完成润色的 Release 读取公开详情与已授权详情。
 - covers: `REQ-PGCP-011`, `REQ-GTP-RESULTS`
-- Pass condition: `smart.status=ready` 且标题/摘要与投影一致；无全局投影时不再返回 `missing`；投影源哈希与身份一致。
+- Pass condition: `smart.status=ready` 且标题/摘要与投影一致；无全局投影时不再返回 `missing`；投影源哈希与身份一致；Release 的 legacy `smart` 工作不可领取、存量非终态行由 recovery loop 的扫描置为 `superseded`，公告的 `smart` 不受影响。
 
 ## Related ADRs
 
