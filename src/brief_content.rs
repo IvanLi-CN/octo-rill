@@ -360,11 +360,21 @@ pub(crate) fn is_canonical_repo_heading_line(line: &str) -> bool {
 }
 
 pub(crate) fn is_canonical_release_line(line: &str) -> bool {
-    if !line.starts_with("- [") || line.contains("[GitHub Release](") {
+    if !line.starts_with("- [") {
         return false;
     }
 
-    first_markdown_link_target(line.trim_start_matches("- "))
+    let trimmed = line.trim_start_matches("- ");
+    let Some(text_end) = trimmed.find("](") else {
+        return false;
+    };
+    // The escaped title sits inside the primary link, so only the text after it
+    // can carry the retired duplicate entry the polish contract forbids.
+    if trimmed[text_end + 2..].contains("[GitHub Release](") {
+        return false;
+    }
+
+    first_markdown_link_target(trimmed)
         .and_then(parse_internal_release_ref)
         .is_some()
 }
@@ -1410,6 +1420,36 @@ mod tests {
         );
 
         assert!(!preserves_social_summary_items(source, candidate));
+    }
+
+    /// A Release whose title reads `GitHub Release` is the one title that could
+    /// be mistaken for the retired duplicate entry: the engine's own line must
+    /// stay canonical, refresh-stable and polish-acceptable.
+    #[test]
+    fn a_release_titled_github_release_stays_canonical() {
+        let repo = RepoRendered {
+            full_name: "acme/rocket".to_owned(),
+            releases: vec![ReleaseRendered {
+                release_id: 42,
+                title: "GitHub Release".to_owned(),
+                html_url: "https://github.com/acme/rocket/releases/tag/v1.0".to_owned(),
+                published_at: "2026-02-20T09:00:00Z".to_owned(),
+                is_prerelease: false,
+                reading_version: None,
+                bullets: vec![BriefReleaseChange {
+                    text: "修复若干问题".to_owned(),
+                    versions: Vec::new(),
+                    references: Vec::new(),
+                }],
+                status_label: None,
+            }],
+        };
+
+        let markdown = build_brief_markdown(&[repo], &SocialSummaryRendered::default());
+        assert!(markdown.contains("- [GitHub Release]("));
+        assert!(brief_content_is_canonical(&markdown));
+        assert!(!brief_content_needs_refresh(&markdown));
+        assert!(preserves_release_detail_presence(&markdown, &markdown));
     }
 
     #[test]
