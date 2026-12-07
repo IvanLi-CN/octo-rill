@@ -25,12 +25,14 @@ import {
 	ADMIN_JOBS_BASE_PATH,
 	ADMIN_SUBSCRIPTION_SETTINGS_AUTO_OPEN_SESSION_KEY,
 	DEFAULT_AI_RECORD_ROUTE_FILTERS,
+	DEFAULT_REALTIME_ROUTE_FILTERS,
 	buildAdminJobsRouteUrl,
 	parseLlmCallRouteFilters,
 	parseAdminJobsRoute,
 	type AdminJobsPrimaryTab,
 	type AdminJobsRouteState,
 	type LlmCallRouteFilters,
+	type RealtimeRouteFilters,
 } from "@/admin/jobsRouteState";
 import {
 	type AdminLlmCallDetailResponse,
@@ -1418,6 +1420,12 @@ type RealtimeStatusFilter =
 	| "succeeded"
 	| "canceled";
 
+function isRealtimeStatusFilter(value: string): value is RealtimeStatusFilter {
+	return REALTIME_STATUS_FILTER_OPTIONS.some(
+		(option) => option.value === value,
+	);
+}
+
 const DEFAULT_LLM_CALL_ROUTE_FILTERS = parseLlmCallRouteFilters({});
 
 const TASK_PAGE_SIZE = 20;
@@ -2129,6 +2137,9 @@ export function JobManagement({
 		demoSnapshot.shareState.sceneId === "admin-jobs-running"
 			? `llm:${demoSnapshot.shareState.llmDataCase}:${demoSnapshot.shareState.llmNetworkProfile}`
 			: "live:llm";
+	const routeRealtimeFilters =
+		routeState.realtimeFilters ?? DEFAULT_REALTIME_ROUTE_FILTERS;
+	const latestRealtimeFiltersRef = useRef(routeRealtimeFilters);
 	const routeLlmCallFilters =
 		routeState.llmCallFilters ?? DEFAULT_LLM_CALL_ROUTE_FILTERS;
 	const latestLlmCallRouteFiltersRef = useRef(routeLlmCallFilters);
@@ -2579,6 +2590,44 @@ export function JobManagement({
 			setUncontrolledRouteState(nextRoute);
 		},
 		[onNavigateRoute],
+	);
+
+	// The drill-down writes its filters into the route, because navigating this
+	// page remounts it: local state would not survive the navigation.
+	useEffect(() => {
+		latestRealtimeFiltersRef.current = routeRealtimeFilters;
+		setStatusFilter(
+			isRealtimeStatusFilter(routeRealtimeFilters.status)
+				? routeRealtimeFilters.status
+				: "all",
+		);
+		setConsumerGroupFilter(routeRealtimeFilters.consumerGroup);
+		setTaskPage(1);
+	}, [routeRealtimeFilters.status, routeRealtimeFilters.consumerGroup]);
+
+	const updateRealtimeRouteFilters = useCallback(
+		(
+			nextFilters: Partial<RealtimeRouteFilters>,
+			options?: { replace?: boolean },
+		) => {
+			const mergedFilters = {
+				...latestRealtimeFiltersRef.current,
+				...nextFilters,
+			};
+			latestRealtimeFiltersRef.current = mergedFilters;
+			setTaskPage(1);
+			navigateAdminJobsRoute(
+				{
+					primaryTab: "realtime",
+					taskDrawerRoute: null,
+					drawerFromTab: null,
+					subscriptionDetailTaskId: null,
+					realtimeFilters: mergedFilters,
+				},
+				options,
+			);
+		},
+		[navigateAdminJobsRoute],
 	);
 
 	useEffect(() => {
@@ -4201,16 +4250,9 @@ export function JobManagement({
 			if (segment !== "queued" && segment !== "running") {
 				return;
 			}
-			setConsumerGroupFilter(groupKey);
-			setStatusFilter(segment);
-			setTaskPage(1);
-			navigateAdminJobsRoute({
-				primaryTab: "realtime",
-				taskDrawerRoute: null,
-				drawerFromTab: null,
-			});
+			updateRealtimeRouteFilters({ status: segment, consumerGroup: groupKey });
 		},
-		[navigateAdminJobsRoute],
+		[updateRealtimeRouteFilters],
 	);
 
 	const streamLabel =
@@ -4332,8 +4374,7 @@ export function JobManagement({
 									<FilterSelect
 										value={statusFilter}
 										onValueChange={(nextValue) => {
-											setTaskPage(1);
-											setStatusFilter(nextValue);
+											updateRealtimeRouteFilters({ status: nextValue });
 										}}
 										options={REALTIME_STATUS_FILTER_OPTIONS}
 										placeholder="状态筛选"
@@ -4354,8 +4395,7 @@ export function JobManagement({
 												aria-label="清除消费组筛选"
 												className="text-sky-900/70 hover:text-sky-900 dark:text-sky-100/70 dark:hover:text-sky-100"
 												onClick={() => {
-													setConsumerGroupFilter("");
-													setTaskPage(1);
+													updateRealtimeRouteFilters({ consumerGroup: "" });
 												}}
 											>
 												×

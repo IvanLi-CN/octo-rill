@@ -4448,7 +4448,11 @@ test("skipped subscription workflow renders skipped semantics", async ({
 			exact: true,
 		}),
 	).toBeVisible();
-	await expect(page.getByText("等待")).toHaveCount(0);
+	// The queue view above the tabs renders "最老等待" too; this assertion is
+	// about the workflow's own stage badges, so scope it to them.
+	await expect(
+		page.locator("[data-slot='badge']").getByText("等待"),
+	).toHaveCount(0);
 	await expect(
 		page.locator("[data-slot='badge']").getByText("成功"),
 	).toHaveCount(0);
