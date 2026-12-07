@@ -617,6 +617,98 @@ async fn publish_failure(
     Ok(())
 }
 
+/// The attempt-scoped context of one content-stage provider call.
+struct ContentStageCall<'a> {
+    pool: &'a PgPool,
+    http: &'a Client,
+    ai_config: &'a AiConfig,
+    work: &'a ClaimedWork,
+    claim: &'a Claim,
+    source_revision: &'a str,
+    system: &'a str,
+    user: &'a str,
+}
+
+impl ContentStageCall<'_> {
+    async fn run(
+        &self,
+        source: &str,
+        max_tokens: u32,
+        route: &[String],
+        role: Option<&str>,
+        call_ordinal_base: i64,
+    ) -> Result<postgres_translate::AuditedCompletion, postgres_translate::CompletionFailure> {
+        let admission = ContentProviderAdmission {
+            pool: self.pool,
+            work_item_id: &self.work.id,
+            attempt_event_id: &self.claim.attempt_event_id,
+            attempt_no: i64::from(self.work.attempt_count),
+            lease_owner: LEASE_OWNER,
+            source_hash: &self.work.source_hash,
+            source_revision_json: self.source_revision,
+            call_ordinal_base,
+        };
+        postgres_translate::complete_with_audit(
+            self.pool,
+            self.http,
+            self.ai_config,
+            postgres_translate::CompletionRequest {
+                source,
+                requested_by: None,
+                parent_task: None,
+                system: self.system,
+                user: self.user,
+                max_tokens,
+                route_snapshot: Some(route),
+                role,
+            },
+            Some(&admission),
+        )
+        .await
+    }
+}
+
+/// Classify a provider failure for the work item.
+///
+/// A configuration verdict that arrives after the attempt already received a
+/// provider answer is not a configuration block: the routed models ran out of
+/// callable candidates mid-attempt. Parking the item as `blocked_config` would
+/// strand work the retry ladder can still finish, so it is reported as the
+/// contract failure it is. Genuine credential/quota verdicts and a first call
+/// no model can serve stay parked.
+fn provider_failure_outcome(
+    failure: &postgres_translate::LlmFailure,
+    provider_answered: bool,
+) -> FailureOutcome {
+    let route_exhausted = failure.class == crate::llm_contract::LlmFailureClass::Configuration
+        && failure.disposition.is_none()
+        && provider_answered;
+    FailureOutcome {
+        class: if route_exhausted {
+            "output_contract_invalid".to_owned()
+        } else {
+            failure.class.as_str().to_owned()
+        },
+        summary: if route_exhausted {
+            crate::translation_error::translation_error_summary(Some(
+                "global content output did not satisfy its contract",
+            ))
+        } else {
+            crate::translation_error::translation_error_summary(Some(&failure.message))
+        },
+        disposition: failure.disposition,
+    }
+}
+
+/// The failure for a provider response the request budget cut short.
+fn truncated_outcome() -> FailureOutcome {
+    FailureOutcome {
+        class: "output_truncated".to_owned(),
+        summary: Some("global content output was truncated".to_owned()),
+        disposition: None,
+    }
+}
+
 /// Run one claimed work item end to end.
 async fn execute(pool: &PgPool, http: &Client, ai_config: &AiConfig, claim: &Claim) -> Result<()> {
     let work = &claim.work;
@@ -655,55 +747,84 @@ async fn execute(pool: &PgPool, http: &Client, ai_config: &AiConfig, claim: &Cla
             work.pipeline,
             role.unwrap_or("primary")
         );
-        let admission = ContentProviderAdmission {
-            pool,
-            work_item_id: &work.id,
-            attempt_event_id: &claim.attempt_event_id,
-            attempt_no: i64::from(work.attempt_count),
-            lease_owner: LEASE_OWNER,
-            source_hash: &work.source_hash,
-            source_revision_json: &source_revision,
-            call_ordinal_base,
-        };
-        let completion = match postgres_translate::complete_with_audit(
+        let call = ContentStageCall {
             pool,
             http,
             ai_config,
-            postgres_translate::CompletionRequest {
-                source: &source,
-                requested_by: None,
-                parent_task: None,
-                system: &system,
-                user: &user,
-                max_tokens: GLOBAL_MAX_TOKENS,
-                route_snapshot: Some(&route_snapshot),
+            work,
+            claim,
+            source_revision: &source_revision,
+            system: &system,
+            user: &user,
+        };
+        let mut completion = match call
+            .run(
+                &source,
+                GLOBAL_MAX_TOKENS,
+                &route_snapshot,
                 role,
-            },
-            Some(&admission),
-        )
-        .await
+                call_ordinal_base,
+            )
+            .await
         {
             Ok(completion) => completion,
             Err(postgres_translate::CompletionFailure::LeaseLost) => return Ok(()),
-            Err(postgres_translate::CompletionFailure::Provider(failure)) => {
-                return publish_failure(
-                    pool,
-                    claim,
-                    FailureOutcome {
-                        class: failure.class.as_str().to_owned(),
-                        summary: crate::translation_error::translation_error_summary(Some(
-                            &failure.message,
-                        )),
-                        disposition: failure.disposition,
-                    },
-                    &completions,
-                )
-                .await;
+            Err(postgres_translate::CompletionFailure::Provider {
+                failure,
+                attempts_used,
+            }) => {
+                if !failure.is_length_truncated() {
+                    return publish_failure(
+                        pool,
+                        claim,
+                        provider_failure_outcome(&failure, !completions.is_empty()),
+                        &completions,
+                    )
+                    .await;
+                }
+                // The provider stopped at the request budget before writing any
+                // content (reasoning models spend it first): retry once at the
+                // larger recovery budget instead of reporting an empty answer.
+                // The failed walk already admitted `attempts_used` requests, so
+                // the recovery continues this attempt's ordinal sequence.
+                call_ordinal_base = call_ordinal_base.saturating_add(attempts_used);
+                let recovery_source = format!(
+                    "content_processing.global.{}.stage.content_output.role.length_recovery",
+                    work.pipeline
+                );
+                let recovered = match call
+                    .run(
+                        &recovery_source,
+                        LENGTH_RECOVERY_MAX_TOKENS,
+                        &route_snapshot,
+                        Some("length_recovery"),
+                        call_ordinal_base,
+                    )
+                    .await
+                {
+                    Ok(recovered) => recovered,
+                    Err(postgres_translate::CompletionFailure::LeaseLost) => return Ok(()),
+                    Err(postgres_translate::CompletionFailure::Provider { failure, .. }) => {
+                        // A recovery call that answered without content keeps its own
+                        // verdict: only a budget truncation is `output_truncated`,
+                        // everything else is classified like any other failure.
+                        let outcome = if failure.is_length_truncated() {
+                            truncated_outcome()
+                        } else {
+                            provider_failure_outcome(&failure, true)
+                        };
+                        return publish_failure(pool, claim, outcome, &completions).await;
+                    }
+                };
+                if recovered.finish_reason.as_deref() == Some("length") {
+                    completions.push(recovered);
+                    return publish_failure(pool, claim, truncated_outcome(), &completions).await;
+                }
+                recovered
             }
         };
         call_ordinal_base = call_ordinal_base.saturating_add(completion.attempts_used);
         attempted_models.push(completion.model.clone());
-        let mut completion = completion;
 
         if completion.finish_reason.as_deref() == Some("length") {
             let recovery_model = completion.model.clone();
@@ -713,66 +834,34 @@ async fn execute(pool: &PgPool, http: &Client, ai_config: &AiConfig, claim: &Cla
                 work.pipeline
             );
             let recovery_route = [recovery_model];
-            let recovery_admission = ContentProviderAdmission {
-                pool,
-                work_item_id: &work.id,
-                attempt_event_id: &claim.attempt_event_id,
-                attempt_no: i64::from(work.attempt_count),
-                lease_owner: LEASE_OWNER,
-                source_hash: &work.source_hash,
-                source_revision_json: &source_revision,
-                call_ordinal_base,
-            };
-            completion = match postgres_translate::complete_with_audit(
-                pool,
-                http,
-                ai_config,
-                postgres_translate::CompletionRequest {
-                    source: &recovery_source,
-                    requested_by: None,
-                    parent_task: None,
-                    system: &system,
-                    user: &user,
-                    max_tokens: LENGTH_RECOVERY_MAX_TOKENS,
-                    route_snapshot: Some(&recovery_route),
-                    role: Some("length_recovery"),
-                },
-                Some(&recovery_admission),
-            )
-            .await
+            completion = match call
+                .run(
+                    &recovery_source,
+                    LENGTH_RECOVERY_MAX_TOKENS,
+                    &recovery_route,
+                    Some("length_recovery"),
+                    call_ordinal_base,
+                )
+                .await
             {
                 Ok(completion) => completion,
                 Err(postgres_translate::CompletionFailure::LeaseLost) => return Ok(()),
-                Err(postgres_translate::CompletionFailure::Provider(failure)) => {
-                    return publish_failure(
-                        pool,
-                        claim,
-                        FailureOutcome {
-                            class: failure.class.as_str().to_owned(),
-                            summary: crate::translation_error::translation_error_summary(Some(
-                                &failure.message,
-                            )),
-                            disposition: failure.disposition,
-                        },
-                        &completions,
-                    )
-                    .await;
+                Err(postgres_translate::CompletionFailure::Provider { failure, .. }) => {
+                    // A recovery that answers with no content settles the
+                    // truncation verdict itself, exactly like the empty-primary
+                    // arm above; any other failure keeps its own classification.
+                    let outcome = if failure.is_length_truncated() {
+                        truncated_outcome()
+                    } else {
+                        provider_failure_outcome(&failure, !completions.is_empty())
+                    };
+                    return publish_failure(pool, claim, outcome, &completions).await;
                 }
             };
             call_ordinal_base = call_ordinal_base.saturating_add(completion.attempts_used);
             if completion.finish_reason.as_deref() == Some("length") {
                 completions.push(completion);
-                return publish_failure(
-                    pool,
-                    claim,
-                    FailureOutcome {
-                        class: "output_truncated".to_owned(),
-                        summary: Some("global content output was truncated".to_owned()),
-                        disposition: None,
-                    },
-                    &completions,
-                )
-                .await;
+                return publish_failure(pool, claim, truncated_outcome(), &completions).await;
             }
         }
 
@@ -888,6 +977,13 @@ pub(crate) async fn recover_expired_leases(pool: &PgPool) -> Result<u64> {
 /// So a row is released when its blocking attempt never reached a provider (the
 /// "nothing was callable" block a park produces), or when the persisted route
 /// changed since admission and a model can now be called.
+///
+/// One more case reached production: an attempt that already received a provider
+/// answer, then could not call another candidate while the contract fallbacks ran
+/// out. That is a contract failure, not a configuration block, but it was recorded
+/// as `configuration` with an admission row, so neither earlier arm released it.
+/// Such a row is released too: the blocking attempt recorded a successful provider
+/// call, so no upstream verdict is waiting for an operator.
 pub(crate) async fn unblock_reconfigured_work(pool: &PgPool, fallback_model: &str) -> Result<u64> {
     let Ok(route) = postgres_translate::attempt_route_for_runtime(pool, fallback_model).await
     else {
@@ -915,6 +1011,28 @@ pub(crate) async fn unblock_reconfigured_work(pool: &PgPool, fallback_model: &st
                       FROM public.content_attempt_provider_admissions admission
                       WHERE admission.work_item_id = blocked.id
                         AND admission.attempt_no = blocked.attempt_count::bigint
+                  )
+                  OR (
+                      -- A credential or quota verdict is an operator problem:
+                      -- those rows keep waiting for a configuration update.
+                      NOT EXISTS (
+                          SELECT 1
+                          FROM public.content_attempt_events completed
+                          WHERE completed.work_item_id = blocked.id
+                            AND completed.attempt_no = blocked.attempt_count
+                            AND completed.event_type = 'attempt_completed'
+                            AND completed.retry_disposition IS NOT NULL
+                      )
+                      AND EXISTS (
+                          SELECT 1
+                          FROM public.content_attempt_llm_calls call
+                          JOIN public.content_attempt_events started
+                            ON started.id = call.attempt_event_id
+                          WHERE started.work_item_id = blocked.id
+                            AND started.attempt_no = blocked.attempt_count
+                            AND started.event_type = 'attempt_started'
+                            AND call.status = 'succeeded'
+                      )
                   )
               )
             ORDER BY blocked.updated_at
@@ -2011,6 +2129,42 @@ mod tests {
         assert!(is_retryable("output_truncated", 10));
     }
 
+    fn configuration_failure(disposition: Option<&'static str>) -> postgres_translate::LlmFailure {
+        postgres_translate::LlmFailure {
+            class: crate::llm_contract::LlmFailureClass::Configuration,
+            message: "LLM configuration or request rejected".to_owned(),
+            disposition,
+            finish_reason: None,
+        }
+    }
+
+    #[test]
+    fn route_exhaustion_after_a_provider_answer_is_a_contract_failure() {
+        let outcome = provider_failure_outcome(&configuration_failure(None), true);
+        assert_eq!(outcome.class, "output_contract_invalid");
+        assert_eq!(outcome.disposition, None);
+    }
+
+    #[test]
+    fn an_unserved_route_still_blocks_the_work_item() {
+        let outcome = provider_failure_outcome(&configuration_failure(None), false);
+        assert_eq!(outcome.class, "configuration");
+    }
+
+    #[test]
+    fn a_credential_verdict_keeps_the_item_parked() {
+        let outcome = provider_failure_outcome(&configuration_failure(Some("credential")), true);
+        assert_eq!(outcome.class, "configuration");
+        assert_eq!(outcome.disposition, Some("credential"));
+    }
+
+    #[test]
+    fn truncated_provider_output_is_reported_as_truncation() {
+        let outcome = truncated_outcome();
+        assert_eq!(outcome.class, "output_truncated");
+        assert!(outcome.summary.is_some());
+    }
+
     #[test]
     fn contract_fallback_route_skips_attempted_models() {
         let route = vec!["m1".to_owned(), "m2".to_owned(), "m3".to_owned()];
@@ -2185,9 +2339,31 @@ mod tests {
                         // recovery call is answered normally.
                         let truncate = user.contains("truncate once")
                             && truncated.lock().is_ok_and(|mut seen| seen.insert(user.clone()));
+                        // A response the request budget cut short carries no
+                        // content: the provider stops with `finish_reason=length`
+                        // and answers only on the recovery call at 6,000 tokens.
+                        let empty_truncate = user.contains("empty length")
+                            && truncated.lock().is_ok_and(|mut seen| seen.insert(user.clone()));
+                        // A model that writes no content at any budget keeps
+                        // truncating, so its recovery call truncates too.
+                        let always_empty = user.contains("empty budget always");
+                        // A model that truncates once with content and then writes
+                        // nothing at the recovery budget: the success-path recovery
+                        // truncation.
+                        let empty_on_recovery = user.contains("empty recovery")
+                            && payload["max_tokens"]
+                                .as_u64()
+                                .is_some_and(|limit| limit >= 6000);
                         let index = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        let finish_reason = if truncate { "length" } else { "stop" };
-                        let content = if is_reading {
+                        let finish_reason =
+                            if truncate || empty_truncate || always_empty || empty_on_recovery {
+                            "length"
+                        } else {
+                            "stop"
+                        };
+                        let content = if empty_truncate || always_empty || empty_on_recovery {
+                            String::new()
+                        } else if is_reading {
                             serde_json::to_string(&json!({
                                 "title_zh": "项目 v1 发布",
                                 "summary_md": "- 每轮最多处理 10 批",
@@ -2475,6 +2651,156 @@ mod tests {
 
             let next = claim_next(&pool, "m1").await?;
             assert!(next.is_none(), "a ready work item is not claimable again");
+
+            // A response the request budget cut short carries no content at all.
+            // The worker must still spend its single 6,000-token recovery instead
+            // of reporting an empty answer, and the failed call keeps the upstream
+            // `finish_reason`. The recovery needs its own admission ordinal, so the
+            // failed walk's provider call must not be charged twice.
+            let empty = serde_json::to_string(&json!({
+                "source_blocks": [
+                    {"slot": "metadata", "text": "acme/demo\nv1"},
+                    {"slot": "title", "text": "v1"},
+                    {"slot": "body_markdown", "text": "Release notes body empty length stop"}
+                ],
+                "target_slots": ["title_zh", "summary_md"]
+            }))?;
+            sqlx::query(
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, cache_hit, token_estimate, attempt_count, evidence_status, created_at, updated_at) VALUES ('empty-length-work', 'release', '47', 'polishing', 'smart', 'zh-CN', 'empty-length', $1, 'postgres-default', $2, 'fingerprint', 'queued', 0, DEFAULT, 0, 0, 'not_required', now(), now())",
+            )
+            .bind(GLOBAL_PROTOCOL_VERSION)
+            .bind(&empty)
+            .execute(&pool)
+            .await?;
+            let empty_work = claim_next(&pool, "m1")
+                .await?
+                .expect("empty length work is claimable");
+            execute(&pool, &http, &ai, &empty_work).await?;
+            let empty_status: String = sqlx::query_scalar(
+                "SELECT status FROM public.content_work_items WHERE id = 'empty-length-work'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                empty_status, "ready",
+                "a response the budget cut short is recovered, not reported as empty"
+            );
+            let empty_admissions: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.content_attempt_provider_admissions WHERE work_item_id = 'empty-length-work'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                empty_admissions, 2,
+                "primary and length-recovery requests both need an admission fact"
+            );
+            let truncated_finish: Option<String> = sqlx::query_scalar(
+                "SELECT finish_reason FROM public.llm_calls WHERE failure_class = 'empty_content' ORDER BY created_at DESC LIMIT 1",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                truncated_finish.as_deref(),
+                Some("length"),
+                "the failed call keeps the upstream finish_reason"
+            );
+            let empty_links: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.content_attempt_llm_calls call JOIN public.content_attempt_events event ON event.id = call.attempt_event_id WHERE event.work_item_id = 'empty-length-work'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                empty_links, 1,
+                "the recovery call that produced the published output is linked"
+            );
+
+            // A model that writes no content at any budget: the single recovery
+            // truncates too, so the attempt is `output_truncated` — and the call
+            // that spent 6,000 tokens stays in the attempt audit.
+            let always = serde_json::to_string(&json!({
+                "source_blocks": [
+                    {"slot": "metadata", "text": "acme/demo\nv1"},
+                    {"slot": "title", "text": "v1"},
+                    {"slot": "body_markdown", "text": "Release notes body empty budget always"}
+                ],
+                "target_slots": ["title_zh", "summary_md"]
+            }))?;
+            sqlx::query(
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, cache_hit, token_estimate, attempt_count, evidence_status, created_at, updated_at) VALUES ('always-empty-work', 'release', '48', 'polishing', 'smart', 'zh-CN', 'always-empty', $1, 'postgres-default', $2, 'fingerprint', 'queued', 0, DEFAULT, 0, 0, 'not_required', now(), now())",
+            )
+            .bind(GLOBAL_PROTOCOL_VERSION)
+            .bind(&always)
+            .execute(&pool)
+            .await?;
+            let always_work = claim_next(&pool, "m1")
+                .await?
+                .expect("always-empty work is claimable");
+            execute(&pool, &http, &ai, &always_work).await?;
+            let always_state: (String, Option<String>) = sqlx::query_as(
+                "SELECT status, failure_class FROM public.content_work_items WHERE id = 'always-empty-work'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(always_state.0, "queued");
+            assert_eq!(always_state.1.as_deref(), Some("output_truncated"));
+            let always_admissions: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.content_attempt_provider_admissions WHERE work_item_id = 'always-empty-work'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                always_admissions, 2,
+                "the recovery is issued exactly once, even when it truncates too"
+            );
+            let always_links: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.content_attempt_llm_calls call JOIN public.content_attempt_events event ON event.id = call.attempt_event_id WHERE event.work_item_id = 'always-empty-work'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                always_links, 0,
+                "a call that failed the contract is audited as a failed call, not as a success link"
+            );
+            let truncated_recoveries: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.llm_calls WHERE source = 'content_processing.global.polishing.stage.content_output.role.length_recovery' AND failure_class = 'empty_content' AND finish_reason = 'length'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                truncated_recoveries, 1,
+                "the 6,000-token recovery that truncated too stays in the call audit"
+            );
+            // A primary response that truncates with content and a recovery that
+            // writes nothing: the recovery settles the truncation verdict.
+            let truncated_recovery = serde_json::to_string(&json!({
+                "source_blocks": [
+                    {"slot": "metadata", "text": "acme/demo\nv1"},
+                    {"slot": "title", "text": "v1"},
+                    {"slot": "body_markdown", "text": "Release notes body truncate once empty recovery"}
+                ],
+                "target_slots": ["title_zh", "summary_md"]
+            }))?;
+            sqlx::query(
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, cache_hit, token_estimate, attempt_count, evidence_status, created_at, updated_at) VALUES ('recovery-empty-work', 'release', '49', 'polishing', 'smart', 'zh-CN', 'recovery-empty', $1, 'postgres-default', $2, 'fingerprint', 'queued', 0, DEFAULT, 0, 0, 'not_required', now(), now())",
+            )
+            .bind(GLOBAL_PROTOCOL_VERSION)
+            .bind(&truncated_recovery)
+            .execute(&pool)
+            .await?;
+            let recovery_work = claim_next(&pool, "m1")
+                .await?
+                .expect("recovery-empty work is claimable");
+            execute(&pool, &http, &ai, &recovery_work).await?;
+            let recovery_state: (String, Option<String>) = sqlx::query_as(
+                "SELECT status, failure_class FROM public.content_work_items WHERE id = 'recovery-empty-work'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                recovery_state.1.as_deref(),
+                Some("output_truncated"),
+                "a recovery that truncates reports truncation, not an empty answer"
+            );
             Ok::<_, anyhow::Error>(())
         }
         .await;
@@ -2499,7 +2825,7 @@ mod tests {
             CREATE TABLE public.content_work_identity_members(work_item_id text PRIMARY KEY, identity_id text NOT NULL, canonical_resource_type text NOT NULL, canonical_resource_id text NOT NULL, pipeline text NOT NULL, variant text NOT NULL, target_lang text NOT NULL, source_hash text NOT NULL, protocol_version text NOT NULL, linked_at text NOT NULL, UNIQUE (identity_id, work_item_id));
             CREATE TABLE public.content_result_projections(id text PRIMARY KEY, canonical_resource_type text NOT NULL, canonical_resource_id text NOT NULL, pipeline text NOT NULL, variant text NOT NULL, target_lang text NOT NULL, protocol_version text NOT NULL, model_profile text NOT NULL, source_hash text NOT NULL, work_item_id text NOT NULL, active_work_item_id text, payload_json text NOT NULL, published_at text NOT NULL, updated_at text NOT NULL, UNIQUE (canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, protocol_version, model_profile, source_hash));
             CREATE TABLE public.content_current_result_projections(identity_id text PRIMARY KEY, work_item_id text NOT NULL, active_work_item_id text, source_projection_id text, payload_json text NOT NULL, published_at text NOT NULL, updated_at text NOT NULL);
-            CREATE TABLE public.content_attempt_events(id text PRIMARY KEY, work_item_id text NOT NULL, attempt_no bigint NOT NULL, trigger text NOT NULL, event_type text NOT NULL, result_status text, error_code text, error_summary text, failure_class text, retry_eligible bigint NOT NULL DEFAULT 0, next_retry_at text, duration_ms bigint, token_count bigint, cost_microunits bigint, created_at text NOT NULL, configuration_snapshot_json text, route_snapshot_json text, configuration_fingerprint text, UNIQUE (work_item_id, attempt_no, event_type));
+            CREATE TABLE public.content_attempt_events(id text PRIMARY KEY, work_item_id text NOT NULL, attempt_no bigint NOT NULL, trigger text NOT NULL, event_type text NOT NULL, result_status text, error_code text, error_summary text, failure_class text, retry_disposition text, retry_eligible bigint NOT NULL DEFAULT 0, next_retry_at text, duration_ms bigint, token_count bigint, cost_microunits bigint, created_at text NOT NULL, configuration_snapshot_json text, route_snapshot_json text, configuration_fingerprint text, UNIQUE (work_item_id, attempt_no, event_type));
             CREATE TABLE public.content_processing_control(id integer PRIMARY KEY, mode text NOT NULL, switch_token text, updated_at text NOT NULL);
             INSERT INTO public.content_processing_control(id, mode, updated_at) VALUES (1, 'global', now()::text);
             CREATE TABLE public.content_identity_upgrade_control(id bigint PRIMARY KEY, status text NOT NULL, phase text NOT NULL);
@@ -2508,6 +2834,7 @@ mod tests {
             INSERT INTO public.admin_runtime_settings(id, llm_models_json) VALUES (1, '["m1"]');
             CREATE TABLE public.llm_model_health(model text PRIMARY KEY, relevant_failure_count integer NOT NULL DEFAULT 0, window_started_at timestamptz, cooldown_until timestamptz, last_failure_class text, last_failure_at timestamptz, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL);
             CREATE TABLE public.content_attempt_provider_admissions(id text PRIMARY KEY, attempt_event_id text NOT NULL, work_item_id text NOT NULL, attempt_no bigint NOT NULL, call_ordinal bigint NOT NULL, relation_role text NOT NULL, source_hash text NOT NULL, source_revision_json text NOT NULL DEFAULT '{}', admitted_at text NOT NULL, UNIQUE (attempt_event_id, call_ordinal));
+            CREATE TABLE public.content_attempt_llm_calls(id text PRIMARY KEY, attempt_event_id text NOT NULL, provider_call_id text NOT NULL, model text NOT NULL, status text NOT NULL, duration_ms bigint, input_tokens bigint, output_tokens bigint, cost_microunits bigint, error_code text, error_summary text, created_at text NOT NULL, UNIQUE (attempt_event_id, provider_call_id));
             INSERT INTO public.repo_releases(release_id, repo_id, html_url, tag_name, name, body, updated_at)
               VALUES (42, 7, 'https://github.com/acme/demo/releases/tag/v1', 'v1', 'v1', 'Release notes body', '2026-11-24T00:00:00Z');
             CREATE TABLE public.user_release_visible_repos(user_id text NOT NULL, repo_id bigint NOT NULL, full_name text, is_private bigint, updated_at text);
@@ -3142,6 +3469,107 @@ mod tests {
                 1,
                 "a route edit re-probes work the previous route rejected"
             );
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        drop_admission_database(&admin, pool, &database).await?;
+        result
+    }
+
+    /// A blocking attempt that already recorded a successful provider call still
+    /// waits for an operator when it ended on a credential verdict: the release
+    /// arm keys on the provider answer, the disposition keeps the row parked.
+    #[tokio::test]
+    #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
+    async fn recovery_keeps_a_credential_block_that_had_a_provider_answer() -> anyhow::Result<()> {
+        let (admin, pool, database, _) = create_admission_database().await?;
+        let result = async {
+            let live_route_fingerprint = configuration_fingerprint(&["m1".to_owned()]);
+            sqlx::query(
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, failure_class, created_at, updated_at) VALUES ('credential-work', 'release', '42', 'polishing', 'smart', 'zh-CN', 'source', $1, 'postgres-default', '{}', $2, 'blocked_config', 1, 'configuration', now()::text, now()::text)",
+            )
+            .bind(GLOBAL_PROTOCOL_VERSION)
+            .bind(&live_route_fingerprint)
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO public.content_attempt_events (id, work_item_id, attempt_no, trigger, event_type, result_status, failure_class, retry_disposition, created_at) VALUES ('credential-start', 'credential-work', 1, 'initial', 'attempt_started', NULL, NULL, NULL, now()::text), ('credential-completed', 'credential-work', 1, 'initial', 'attempt_completed', 'failed', 'configuration', 'credential', now()::text)",
+            )
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO public.content_attempt_provider_admissions (id, attempt_event_id, work_item_id, attempt_no, call_ordinal, relation_role, source_hash, admitted_at) VALUES ('credential-admission', 'credential-start', 'credential-work', 1, 0, 'primary', 'source', now()::text)",
+            )
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO public.content_attempt_llm_calls (id, attempt_event_id, provider_call_id, model, status, created_at) VALUES ('credential-call', 'credential-start', 'provider-answered', 'm1', 'succeeded', now()::text)",
+            )
+            .execute(&pool)
+            .await?;
+
+            assert_eq!(
+                unblock_reconfigured_work(&pool, "m1").await?,
+                0,
+                "a credential verdict keeps the item for an operator"
+            );
+            let status: String = sqlx::query_scalar(
+                "SELECT status FROM public.content_work_items WHERE id = 'credential-work'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(status, "blocked_config");
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        drop_admission_database(&admin, pool, &database).await?;
+        result
+    }
+
+    /// An attempt that already received a provider answer is not waiting for an
+    /// operator, so a callable route releases it even with an unchanged
+    /// fingerprint.
+    #[tokio::test]
+    #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
+    async fn recovery_releases_a_block_that_reached_a_provider() -> anyhow::Result<()> {
+        let (admin, pool, database, _) = create_admission_database().await?;
+        let result = async {
+            let live_route_fingerprint = configuration_fingerprint(&["m1".to_owned()]);
+            sqlx::query(
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, failure_class, created_at, updated_at) VALUES ('answered-work', 'release', '42', 'polishing', 'smart', 'zh-CN', 'source', $1, 'postgres-default', '{}', $2, 'blocked_config', 1, 'configuration', now()::text, now()::text)",
+            )
+            .bind(GLOBAL_PROTOCOL_VERSION)
+            .bind(&live_route_fingerprint)
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO public.content_attempt_events (id, work_item_id, attempt_no, trigger, event_type, created_at) VALUES ('answered-start', 'answered-work', 1, 'initial', 'attempt_started', now()::text)",
+            )
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO public.content_attempt_provider_admissions (id, attempt_event_id, work_item_id, attempt_no, call_ordinal, relation_role, source_hash, admitted_at) VALUES ('answered-admission', 'answered-start', 'answered-work', 1, 0, 'primary', 'source', now()::text)",
+            )
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO public.content_attempt_llm_calls (id, attempt_event_id, provider_call_id, model, status, created_at) VALUES ('answered-call', 'answered-start', 'provider-answered', 'm1', 'succeeded', now()::text)",
+            )
+            .execute(&pool)
+            .await?;
+
+            assert_eq!(
+                unblock_reconfigured_work(&pool, "m1").await?,
+                1,
+                "a block recorded after a provider answer waits for no operator"
+            );
+            let resumed: (String, Option<String>) = sqlx::query_as(
+                "SELECT status, failure_class FROM public.content_work_items WHERE id = 'answered-work'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(resumed.0, "queued");
+            assert_eq!(resumed.1, None);
             Ok::<_, anyhow::Error>(())
         }
         .await;

@@ -50,7 +50,7 @@
 - REQ-LLM-MODEL-VALIDATION: 管理端模型列表必须至少保留 1 个模型，且 trim / normalize 后不得重复。
 - REQ-LLM-ROUTE-SELECTION: 新请求选模顺序固定为管理员排序后的第一个不在退避中的模型；退避中的模型不得作为候选，全部模型都在退避时不得发起上游请求，等待最早退避到期后自然恢复。
 - REQ-LLM-FAILOVER-BOUNDS: 模型级最终失败是该候选完成允许的瞬态/限流重试后仍失败，或该候选返回空内容；单次逻辑调用的全部候选上游尝试总数不得超过 8 次。
-- REQ-LLM-COOLDOWN: 每个模型维护连续相关失败次数；第 1–3 次失败各写入 10 秒退避，第 4 次起按 1、2、4、8、16 分钟翻倍，最长 30 分钟；任一成功将计数清零。HTTP 401/403 与 `empty_content`/`transient`/`rate_limited` 计入同一计数；其他配置错误不计入。
+- REQ-LLM-COOLDOWN: 每个模型维护连续相关失败次数；第 1–3 次失败各写入 10 秒退避，第 4 次起按 1、2、4、8、16 分钟翻倍，最长 30 分钟；任一成功将计数清零。HTTP 401/403 与 `empty_content`/`transient`/`rate_limited` 计入同一计数；其他配置错误不计入。因请求预算被截断（内容为空且 `finish_reason=length`）的空响应不计入：同一次尝试会以更大预算重试同一模型，写入退避会把该模型排除在恢复调用之外。
 - REQ-LLM-CONTEXT-BUDGET: `effective_model_input_limit` 必须与下一次新请求将选中的模型一致；所有批处理预算也必须按实际候选模型计算。
 
 ### SHOULD
@@ -87,6 +87,7 @@
 - 若该次请求最终失败：
   - 持久化安全失败分类、最终路由、回退次数、尝试历史与恢复安排
   - 对 `empty_content`、`transient`、`rate_limited` 以及 HTTP 401/403 凭证拒绝累计连续失败次数：第 1–3 次各写入 `cooldown_until = now + 10s`，第 4 次起按 `1, 2, 4, 8, 16, 30, 30…` 分钟递增并封顶 30 分钟；其他 configuration 不写健康退避。任一成功清零计数并清除退避。
+  - 因请求预算被截断的失败（内容为空且 `finish_reason=length`）不写健康退避，无论该次尝试随后是否以更大预算重试同一模型；截断是预算或容量事实，不是模型健康事实，审计仍保留失败分类与该 `finish_reason`。
 
 ### 3. 预算与模型画像
 
@@ -191,6 +192,10 @@
 - Given 某路由出现一次 `empty_content`/`transient`/`rate_limited` 或 401/403 最终失败
   When 发起新的 LLM 请求
   Then 该路由进入 10 秒退避，且状态接口返回 `status = cooldown` 与非空 `cooldown_until`。
+
+- Given 某路由的失败响应内容为空且 `finish_reason=length`
+  When 发起新的 LLM 请求
+  Then 该路由不写入健康退避，状态接口不返回该模型的 `cooldown`，同一次尝试的更大预算恢复调用仍可选中它。
 
 - Given 某路由的冷却时间已过
   When 再发起新的 LLM 请求

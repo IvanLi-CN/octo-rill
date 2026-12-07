@@ -3142,7 +3142,7 @@ pub(crate) fn build_prompt(snapshot: &SourceSnapshot, pipeline: &str) -> (String
     let is_release_reading =
         pipeline == "polishing" && snapshot.target_slots.iter().any(|slot| slot == "reading");
     let system = if is_release_reading {
-        "你是严谨的 Release 阅读内容整理助手。只输出一个 JSON 对象，不要解释。顶层必须直接包含 target_slots 列出的字段，不要使用 output、result 或 data 包装，不要输出 Markdown 代码围栏。reading.changes 只放人类需要直接阅读的真实变化、限制、兼容性影响和必要操作；reading.machine_materials 只放核验价值高但人类通常不需要阅读的哈希、manifest、文件范围等机器材料；禁止把功能、修复、迁移或操作建议放进 machine_materials。reading.evidence 由服务端覆盖，模型输出的该字段会被忽略。"
+        "你是严谨的 Release 阅读内容整理助手。只输出一个 JSON 对象，不要解释。顶层必须直接包含 target_slots 列出的字段，不要使用 output、result 或 data 包装，不要输出 Markdown 代码围栏。reading.version 必须对应 metadata 中的 Release tag（可省略仓库前缀、npm scope 与开头的 v），不得写成其他 Release 的版本。reading.changes 只放人类需要直接阅读的真实变化、限制、兼容性影响和必要操作；reading.machine_materials 与 reading.evidence 由服务端从冻结证据派生，模型输出的这两个字段会被忽略；禁止把功能、修复、迁移或操作建议放进 machine_materials。"
     } else if pipeline == "polishing" {
         "你是严谨的技术内容润色助手。只输出一个 JSON 对象，不要解释。JSON 顶层必须直接包含 target_slots 列出的字段；不要使用 output、result 或 data 包装，也不要输出 Markdown 代码围栏。保留事实、链接、代码和 Markdown 结构。"
     } else {
@@ -3158,7 +3158,7 @@ pub(crate) fn build_prompt(snapshot: &SourceSnapshot, pipeline: &str) -> (String
             .collect::<Vec<_>>(),
         "target_slots": snapshot.target_slots,
         "response_contract": if is_release_reading {
-            "Return one JSON object with title_zh, summary_md, and reading directly at the top level. reading must be {version:string,outcome:'changes'|'insufficient',title:string|null,changes:[{text:string,versions:string[],references:[{label:string|null,url:string}]}],machine_materials:[{label:string,value:string}],evidence:[]}. references may contain only necessary GitHub pull request, migration, security, or operational links; PR links are rendered as PR#number and other links require a concise label. Do not put links in prose. Return outcome='insufficient' only after the supplied release body and compare evidence have both been checked and no useful human-readable change remains. title_zh and summary_md are compatibility projections derived from the same reading facts; do not add author attribution, version-only repetition, or source sections."
+            "Return one JSON object with title_zh, summary_md, and reading directly at the top level. reading must be {version:string,outcome:'changes'|'insufficient',title:string|null,changes:[{text:string,versions:string[],references:[{label:string|null,url:string}]}],machine_materials:[{label:string,value:string}],evidence:[]}. reading.version must name the same Release as the metadata tag; a repository prefix, npm scope, or a leading v may be omitted. references may contain only necessary GitHub pull request, migration, security, or operational links; PR links are rendered as PR#number and other links require a concise label. Do not put links in prose. Return outcome='insufficient' only after the supplied release body and compare evidence have both been checked and no useful human-readable change remains. title_zh and summary_md are compatibility projections derived from the same reading facts; do not add author attribution, version-only repetition, or source sections."
         } else {
             "Return one JSON object with every declared target slot directly at the top level. Do not wrap it in output, result, or data. Do not use a Markdown code fence. Only declared target slots are persisted; extra scalar metadata is ignored."
         }
@@ -3577,6 +3577,19 @@ pub(crate) fn validate_output(
                     value.clone(),
                 )
                 .context("reading is not a valid ReleaseReadingResult")?;
+            // The server owns `machine_materials`: it is derived from frozen
+            // compare evidence below. Drop the model's copy before any contract
+            // check instead of rejecting a field that never reaches a reader.
+            parsed.machine_materials.clear();
+            // A title that is only the version repeats the tag; treat it as
+            // absent so the rest of the reading survives.
+            if parsed
+                .title
+                .as_deref()
+                .is_some_and(crate::translation_types::release_reading_text_is_pure_version)
+            {
+                parsed.title = None;
+            }
             parsed.normalize_references().map_err(anyhow::Error::msg)?;
             parsed.validate().map_err(anyhow::Error::msg)?;
             if let Some(expected_version) = source_blocks
@@ -3585,27 +3598,18 @@ pub(crate) fn validate_output(
                 .and_then(|block| block.text.lines().nth(1))
                 .map(str::trim)
                 .filter(|version| !version.is_empty())
-                && parsed.version.trim() != expected_version
             {
-                anyhow::bail!(
-                    "reading.version does not match the Release tag: expected {expected_version}"
-                );
-            }
-            if parsed.machine_materials.iter().any(|material| {
-                let label = material.label.to_ascii_lowercase();
-                let allowed_label = label.contains("sha")
-                    || label.contains("hash")
-                    || label.contains("manifest")
-                    || label.contains("identity")
-                    || label.contains("commit")
-                    || label.contains("file")
-                    || label.contains("coverage")
-                    || label.contains("compare")
-                    || label.contains("base")
-                    || label.contains("head");
-                !allowed_label || release_reading_material_value_has_human_prose(&material.value)
-            }) {
-                anyhow::bail!("reading.machine_materials contains human-readable content");
+                if !crate::translation_types::release_reading_version_matches(
+                    &parsed.version,
+                    expected_version,
+                ) {
+                    anyhow::bail!(
+                        "reading.version does not match the Release tag: expected {expected_version}"
+                    );
+                }
+                // The Release tag is authoritative: store it verbatim so every
+                // projection and reader shows one version string.
+                parsed.version = expected_version.to_owned();
             }
             let evidence = source_blocks
                 .iter()
@@ -3726,16 +3730,6 @@ pub(crate) fn validate_output(
         .filter_map(|slot| object.get(slot).map(|value| (slot.clone(), value.clone())))
         .collect();
     Ok(Value::Object(projection))
-}
-
-fn release_reading_material_value_has_human_prose(value: &str) -> bool {
-    let value = value.trim();
-    value.is_empty()
-        || value.chars().any(|character| {
-            matches!(character, '。' | '，' | '；' | '：' | '、')
-                || ('\u{4e00}'..='\u{9fff}').contains(&character)
-        })
-        || (value.split_whitespace().count() > 8 && value.chars().count() > 96)
 }
 
 fn release_reading_machine_materials(
@@ -9565,33 +9559,218 @@ mod tests {
     }
 
     #[test]
-    fn release_reading_output_rejects_human_content_in_machine_materials() {
-        let error = validate_output(
+    fn release_reading_output_replaces_model_machine_materials() {
+        let output = validate_output(
             r#"{"title_zh":"","summary_md":"","reading":{"version":"v1.2.0","outcome":"changes","changes":[{"text":"迁移配置"}],"machine_materials":[{"label":"迁移配置","value":"必须执行"}]}}"#,
             &[
                 "title_zh".to_owned(),
                 "summary_md".to_owned(),
                 "reading".to_owned(),
             ],
-            &[],
+            &[translations::TranslationSourceBlock {
+                slot: "reading_evidence_json".to_owned(),
+                text: r#"[{"kind":"github_compare","reference":"v1.1.0...v1.2.0"}]"#.to_owned(),
+            }],
         )
-        .expect_err("human-readable change must not be folded");
-        assert!(error.to_string().contains("machine_materials"));
+        .expect("the server owns machine materials");
+        let materials = output["reading"]["machine_materials"]
+            .as_array()
+            .expect("machine materials array");
+        assert_eq!(materials.len(), 1);
+        assert_eq!(materials[0]["label"], "Compare");
+        assert_eq!(materials[0]["value"], "v1.1.0...v1.2.0");
     }
 
     #[test]
-    fn release_reading_output_rejects_machine_materials_for_insufficient_result() {
-        let error = validate_output(
+    fn release_reading_output_clears_machine_materials_for_insufficient_result() {
+        let output = validate_output(
             r#"{"title_zh":null,"summary_md":null,"reading":{"version":"v1.2.0","outcome":"insufficient","title":null,"changes":[],"machine_materials":[{"label":"Compare SHA","value":"base..head"}]}}"#,
             &[
                 "title_zh".to_owned(),
                 "summary_md".to_owned(),
                 "reading".to_owned(),
             ],
-            &[],
+            &[translations::TranslationSourceBlock {
+                slot: "reading_evidence_json".to_owned(),
+                text: r#"[{"kind":"release_text","reference":"174056956"}]"#.to_owned(),
+            }],
         )
-        .expect_err("insufficient results keep the minimal release record");
-        assert!(error.to_string().contains("insufficient outcome"));
+        .expect("insufficient results keep the minimal release record");
+        assert_eq!(
+            output["reading"]["machine_materials"],
+            serde_json::json!([]),
+            "insufficient results publish no machine materials"
+        );
+    }
+
+    #[test]
+    fn release_reading_output_normalizes_a_version_the_model_rewrote() {
+        for (tag, reported) in [
+            ("v7.6.2", "7.6.2"),
+            ("@biomejs/biome@2.4.11", "2.4.11"),
+            ("chrome-devtools-mcp-v1.0.0", "1.0.0"),
+            ("stagehand-server-v3/v3.6.8", "v3.6.8"),
+        ] {
+            let raw = format!(
+                r#"{{"title_zh":null,"summary_md":null,"reading":{{"version":"{reported}","outcome":"changes","title":"新增批处理","changes":[{{"text":"每轮最多处理 10 批"}}]}}}}"#
+            );
+            let output = validate_output(
+                &raw,
+                &[
+                    "title_zh".to_owned(),
+                    "summary_md".to_owned(),
+                    "reading".to_owned(),
+                ],
+                &[
+                    translations::TranslationSourceBlock {
+                        slot: "metadata".to_owned(),
+                        text: format!("owner/repo\n{tag}"),
+                    },
+                    translations::TranslationSourceBlock {
+                        slot: "reading_evidence_json".to_owned(),
+                        text: r#"[{"kind":"release_text","reference":"174056956"}]"#.to_owned(),
+                    },
+                ],
+            )
+            .expect("a normalized version names the same Release");
+            assert_eq!(output["reading"]["version"], tag);
+        }
+    }
+
+    #[test]
+    fn release_reading_output_rejects_a_different_version() {
+        let error = validate_output(
+            r#"{"title_zh":null,"summary_md":null,"reading":{"version":"1.3.0","outcome":"changes","title":"新增批处理","changes":[{"text":"每轮最多处理 10 批"}]}}"#,
+            &[
+                "title_zh".to_owned(),
+                "summary_md".to_owned(),
+                "reading".to_owned(),
+            ],
+            &[
+                translations::TranslationSourceBlock {
+                    slot: "metadata".to_owned(),
+                    text: "owner/repo\nv1.2.0".to_owned(),
+                },
+                translations::TranslationSourceBlock {
+                    slot: "reading_evidence_json".to_owned(),
+                    text: r#"[{"kind":"release_text","reference":"174056956"}]"#.to_owned(),
+                },
+            ],
+        )
+        .expect_err("a different version is still a contract failure");
+        assert!(error.to_string().contains("reading.version does not match"));
+    }
+
+    #[test]
+    fn release_reading_version_matching_ignores_only_tag_decoration() {
+        for (tag, reported) in [
+            ("v7.6.2", "7.6.2"),
+            ("v7.6.2", "v7.6.2"),
+            ("@biomejs/biome@2.4.11", "2.4.11"),
+            ("chrome-devtools-mcp-v1.0.0", "1.0.0"),
+            ("stagehand-server-v3/v3.6.8", "v3.6.8"),
+            ("v1.2.0", "1.2"),
+            ("v1.2.0-beta2", "1.2.0-beta2"),
+            ("v1.2.3-rc.1", "1.2.3-rc.1"),
+            ("1.2.3-rc.1+build.2", "1.2.3-rc.1"),
+            ("v1.3.2+6", "1.3.2"),
+            ("Android-Dex-v.0.3", "0.3"),
+            ("V1.1", "1.1"),
+            ("v0.6", "0.6"),
+            ("v2026.5.24", "2026.5.24"),
+            ("v1.2.3.4", "1.2.3.4"),
+            ("v123456789012345678901234", "123456789012345678901234"),
+            ("sing-box", "sing-box"),
+        ] {
+            assert!(
+                crate::translation_types::release_reading_version_matches(reported, tag),
+                "{reported} names {tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn release_reading_version_matching_rejects_another_releases_number() {
+        for (tag, reported) in [
+            ("v1.2.0", "1.3.0"),
+            ("Android-Dex-v.0.6", "v0.3"),
+            ("v2.0.0-rc.1", "1.0.0"),
+            ("v2.0.0-rc.1", "2.0.0-rc.2"),
+            // Sibling prereleases of one number are different Releases.
+            ("v1.2.0-rc.1", "1.2.0-beta.1"),
+            ("v1.0.0-beta.2", "1.0.0-alpha.2"),
+            ("v1.2.0-rc.3", "3.0.0"),
+            ("v1.0.0+build.5", "5.0.0"),
+            ("project-2024-v1.0.0", "2024.0.0"),
+            ("2026-12-06.52b2a7a", "52.0.0"),
+            ("v2026.5.24", "2026.5.25"),
+            ("v11", "1.1"),
+            ("test-pre", "197efc9"),
+            ("1.2.0", "1-2-0"),
+            ("v1.4.0.0", "1.4.0"),
+            ("v1.99999999999999999999999", "1"),
+            // A date- or word-suffixed tag is its own Release: dropping the
+            // suffix is a different string, and failing the attempt is the safe
+            // direction when the alternative is publishing another version.
+            ("1.2.3-2024.10.01", "1.2.3"),
+            ("release-2024-1.2.3", "1.2.3"),
+            ("release-1.4.0-tag", "release-1.4.0"),
+            ("nightly-2026-12-06.52b2a7a", "2026.12.6"),
+            ("mineru-3.1.5-released", "3.1.5"),
+        ] {
+            assert!(
+                !crate::translation_types::release_reading_version_matches(reported, tag),
+                "{reported} must not name {tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn release_reading_output_rejects_a_sibling_prerelease_version() {
+        let error = validate_output(
+            r#"{"title_zh":null,"summary_md":null,"reading":{"version":"2.0.0-beta.1","outcome":"changes","title":"新增批处理","changes":[{"text":"每轮最多处理 10 批"}]}}"#,
+            &[
+                "title_zh".to_owned(),
+                "summary_md".to_owned(),
+                "reading".to_owned(),
+            ],
+            &[
+                translations::TranslationSourceBlock {
+                    slot: "metadata".to_owned(),
+                    text: "owner/repo\nv2.0.0-rc.1".to_owned(),
+                },
+                translations::TranslationSourceBlock {
+                    slot: "reading_evidence_json".to_owned(),
+                    text: r#"[{"kind":"release_text","reference":"174056956"}]"#.to_owned(),
+                },
+            ],
+        )
+        .expect_err("a sibling prerelease is a different Release");
+        assert!(error.to_string().contains("reading.version does not match"));
+    }
+
+    #[test]
+    fn release_reading_output_drops_a_version_only_title() {
+        let output = validate_output(
+            r#"{"title_zh":null,"summary_md":null,"reading":{"version":"v1.2.0","outcome":"changes","title":"v1.2.0","changes":[{"text":"每轮最多处理 10 批"}]}}"#,
+            &[
+                "title_zh".to_owned(),
+                "summary_md".to_owned(),
+                "reading".to_owned(),
+            ],
+            &[
+                translations::TranslationSourceBlock {
+                    slot: "metadata".to_owned(),
+                    text: "owner/repo\nv1.2.0".to_owned(),
+                },
+                translations::TranslationSourceBlock {
+                    slot: "reading_evidence_json".to_owned(),
+                    text: r#"[{"kind":"release_text","reference":"174056956"}]"#.to_owned(),
+                },
+            ],
+        )
+        .expect("a version-only title is not a change title");
+        assert_eq!(output["reading"]["title"], serde_json::Value::Null);
     }
 
     #[test]

@@ -21,6 +21,8 @@ use tracing::warn;
 use crate::{config::AiConfig, local_id, translations::TranslationSourceBlock};
 
 const TARGET_LANG: &str = "zh-CN";
+/// Budget for the one retry of a response the request budget cut short.
+const POLISH_LENGTH_RECOVERY_MAX_TOKENS: u32 = 6_000;
 const POLISH_MAX_TOKENS: u32 = 4_000;
 const LLM_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 const SMART_POLISH_SYSTEM: &str = "你是严谨的技术内容润色助手。只输出一个 JSON 对象，不要解释。JSON 顶层必须直接包含 target_slots 列出的字段；不要使用 output、result 或 data 包装，也不要输出 Markdown 代码围栏。基于 source_blocks 组织可直接阅读的中文版本，保留事实、链接、代码和 Markdown 结构；不要逐字翻译。";
@@ -594,9 +596,26 @@ async fn run_polish(
         "instruction": "polish the source into a readable Chinese version; preserve facts, links, code, and Markdown structure; do not translate literally",
     })
     .to_string();
-    let raw = audit
+    let raw = match audit
         .complete("primary", SMART_POLISH_SYSTEM, &prompt, POLISH_MAX_TOKENS)
-        .await?;
+        .await
+    {
+        Ok(raw) => raw,
+        // A response the request budget cut short is a capacity problem, not a
+        // model defect: retry once at the larger budget before reporting an
+        // empty answer, the same way the content walk does.
+        Err(failure) if failure.is_length_truncated() => {
+            audit
+                .complete(
+                    "primary",
+                    SMART_POLISH_SYSTEM,
+                    &prompt,
+                    POLISH_LENGTH_RECOVERY_MAX_TOKENS,
+                )
+                .await?
+        }
+        Err(failure) => return Err(failure),
+    };
     let (title, summary) = parse_json_translation(&raw);
     let title = title
         .map(|value| value.trim().to_owned())
@@ -662,15 +681,26 @@ pub(crate) struct LlmFailure {
     /// on the attempt event so a later sweep can tell them apart; it is not part
     /// of the class mapping.
     pub(crate) disposition: Option<&'static str>,
+    /// The upstream `finish_reason` of a response that carried no usable
+    /// content. `length` means the provider stopped at the request budget
+    /// before writing content, which is truncation rather than an empty answer.
+    pub(crate) finish_reason: Option<String>,
 }
 
 impl LlmFailure {
+    /// Whether the provider stopped at the request budget before emitting
+    /// content, which the content worker recovers as truncation.
+    pub(crate) fn is_length_truncated(&self) -> bool {
+        self.finish_reason.as_deref() == Some("length")
+    }
+
     fn empty_content() -> Self {
         let class = crate::llm_contract::LlmFailureClass::EmptyContent;
         Self {
             class,
             message: class.safe_message().to_owned(),
             disposition: None,
+            finish_reason: None,
         }
     }
 
@@ -680,6 +710,7 @@ impl LlmFailure {
             class,
             message: class.safe_message().to_owned(),
             disposition: None,
+            finish_reason: None,
         }
     }
 
@@ -689,7 +720,23 @@ impl LlmFailure {
             class,
             message: class.safe_message().to_owned(),
             disposition: None,
+            finish_reason: None,
         }
+    }
+}
+
+/// Build the failure for a provider response that carried no usable content.
+///
+/// The upstream `finish_reason` is retained: `length` means the provider stopped
+/// at the request budget (reasoning models spend it before writing content), and
+/// the content worker must treat that as truncation instead of an empty answer.
+fn missing_content_failure(body: &Value) -> LlmFailure {
+    LlmFailure {
+        finish_reason: body
+            .pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        ..LlmFailure::empty_content()
     }
 }
 
@@ -1071,7 +1118,7 @@ impl AuditRecorder<'_> {
                         input_tokens: None,
                         output_tokens: None,
                         total_tokens: None,
-                        finish_reason: None,
+                        finish_reason: failure.error.finish_reason.clone(),
                         failure_class: Some(failure.error.class.as_str()),
                         error_text: Some(failure.detail.clone()),
                         response_text: None,
@@ -1118,7 +1165,16 @@ impl AuditRecorder<'_> {
                 }
             }
             if let Some(class) = retry_class {
-                record_model_failure(self.pool, model.as_str(), class).await;
+                // A response the request budget cut short is not a model defect:
+                // the same model answers when the caller retries at the recovery
+                // budget, and a cooldown here would gate that retry out of every
+                // model this walk just tried.
+                if !last_failure
+                    .as_ref()
+                    .is_some_and(LlmFailure::is_length_truncated)
+                {
+                    record_model_failure(self.pool, model.as_str(), class).await;
+                }
             }
             if remaining == 0 {
                 break;
@@ -1187,6 +1243,7 @@ impl AuditRecorder<'_> {
                     class,
                     message: class.safe_message().to_owned(),
                     disposition,
+                    finish_reason: None,
                 },
                 detail,
                 http_status: Some(i64::from(status.as_u16())),
@@ -1200,7 +1257,7 @@ impl AuditRecorder<'_> {
             Some(content) if !content.trim().is_empty() => content,
             _ => {
                 return Err(CallFailure {
-                    error: LlmFailure::empty_content(),
+                    error: missing_content_failure(&body),
                     detail: "ai response missing content".to_owned(),
                     http_status: Some(i64::from(status.as_u16())),
                 });
@@ -1486,24 +1543,34 @@ pub(crate) struct AuditedCompletion {
 /// runtime now owns.
 #[derive(Debug)]
 pub(crate) enum CompletionFailure {
-    Provider(LlmFailure),
+    Provider {
+        failure: LlmFailure,
+        /// Provider requests this invocation already admitted, so a caller that
+        /// issues another call inside the same attempt continues the ordinal
+        /// sequence instead of colliding with an admission it already wrote.
+        attempts_used: i64,
+    },
     LeaseLost,
 }
 
 impl CompletionFailure {
-    fn from_admission(error: anyhow::Error) -> Self {
-        Self::Provider(LlmFailure {
-            class: crate::llm_contract::LlmFailureClass::Transient,
-            message: format!("provider admission failed: {error}"),
-            disposition: None,
-        })
+    fn from_admission(error: anyhow::Error, attempts_used: i64) -> Self {
+        Self::Provider {
+            failure: LlmFailure {
+                class: crate::llm_contract::LlmFailureClass::Transient,
+                message: format!("provider admission failed: {error}"),
+                disposition: None,
+                finish_reason: None,
+            },
+            attempts_used,
+        }
     }
 }
 
 impl std::fmt::Display for CompletionFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Provider(failure) => formatter.write_str(&failure.message),
+            Self::Provider { failure, .. } => formatter.write_str(&failure.message),
             Self::LeaseLost => formatter.write_str("content work lease is no longer owned"),
         }
     }
@@ -1571,7 +1638,6 @@ impl ContentProviderAdmission<'_> {
 /// Unlike [`AuditRecorder::complete`] this does not link the call into
 /// `translation_attempt_llm_calls`; the global content worker owns its own
 /// `content_attempt_llm_calls` link so the two work models stay separate.
-/// `content_attempt_llm_calls` link so the two work models stay separate.
 ///
 /// Inputs for one audited completion request.
 pub(crate) struct CompletionRequest<'a> {
@@ -1608,14 +1674,23 @@ pub(crate) async fn complete_with_audit(
         Some(models) => models.to_vec(),
         None => route_models(pool, ai.model.as_str())
             .await
-            .map_err(CompletionFailure::Provider)?,
+            .map_err(|failure| CompletionFailure::Provider {
+                failure,
+                attempts_used: 0,
+            })?,
     };
     let health = load_route_health(pool)
         .await
-        .map_err(CompletionFailure::Provider)?;
+        .map_err(|failure| CompletionFailure::Provider {
+            failure,
+            attempts_used: 0,
+        })?;
     let candidates = route_candidates(&models, &health, Utc::now());
     if candidates.is_empty() {
-        return Err(CompletionFailure::Provider(LlmFailure::configuration()));
+        return Err(CompletionFailure::Provider {
+            failure: LlmFailure::configuration(),
+            attempts_used: 0,
+        });
     }
     let parent_task_id = parent.map(|(task_id, _)| task_id);
     let parent_task_type = parent.map(|(_, task_type)| task_type);
@@ -1644,7 +1719,7 @@ pub(crate) async fn complete_with_audit(
                 if !admission
                     .admit(ordinal, role)
                     .await
-                    .map_err(CompletionFailure::from_admission)?
+                    .map_err(|error| CompletionFailure::from_admission(error, call_ordinal))?
                 {
                     return Err(CompletionFailure::LeaseLost);
                 }
@@ -1698,7 +1773,7 @@ pub(crate) async fn complete_with_audit(
                     input_tokens: None,
                     output_tokens: None,
                     total_tokens: None,
-                    finish_reason: None,
+                    finish_reason: failure.error.finish_reason.clone(),
                     failure_class: Some(failure.error.class.as_str()),
                     error_text: Some(failure.detail.clone()),
                     response_text: None,
@@ -1745,15 +1820,25 @@ pub(crate) async fn complete_with_audit(
             }
         }
         if let Some(class) = retry_class {
-            record_model_failure(pool, model.as_str(), class).await;
+            // A response the request budget cut short is not a model defect: the
+            // same model answers when the content worker retries at the recovery
+            // budget, and a cooldown here would gate that retry out of every model
+            // this walk just tried.
+            if !last_failure
+                .as_ref()
+                .is_some_and(LlmFailure::is_length_truncated)
+            {
+                record_model_failure(pool, model.as_str(), class).await;
+            }
         }
         if remaining == 0 {
             break;
         }
     }
-    Err(CompletionFailure::Provider(
-        last_failure.unwrap_or_else(LlmFailure::transient),
-    ))
+    Err(CompletionFailure::Provider {
+        failure: last_failure.unwrap_or_else(LlmFailure::transient),
+        attempts_used: call_ordinal,
+    })
 }
 
 async fn invoke_model(
@@ -1815,6 +1900,7 @@ async fn invoke_model(
                 class,
                 message: class.safe_message().to_owned(),
                 disposition,
+                finish_reason: None,
             },
             detail,
             http_status: Some(i64::from(status.as_u16())),
@@ -1828,7 +1914,7 @@ async fn invoke_model(
         Some(content) if !content.trim().is_empty() => content,
         _ => {
             return Err(CallFailure {
-                error: LlmFailure::empty_content(),
+                error: missing_content_failure(&body),
                 detail: "ai response missing content".to_owned(),
                 http_status: Some(i64::from(status.as_u16())),
             });
@@ -1871,9 +1957,24 @@ mod tests {
     use super::{
         ModelRouteHealth, TargetKind, audit_recorder, classify_upstream_failure,
         is_credential_rejection, load_route_health, model_backoff_seconds, record_model_failure,
-        record_model_success, route_candidates, route_models, smart_target_from_persisted,
-        start_attempt, task_target_kind,
+        record_model_success, route_candidates, route_models, run_polish,
+        smart_target_from_persisted, start_attempt, task_target_kind,
     };
+
+    #[test]
+    fn missing_content_failure_carries_the_upstream_finish_reason() {
+        let truncated = serde_json::json!({
+            "choices": [{"message": {"content": ""}, "finish_reason": "length"}]
+        });
+        let failure = super::missing_content_failure(&truncated);
+        assert!(failure.is_length_truncated());
+        assert_eq!(failure.finish_reason.as_deref(), Some("length"));
+
+        let stopped = serde_json::json!({
+            "choices": [{"message": {"content": ""}, "finish_reason": "stop"}]
+        });
+        assert!(!super::missing_content_failure(&stopped).is_length_truncated());
+    }
 
     type LlmCallAuditRow = (String, String, Option<String>, i64, Option<String>);
 
@@ -2613,6 +2714,169 @@ mod tests {
         admin.close().await;
         result
     }
+    #[tokio::test]
+    #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
+    async fn postgres_polish_spends_one_recovery_on_a_truncated_response() -> anyhow::Result<()> {
+        use axum::{Json, Router, routing::post};
+        use sqlx::PgPool;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let admin_url = std::env::var("TEST_PG_TRANSLATE_URL")?;
+        let admin = PgPool::connect(&admin_url).await?;
+        let database = format!(
+            "translate_truncated_{}",
+            crate::local_id::generate_local_id()
+        );
+        sqlx::query(&format!("CREATE DATABASE {database}"))
+            .execute(&admin)
+            .await?;
+        let mut url = url::Url::parse(&admin_url)?;
+        url.set_path(&database);
+        let pool = PgPool::connect(url.as_str()).await?;
+        let budgets = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<u64>::new()));
+        let always = std::sync::Arc::new(AtomicBool::new(false));
+        let recorder = budgets.clone();
+        let handler_always = always.clone();
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |Json(payload): Json<serde_json::Value>| {
+                let recorder = recorder.clone();
+                let handler_always = handler_always.clone();
+                async move {
+                    let budget = payload["max_tokens"].as_u64().unwrap_or_default();
+                    recorder.lock().await.push(budget);
+                    // A model that answers nothing at the request budget stops with
+                    // `finish_reason=length`; only the recovery budget gets content.
+                    let cut_short = handler_always.load(Ordering::SeqCst) || budget < 6_000;
+                    let content = if cut_short {
+                        String::new()
+                    } else {
+                        r#"{"title_zh":"标题","summary_md":"- 变更"}"#.to_owned()
+                    };
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(serde_json::json!({
+                            "id": "req-1",
+                            "model": "model-a",
+                            "choices": [{
+                                "message": {"content": content},
+                                "finish_reason": if cut_short { "length" } else { "stop" }
+                            }],
+                            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                        })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve test ai app");
+        });
+        let ai = crate::config::AiConfig {
+            base_url: url::Url::parse(&format!("http://{addr}/"))?,
+            model: "model-a".to_owned(),
+            api_key: "test-key".to_owned(),
+        };
+        let http = reqwest::Client::new();
+        let result = async {
+            sqlx::raw_sql(
+                r#"
+                CREATE TABLE public.admin_runtime_settings(id integer PRIMARY KEY, llm_models_json text NOT NULL);
+                INSERT INTO public.admin_runtime_settings(id, llm_models_json) VALUES (1, '["model-a"]');
+                CREATE TABLE public.llm_model_health(model text PRIMARY KEY, relevant_failure_count integer NOT NULL DEFAULT 0, window_started_at timestamptz, cooldown_until timestamptz, last_failure_class text, last_failure_at timestamptz, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL);
+                CREATE TABLE public.llm_calls(id text PRIMARY KEY, status text NOT NULL, source text NOT NULL, model text NOT NULL, requested_by text NOT NULL, parent_task_id text, parent_task_type text, max_tokens bigint, attempt_count bigint, scheduler_wait_ms bigint, prompt_text text, input_messages_json text, created_at text NOT NULL, updated_at text NOT NULL, started_at text, final_model text, provider_request_id text, provider_http_status bigint, input_tokens bigint, output_tokens bigint, total_tokens bigint, finish_reason text, failure_class text, error_text text, response_text text, duration_ms bigint, fallback_count bigint, recovery_attempt_count bigint, finished_at text, runtime_owner_id text, lease_heartbeat_at text);
+                CREATE TABLE public.llm_call_events(id text PRIMARY KEY, call_id text NOT NULL, event_type text NOT NULL, status text NOT NULL, source text NOT NULL, requested_by text NOT NULL, parent_task_id text, failure_class text, model text NOT NULL, attempt bigint NOT NULL, payload_json text NOT NULL, created_at text NOT NULL);
+                CREATE TABLE public.translation_attempt_llm_calls(id text PRIMARY KEY, work_item_id text NOT NULL, attempt_no bigint NOT NULL, llm_call_id text NOT NULL, stage text NOT NULL, ordinal bigint NOT NULL, relation_role text NOT NULL, evidence_availability text NOT NULL, created_at timestamptz NOT NULL);
+                "#,
+            )
+            .execute(&pool)
+            .await?;
+            let target = smart_target_from_persisted(
+                &serde_json::json!([
+                    {"slot": "metadata", "text": "acme/demo\nv1"},
+                    {"slot": "body_markdown", "text": "Long release notes body"}
+                ])
+                .to_string(),
+                &serde_json::json!(["title_zh", "summary_md"]).to_string(),
+                "smart",
+                TargetKind::Release,
+            );
+            let mut audit = audit_recorder(
+                &pool,
+                &http,
+                &ai,
+                "test.source",
+                "user-a",
+                "work-a",
+                1,
+                None,
+            );
+            let (title, summary) = run_polish(&mut audit, &target)
+                .await
+                .expect("a truncated response is recovered at the larger budget");
+            assert_eq!(title.as_deref(), Some("标题"));
+            assert_eq!(summary.as_deref(), Some("- 变更"));
+            assert_eq!(
+                budgets.lock().await.clone(),
+                vec![4_000, 6_000],
+                "the recovery retries the same model at the larger budget"
+            );
+            let failed: (String, String, Option<String>) = sqlx::query_as(
+                "SELECT status, model, finish_reason FROM public.llm_calls WHERE status = 'failed'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(failed.0, "failed");
+            assert_eq!(failed.1, "model-a");
+            assert_eq!(
+                failed.2.as_deref(),
+                Some("length"),
+                "the failed call keeps the upstream finish_reason"
+            );
+            let ordinals: Vec<i64> = sqlx::query_scalar(
+                "SELECT ordinal FROM public.translation_attempt_llm_calls ORDER BY ordinal",
+            )
+            .fetch_all(&pool)
+            .await?;
+            assert_eq!(
+                ordinals,
+                vec![0, 1],
+                "the recovery continues this attempt's ordinal sequence"
+            );
+            let health: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM public.llm_model_health")
+                .fetch_one(&pool)
+                .await?;
+            assert_eq!(
+                health, 0,
+                "a budget truncation is not a model failure: a cooldown would gate the recovery out"
+            );
+
+            always.store(true, Ordering::SeqCst);
+            budgets.lock().await.clear();
+            let failure = run_polish(&mut audit, &target)
+                .await
+                .expect_err("a model that truncates at both budgets fails the attempt");
+            assert!(failure.is_length_truncated());
+            assert_eq!(budgets.lock().await.clone(), vec![4_000, 6_000]);
+            let health: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM public.llm_model_health")
+                .fetch_one(&pool)
+                .await?;
+            assert_eq!(
+                health, 0,
+                "even a recovery that truncates leaves model health untouched"
+            );
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        server.abort();
+        pool.close().await;
+        sqlx::query(&format!("DROP DATABASE {database} WITH (FORCE)"))
+            .execute(&admin)
+            .await?;
+        admin.close().await;
+        result
+    }
+
     #[tokio::test]
     #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
     async fn postgres_reconciliation_closes_only_terminal_requests() -> anyhow::Result<()> {
