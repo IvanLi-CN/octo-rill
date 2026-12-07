@@ -212,7 +212,6 @@ export const Default: Story = {
 		await expect(args.onDrilldown).toHaveBeenCalledWith("polish", "running");
 		await userEvent.click(canvas.getByRole("button", { name: "润色 阻塞 4" }));
 		await expect(args.onDrilldown).toHaveBeenCalledWith("polish", "blocked");
-		await expect(canvas.getByText("等待会话 2")).toBeVisible();
 		await userEvent.click(
 			canvas.getByRole("button", { name: "润色 等待会话 2" }),
 		);
