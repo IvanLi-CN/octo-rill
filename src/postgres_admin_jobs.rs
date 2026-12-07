@@ -345,8 +345,10 @@ fn backoff_source(backoff: &Result<i64, sqlx::Error>) -> AdminJobQueueSource {
 fn backlog_source(backlog: &Result<i64, sqlx::Error>) -> AdminJobQueueSource {
     match backlog {
         Ok(total) => {
+            // Users who are owed a brief are eligible work no task has been planned
+            // for yet, which is what the awaiting-plan segment means.
             let mut entry = AdminJobQueueSource::ok("briefs_backlog");
-            entry.queued = *total;
+            entry.awaiting_plan = Some(*total);
             entry
         }
         Err(_) => AdminJobQueueSource::unavailable("briefs_backlog"),

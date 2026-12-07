@@ -87,8 +87,8 @@ const queues: AdminJobsQueueView[] = [
 			{
 				source: "briefs_backlog",
 				state: "ok",
-				awaiting_plan: null,
-				queued: 12,
+				awaiting_plan: 12,
+				queued: 0,
 				running: 0,
 				awaiting_session: null,
 				blocked: null,
