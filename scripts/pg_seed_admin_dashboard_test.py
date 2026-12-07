@@ -37,6 +37,8 @@ RUNTIME_TASK_TYPES = (
     'sync.access_refresh',
     'brief.daily_slot',
     'brief.generate',
+    'brief.refresh_content',
+    'brief.history_recompute',
     'webhook.push.manage',
     'webhook.push.reconcile',
     'retry.recent_failures',

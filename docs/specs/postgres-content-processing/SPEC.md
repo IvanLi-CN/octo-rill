@@ -7,8 +7,8 @@
 ## Context and Scope
 
 - Context: 全局翻译与润色流水线（`content_processing`）目前只有 SQLite 写入实现。PostgreSQL 运行时切换后，读路径已经从 `content_current_result_projections` 取内容，但没有任何生产者继续写入工作项、尝试事件和结果投影，导致切换后的内容面停更。
-- In scope: PostgreSQL 原生的全局内容 admission、claim/lease、provider 调用、输出契约、结果投影发布、失败恢复、调度接线与自动生产入口；覆盖 Release 润色/阅读、公告与通知的润色。Release 与公告读侧沿用 `postgres_content_overlay` 的投影；翻译 pipeline 与通知翻译读取随退役删除。
-- Out of scope: 修改既有 prompt 与输出字段契约；日报生成；重新设计管理端读模型；SQLite 历史数据回填。
+- In scope: PostgreSQL 原生的全局内容 admission、claim/lease、provider 调用、输出契约、结果投影发布、失败恢复、调度接线与自动生产入口；覆盖 Release 润色/阅读、公告与通知的润色、整篇日报润色。Release 与公告读侧沿用 `postgres_content_overlay` 的投影；翻译 pipeline 与通知翻译读取随退役删除。
+- Out of scope: 修改现有 Release 润色的 prompt 与输出字段契约；日报内容生成（窗口、快照、release memberships）；重新设计管理端读模型；SQLite 历史数据回填。
 - 删除退役 SQLite 运行时代码、schema 收敛与共用核心抽取由 [`../sqlite-runtime-retirement/SPEC.md`](../sqlite-runtime-retirement/SPEC.md) 拥有；本主题只拥有功能等价与读侧真实状态。
 
 ## Terms and Interfaces
@@ -56,6 +56,7 @@
 - The runtime MUST cover Release polishing/reading, announcement polishing, and notification polishing; 翻译覆盖按 [翻译能力退役与二态阅读模型](../translation-retirement/SPEC.md) 的 `REQ-TR-002` 退役。
 - Inputs: 现有源快照与 `pipeline`/`variant` 取值。
 - Outputs: Release 与公告使用 `postgres_content_overlay` 已存在的 pipeline/variant 名称，读侧无需新分支；通知润色读取适配记录在实现内，翻译读取链路随翻译退役删除。
+- 整篇日报润色是本主题新增的 `brief_polishing` pipeline（`canonical_resource_type = 'brief'`，variant `document`）：源是一份确定性日报正文，输出契约由 `src/brief_content` 的 V2 canonical 校验与 release 结构保序校验决定；日报的窗口、快照与 memberships 仍由 [`release-daily-brief-v2`](../release-daily-brief-v2/SPEC.md) 拥有。
 
 ### REQ-PGCP-006
 
@@ -100,6 +101,7 @@
 
 - 翻译完成后 MUST 发布结果投影；公开详情与已授权读取 MUST 按既有 audience/variant 规则命中翻译结果，MUST NOT 返回 `translated.status=missing`。
 - 润色 MUST 发布对应受众变体（`smart_public` / `smart_authorized`）；公开读取 MUST NOT 依赖 legacy `smart` 变体。
+- Release 阅读内容 MUST 只保留 V2 变体：运行时 MUST NOT 再写 legacy `smart` 变体（worker 的领取谓词 MUST 拒绝它，且仍未终态的存量工作项 MUST 由 recovery loop 的全局扫描置为 `superseded`），且受众变体集合 MUST 不回退到它；历史 `smart` 行作为不可读的审计事实保留，数据退役另计。理由与边界见 [ADR 0030](../../adr/0030-release-reading-v2-only.md)。
 - 翻译尚在旧入队路径期间，旧路径 MUST 只作为 admission 来源；结果投影的唯一发布者 MUST 是全局 content worker 或其委托的单一发布适配器，旧入队路径 MUST NOT 直接写投影。
 - Inputs: 已完成的翻译输出与 `source_hash`。
 - Outputs: `content_result_projections`、`content_current_result_projections` 与可读的公开翻译。
@@ -164,7 +166,7 @@
 
 - Method: 对刚完成润色的 Release 读取公开详情与已授权详情。
 - covers: `REQ-PGCP-011`, `REQ-GTP-RESULTS`
-- Pass condition: `smart.status=ready` 且标题/摘要与投影一致；无全局投影时不再返回 `missing`；投影源哈希与身份一致。
+- Pass condition: `smart.status=ready` 且标题/摘要与投影一致；无全局投影时不再返回 `missing`；投影源哈希与身份一致；Release 的 legacy `smart` 工作不可领取、存量非终态行由 recovery loop 的扫描置为 `superseded`，公告的 `smart` 不受影响。
 
 ## Related ADRs
 

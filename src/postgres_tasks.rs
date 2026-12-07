@@ -31,10 +31,19 @@ pub(crate) const TASK_SYNC_SUBSCRIPTIONS: &str = "sync.subscriptions";
 /// instead of re-scanning the same rows.
 pub(crate) const TASK_POLISH_BACKFILL: &str = "polish.backfill";
 
+/// Repair batches for stored daily-brief snapshots.
+///
+/// `brief.refresh_content` rewrites snapshots whose body no longer satisfies the
+/// V2 content contract; `brief.history_recompute` gives imported snapshots their
+/// window and release memberships.
+pub(crate) const TASK_BRIEF_REFRESH_CONTENT: &str = "brief.refresh_content";
+pub(crate) const TASK_BRIEF_HISTORY_RECOMPUTE: &str = "brief.history_recompute";
+
 use crate::{
     config::AiConfig,
     crypto::EncryptionKey,
     local_id,
+    postgres_brief::{BriefDefaults, BriefTask},
     postgres_jobs::ClaimedTask,
     postgres_repo_release_fetch::{
         AnonymousBudget, BudgetDeferral, RefreshFailure, ReleaseCredentialCache, ReleaseFetchError,
@@ -92,6 +101,20 @@ pub struct WebhookExecutor {
 #[derive(Clone)]
 pub struct BriefExecutor {
     pool: PgPool,
+    defaults: BriefDefaults,
+    fallback_model: String,
+}
+
+/// Repair batches for stored daily-brief snapshots.
+///
+/// Both task types are bounded per run and record the failure marker their
+/// lane's predicate recognises, so a snapshot that cannot be rebuilt stays
+/// visible instead of disappearing.
+#[derive(Clone)]
+pub struct BriefRepairExecutor {
+    pool: PgPool,
+    defaults: BriefDefaults,
+    fallback_model: String,
 }
 
 #[derive(Clone)]
@@ -188,8 +211,22 @@ impl WebhookExecutor {
 }
 
 impl BriefExecutor {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(pool: PgPool, defaults: BriefDefaults, fallback_model: impl Into<String>) -> Self {
+        Self {
+            pool,
+            defaults,
+            fallback_model: fallback_model.into(),
+        }
+    }
+}
+
+impl BriefRepairExecutor {
+    pub fn new(pool: PgPool, defaults: BriefDefaults, fallback_model: impl Into<String>) -> Self {
+        Self {
+            pool,
+            defaults,
+            fallback_model: fallback_model.into(),
+        }
     }
 }
 
@@ -624,14 +661,6 @@ struct WebhookRepoRow {
     hook_id: Option<i64>,
 }
 
-#[derive(Debug, FromRow)]
-struct BriefReleaseRow {
-    tag_name: String,
-    name: Option<String>,
-    body: Option<String>,
-    html_url: String,
-}
-
 #[async_trait]
 impl TaskExecutor for BriefExecutor {
     async fn execute(&self, task: &ClaimedTask) -> Result<String> {
@@ -645,59 +674,44 @@ impl TaskExecutor for BriefExecutor {
             serde_json::from_str(&task.payload_json).context("decode brief task payload")?;
         let user_id =
             task_user_id(&payload, task).ok_or_else(|| anyhow!("brief task has no user_id"))?;
-        let releases = sqlx::query_as::<_, BriefReleaseRow>(
-            "SELECT tag_name, name, body, html_url FROM public.releases WHERE user_id = $1 ORDER BY COALESCE(published_at, created_at) DESC, release_id DESC LIMIT 50",
+        let outcome = crate::postgres_brief::generate_from_task(
+            &self.pool,
+            BriefTask {
+                source: task.source.as_str(),
+                payload: &payload,
+            },
+            &self.defaults,
+            &user_id,
+            &self.fallback_model,
         )
-        .bind(&user_id)
-        .fetch_all(&self.pool)
-        .await
-        .context("load PostgreSQL releases for brief")?;
-        let date = Utc::now().date_naive().to_string();
-        let now = Utc::now();
-        let mut markdown = String::from("# 每日简报\n\n");
-        markdown.push_str("## 项目更新\n\n");
-        if releases.is_empty() {
-            markdown.push_str("过去窗口没有新的发布。\n");
-        } else {
-            for release in &releases {
-                let title = release
-                    .name
-                    .as_deref()
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or(release.tag_name.as_str());
-                let summary = release
-                    .body
-                    .as_deref()
-                    .unwrap_or_default()
-                    .lines()
-                    .next()
-                    .unwrap_or_default();
-                markdown.push_str(&format!(
-                    "- [{}]({}) {}\n",
-                    title, release.html_url, summary
-                ));
+        .await?;
+        Ok(outcome.to_json(&user_id))
+    }
+}
+
+#[async_trait]
+impl TaskExecutor for BriefRepairExecutor {
+    async fn execute(&self, task: &ClaimedTask) -> Result<String> {
+        let repaired = match task.task_type.as_str() {
+            TASK_BRIEF_REFRESH_CONTENT => {
+                crate::postgres_brief::refresh_content_batch(
+                    &self.pool,
+                    &self.defaults,
+                    &self.fallback_model,
+                )
+                .await?
             }
-        }
-        let brief_id = format!("{user_id}:{date}");
-        sqlx::query(
-            "INSERT INTO public.briefs (id, user_id, date, window_start_utc, window_end_utc, effective_time_zone, effective_local_boundary, generation_source, content_markdown, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, 'postgres_deterministic', $8, $9, $9) ON CONFLICT (user_id, date) DO UPDATE SET content_markdown = EXCLUDED.content_markdown, generation_source = EXCLUDED.generation_source, updated_at = EXCLUDED.updated_at",
-        )
-        .bind(&brief_id)
-        .bind(&user_id)
-        .bind(&date)
-        .bind(now - chrono::Duration::days(1))
-        .bind(now)
-        .bind("UTC")
-        .bind("00:00")
-        .bind(&markdown)
-        .bind(now)
-        .execute(&self.pool)
-        .await
-        .context("upsert PostgreSQL brief")?;
-        Ok(
-            json!({"brief_id": brief_id, "user_id": user_id, "releases": releases.len()})
-                .to_string(),
-        )
+            TASK_BRIEF_HISTORY_RECOMPUTE => {
+                crate::postgres_brief::recompute_history_batch(
+                    &self.pool,
+                    &self.defaults,
+                    &self.fallback_model,
+                )
+                .await?
+            }
+            other => bail!("brief repair executor received {other}"),
+        };
+        Ok(json!({"repaired": repaired}).to_string())
     }
 }
 
@@ -2566,7 +2580,9 @@ mod tests {
         assert!(source.contains("webhook.push.reconcile"));
         assert!(source.contains("/hooks"));
         assert!(source.contains("brief.generate"));
-        assert!(source.contains("postgres_deterministic"));
+        assert!(source.contains("crate::postgres_brief::generate_from_task"));
+        assert!(source.contains("brief.refresh_content"));
+        assert!(source.contains("brief.history_recompute"));
         assert!(source.contains("ON CONFLICT (user_id, thread_id)"));
         assert!(source.contains("ON CONFLICT(release_id)"));
         assert!(source.contains("ON CONFLICT (user_id, repo_id)"));
@@ -2645,6 +2661,8 @@ mod tests {
 
     /// A Release stored with a stated change, plus the `smart`-only polishing
     /// work an older admission left behind.
+    /// A Release left with a queued pre-retirement summary and no reading
+    /// variant, the backlog shape the sweep exists to repair.
     async fn seed_smart_only_release(pool: &PgPool, release_id: i64) -> anyhow::Result<()> {
         sqlx::query(
             "INSERT INTO public.repo_releases (release_id, repo_id, html_url, tag_name, name, body, updated_at) VALUES ($1, 7, $2, $3, $4, $5, '2026-11-24T00:00:00Z')",
@@ -2657,7 +2675,7 @@ mod tests {
         .execute(pool)
         .await?;
         sqlx::query(
-            "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, created_at, updated_at) VALUES ($1, 'release', $2, 'polishing', 'smart', 'zh-CN', 'seeded', 'content-processing.v1', 'postgres-default', '{}', 'seeded', 'ready', 1, now()::text, now()::text)",
+            "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, created_at, updated_at) VALUES ($1, 'release', $2, 'polishing', 'smart', 'zh-CN', 'seeded', 'content-processing.v1', 'postgres-default', '{}', 'seeded', 'queued', 0, now()::text, now()::text)",
         )
         .bind(format!("smart-{release_id}"))
         .bind(release_id.to_string())
@@ -2668,6 +2686,8 @@ mod tests {
 
     /// A Release whose published text states no change: admission offers it only
     /// `smart`, so it stays eligible for the sweep forever.
+    /// A Release left with a queued pre-retirement summary and no reading
+    /// variant, the backlog shape the sweep exists to repair.
     async fn seed_smart_only_release_without_stated_change(
         pool: &PgPool,
         release_id: i64,
@@ -2682,7 +2702,7 @@ mod tests {
         .execute(pool)
         .await?;
         sqlx::query(
-            "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, created_at, updated_at) VALUES ($1, 'release', $2, 'polishing', 'smart', 'zh-CN', 'seeded', 'content-processing.v1', 'postgres-default', '{}', 'seeded', 'ready', 1, now()::text, now()::text)",
+            "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, created_at, updated_at) VALUES ($1, 'release', $2, 'polishing', 'smart', 'zh-CN', 'seeded', 'content-processing.v1', 'postgres-default', '{}', 'seeded', 'queued', 0, now()::text, now()::text)",
         )
         .bind(format!("smart-{release_id}"))
         .bind(release_id.to_string())
@@ -2693,7 +2713,7 @@ mod tests {
 
     async fn polish_variants_for(pool: &PgPool, release_id: i64) -> anyhow::Result<Vec<String>> {
         let mut variants: Vec<String> = sqlx::query_scalar(
-            "SELECT variant FROM public.content_work_items WHERE canonical_resource_type = 'release' AND canonical_resource_id = $1 AND pipeline = 'polishing'",
+            "SELECT variant FROM public.content_work_items WHERE canonical_resource_type = 'release' AND canonical_resource_id = $1 AND pipeline = 'polishing' AND status NOT IN ('cancelled', 'superseded')",
         )
         .bind(release_id.to_string())
         .fetch_all(pool)
@@ -2750,16 +2770,30 @@ mod tests {
             assert_eq!(
                 summary["admitted"],
                 json!(6),
-                "two new variants per Release"
+                "both reading variants per Release"
             );
             assert_eq!(summary["complete"], json!(true));
+            // The retirement is the recovery loop's sweep rather than the
+            // admission, so an outstanding summary from an earlier deployment
+            // is ended there.
+            assert_eq!(
+                crate::postgres_content::retire_legacy_release_smart_work(&pool).await?,
+                3,
+                "the outstanding summaries are retired"
+            );
             for release_id in [101_i64, 102, 103] {
                 assert_eq!(
                     polish_variants_for(&pool, release_id).await?,
-                    vec!["smart", "smart_authorized", "smart_public"],
-                    "Release {release_id} must gain both audience variants"
+                    vec!["smart_authorized", "smart_public"],
+                    "Release {release_id} must gain both reading variants"
                 );
             }
+            let retired: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.content_work_items WHERE canonical_resource_type = 'release' AND pipeline = 'polishing' AND variant = 'smart' AND status = 'superseded'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(retired, 3, "the legacy summary work is retired, not extended");
 
             // Second run: nothing left to do, and it says so.
             let repeat: Value = serde_json::from_str(&executor.execute(&backfill_task()).await?)?;
@@ -2805,9 +2839,10 @@ mod tests {
             let ids: Vec<i64> = (0..total).map(|index| 200 + index as i64).collect();
             for release_id in &ids {
                 // The stored text states no change, so admission legitimately
-                // leaves this Release with `smart` only and it stays a candidate.
-                // This is the shape that exercises the cursor: a shrinking
-                // candidate set would hide a missing cursor.
+                // leaves this Release with no reading variant at all: its legacy
+                // summary is retired and it stays a candidate. This is the shape
+                // that exercises the cursor: a shrinking candidate set would
+                // hide a missing cursor.
                 seed_smart_only_release_without_stated_change(&pool, *release_id).await?;
             }
 

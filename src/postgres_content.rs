@@ -10,7 +10,9 @@
 //!   `validate_output`) through the routed provider client,
 //! - persist attempt events, provider admissions and the LLM audit links,
 //! - publish `content_result_projections` and `content_current_result_projections`,
-//! - recover expired leases and expose a bounded producer for Release polishing.
+//! - recover expired leases and expose a bounded producer for Release polishing,
+//! - serve the `brief_polishing` pipeline, which polishes one whole daily-brief
+//!   document under the same claim, lease, retry and audit machinery.
 //!
 //! This module also owns the **only** result-projection writer.
 //!
@@ -30,6 +32,10 @@
 //! published Release text alone (ADR 0022). A Release whose published text does
 //! not state a change keeps only the established `smart` summary contract; a
 //! public reader never falls back to that legacy variant.
+//!
+//! Brief polishing is not audience-scoped: one `brief_polishing` identity carries
+//! the whole polished brief document, and the read path falls back to
+//! deterministic content whenever that projection is not ready.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -64,16 +70,31 @@ const RECOVERY_INTERVAL: Duration = Duration::from_secs(15);
 const WORKER_CONFIG_REFRESH: Duration = Duration::from_secs(10);
 const CONTENT_WORKER_MAX_CONCURRENCY: usize = 32;
 const TARGET_LANG: &str = "zh-CN";
+/// Third global content pipeline: one polishing pass over a whole daily-brief
+/// Markdown document. It shares this worker with Release polishing and only
+/// differs in its source contract, so it is admitted and dispatched through the
+/// same code paths.
+pub(crate) const BRIEF_POLISH_PIPELINE: &str = "brief_polishing";
+/// The single variant a brief document is polished under.
+pub(crate) const BRIEF_POLISH_VARIANT: &str = "document";
+/// The output slot a polished brief document is read back from.
+pub(crate) const BRIEF_DOCUMENT_SLOT: &str = "document_markdown";
+/// Every pipeline the shared polishing worker owns.
+///
+/// `claim_next`, `recover_expired_leases` and `unblock_reconfigured_work` all
+/// build their predicate from this list, so a pipeline added here can never be
+/// accepted by one site and forgotten by the others.
+const POLISH_PIPELINES: [&str; 2] = ["polishing", BRIEF_POLISH_PIPELINE];
 /// Upper bound on how many Releases one release sync may admit polishing work
 /// for, so a cold repository cannot create an unbounded provider burst.
 ///
 /// This bounds *Releases*, not work items. A Release that states a change is
-/// admitted with its whole variant set (`smart` plus both reading audiences),
-/// so counting inserted rows would let ~8 Releases exhaust the budget and starve
-/// every later Release in the batch of its reading variants. Such a truncated
-/// Release cannot catch up on a later sync either: its existing `smart` row does
-/// not block the missing variants, but every later sync applies the same cap
-/// again. See `admit_release_polish` for the residual gap this leaves.
+/// admitted with its whole reading variant set, so counting inserted rows would
+/// let ~12 Releases exhaust the budget and starve every later Release in the
+/// batch of its reading variants. Such a truncated Release cannot catch up on a
+/// later sync either: its existing variant row does not block the missing ones,
+/// but every later sync applies the same cap again. See `admit_release_polish`
+/// for the residual gap this leaves.
 pub(crate) const POLISH_ADMISSION_CAP: usize = 25;
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -94,6 +115,29 @@ struct Claim {
     work: ClaimedWork,
     attempt_event_id: String,
     route_models: Vec<String>,
+}
+
+/// SQL predicate naming the work the shared polishing worker owns.
+///
+/// `claim_next`, `recover_expired_leases` and `unblock_reconfigured_work` all
+/// build their predicate through this, so a pipeline added to
+/// [`POLISH_PIPELINES`] can never be accepted by one site and forgotten by the
+/// others, and none of them can pick up the single-summary Release variant
+/// ADR 0030 retired. The admission batch is not the only way into the worker:
+/// a row left queued, deferred or blocked before the deploy is claimable
+/// until the retirement travels with the predicate.
+///
+/// `qualifier` is the alias the caller's query uses for `content_work_items`,
+/// empty when the query leaves the table unqualified.
+fn polish_work_predicate(qualifier: &str) -> String {
+    let list = POLISH_PIPELINES
+        .iter()
+        .map(|pipeline| format!("'{pipeline}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{qualifier}pipeline IN ({list}) AND NOT ({qualifier}canonical_resource_type = 'release' AND {qualifier}variant = 'smart')"
+    )
 }
 
 fn configuration_fingerprint(route_models: &[String]) -> String {
@@ -160,14 +204,14 @@ async fn claim_next(pool: &PgPool, fallback_model: &str) -> Result<Option<Claim>
     .to_string();
 
     let mut tx = pool.begin().await.context("begin content claim")?;
-    let row = sqlx::query_as::<_, ClaimedWork>(
+    let row = sqlx::query_as::<_, ClaimedWork>(&format!(
         r#"
         SELECT id, canonical_resource_type, canonical_resource_id, pipeline, variant,
                target_lang, source_hash, protocol_version, source_snapshot_json,
                attempt_count::integer AS attempt_count
         FROM public.content_work_items
         WHERE status = 'queued'
-          AND pipeline = 'polishing'
+          AND {}
           AND evidence_status IN ('not_required', 'ready')
           AND (next_retry_at IS NULL OR next_retry_at::timestamptz <= now())
           AND (retry_expires_at IS NULL OR retry_expires_at::timestamptz > now())
@@ -175,7 +219,8 @@ async fn claim_next(pool: &PgPool, fallback_model: &str) -> Result<Option<Claim>
         FOR UPDATE SKIP LOCKED
         LIMIT 1
         "#,
-    )
+        polish_work_predicate(""),
+    ))
     .fetch_optional(&mut *tx)
     .await
     .context("select queued content work")?;
@@ -920,10 +965,30 @@ async fn execute(pool: &PgPool, http: &Client, ai_config: &AiConfig, claim: &Cla
 }
 
 /// Requeue work whose worker lease expired without a terminal attempt.
-pub(crate) async fn recover_expired_leases(pool: &PgPool) -> Result<u64> {
-    let rows = sqlx::query_as::<_, (String, i32)>(
-        "UPDATE public.content_work_items SET status = CASE WHEN retry_expires_at IS NOT NULL AND retry_expires_at::timestamptz <= now() THEN 'failed' ELSE 'queued' END, lease_owner = NULL, lease_expires_at = NULL, next_retry_at = CASE WHEN retry_expires_at IS NOT NULL AND retry_expires_at::timestamptz <= now() THEN NULL ELSE now() + interval '60 seconds' END, retry_expires_at = COALESCE(retry_expires_at::timestamptz, now() + interval '24 hours'), retry_after_at = now() + interval '60 seconds', updated_at = now() WHERE id IN (SELECT id FROM public.content_work_items WHERE status = 'running' AND pipeline = 'polishing' AND lease_expires_at IS NOT NULL AND lease_expires_at::timestamptz <= now() ORDER BY lease_expires_at::timestamptz LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING id, attempt_count::integer AS attempt_count"
+///
+/// Only a state that could still run is ended. A `ready` summary keeps its
+/// published projection and a `failed` one keeps its failure class and finish
+/// time, because ADR 0030 keeps every terminal row as an untouched audit fact.
+///
+/// A retired Release summary left `running` by the deploy is ended here rather
+/// than requeued: [`polish_work_predicate`] keeps every claim site off it, so
+/// recovery would only stamp attempts on work nobody may execute.
+pub(crate) async fn retire_legacy_release_smart_work(pool: &PgPool) -> Result<u64> {
+    let retired = sqlx::query(
+        "UPDATE public.content_work_items SET status = 'superseded', failure_class = NULL, next_retry_at = NULL, retry_expires_at = NULL, retry_after_at = NULL, finished_at = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = now() WHERE canonical_resource_type = 'release' AND pipeline = 'polishing' AND variant = 'smart' AND status IN ('queued', 'running', 'blocked_config', 'deferred_provider')",
     )
+    .execute(pool)
+    .await
+    .context("retire the legacy release summary variant")?
+    .rows_affected();
+    Ok(retired)
+}
+
+pub(crate) async fn recover_expired_leases(pool: &PgPool) -> Result<u64> {
+    let rows = sqlx::query_as::<_, (String, i32)>(&format!(
+        "UPDATE public.content_work_items SET status = CASE WHEN retry_expires_at IS NOT NULL AND retry_expires_at::timestamptz <= now() THEN 'failed' ELSE 'queued' END, lease_owner = NULL, lease_expires_at = NULL, next_retry_at = CASE WHEN retry_expires_at IS NOT NULL AND retry_expires_at::timestamptz <= now() THEN NULL ELSE now() + interval '60 seconds' END, retry_expires_at = COALESCE(retry_expires_at::timestamptz, now() + interval '24 hours'), retry_after_at = now() + interval '60 seconds', updated_at = now() WHERE id IN (SELECT id FROM public.content_work_items WHERE status = 'running' AND {} AND lease_expires_at IS NOT NULL AND lease_expires_at::timestamptz <= now() ORDER BY lease_expires_at::timestamptz LIMIT $1 FOR UPDATE SKIP LOCKED) RETURNING id, attempt_count::integer AS attempt_count",
+        polish_work_predicate(""),
+    ))
         .bind(RECOVERY_BATCH)
         .fetch_all(pool)
         .await
@@ -997,7 +1062,7 @@ pub(crate) async fn unblock_reconfigured_work(pool: &PgPool, fallback_model: &st
         return Ok(0);
     }
     let fingerprint = configuration_fingerprint(&route.models);
-    let rows = sqlx::query_as::<_, (String, i32)>(
+    let rows = sqlx::query_as::<_, (String, i32)>(&format!(
         r#"
         UPDATE public.content_work_items
         SET status = 'queued', failure_class = NULL, next_retry_at = NULL,
@@ -1007,7 +1072,7 @@ pub(crate) async fn unblock_reconfigured_work(pool: &PgPool, fallback_model: &st
             SELECT blocked.id
             FROM public.content_work_items blocked
             WHERE blocked.status = 'blocked_config'
-              AND blocked.pipeline = 'polishing'
+              AND {}
               AND (
                   blocked.configuration_fingerprint <> $1
                   OR NOT EXISTS (
@@ -1045,7 +1110,8 @@ pub(crate) async fn unblock_reconfigured_work(pool: &PgPool, fallback_model: &st
         )
         RETURNING id, attempt_count::integer AS attempt_count
         "#,
-    )
+        polish_work_predicate("blocked."),
+    ))
     .bind(&fingerprint)
     .bind(RECOVERY_BATCH)
     .fetch_all(pool)
@@ -1108,6 +1174,9 @@ async fn run_recovery_loop(pool: PgPool, ai_config: AiConfig, mut shutdown: watc
             _ = recovery.tick() => {
                 if let Err(error) = recover_expired_leases(&pool).await {
                     warn!(%error, "content worker lease recovery failed");
+                }
+                if let Err(error) = retire_legacy_release_smart_work(&pool).await {
+                    warn!(%error, "content worker legacy variant retirement failed");
                 }
                 if let Err(error) =
                     unblock_reconfigured_work(&pool, ai_config.model.as_str()).await
@@ -1920,6 +1989,219 @@ pub(crate) async fn admit_announcement_smart_work(
     Ok(true)
 }
 
+// ---------------------------------------------------------------------------
+// Brief polishing
+
+/// Source item of one whole daily-brief document.
+///
+/// `body_markdown` carries the entire document, so its hash moves whenever any
+/// part of the brief changes, while the `metadata` block keeps two different
+/// briefs with identical bodies apart.
+fn brief_polish_item(brief_id: &str, markdown: &str) -> TranslationRequestItemInput {
+    TranslationRequestItemInput {
+        producer_ref: "sync.briefs.polish".to_owned(),
+        kind: "brief_document".to_owned(),
+        variant: BRIEF_POLISH_VARIANT.to_owned(),
+        entity_id: brief_id.to_owned(),
+        target_lang: TARGET_LANG.to_owned(),
+        max_wait_ms: 0,
+        source_blocks: vec![
+            TranslationSourceBlock {
+                slot: "metadata".to_owned(),
+                text: brief_id.to_owned(),
+            },
+            TranslationSourceBlock {
+                slot: "body_markdown".to_owned(),
+                text: markdown.to_owned(),
+            },
+        ],
+        target_slots: vec![BRIEF_DOCUMENT_SLOT.to_owned()],
+    }
+}
+
+/// Canonical source hash of one brief document's polishing identity.
+///
+/// Stable for identical input. The caller keeps the returned hash and reads the
+/// projection back through [`read_brief_polish_document`], so both sides must
+/// derive the identity from this one function.
+pub(crate) fn brief_polish_source_hash(brief_id: &str, markdown: &str) -> String {
+    crate::content_source_identity::source_hash_for_item(&brief_polish_item(brief_id, markdown))
+}
+
+/// Admit one whole-document brief polishing request as global content work.
+///
+/// Returns the admitted source hash, or `None` when no model route is
+/// configured. A brief has exactly one variant, so the identity is fixed by the
+/// document itself; an admission of a hash that is already active or already
+/// projected inserts nothing, and a terminal row for the same hash is never
+/// reopened.
+pub(crate) async fn admit_brief_polish_request(
+    pool: &sqlx::PgPool,
+    brief_id: &str,
+    markdown: &str,
+    fallback_model: &str,
+) -> Result<Option<String>> {
+    let route_models = postgres_translate::route_models_for_runtime(pool, fallback_model).await?;
+    if route_models.is_empty() {
+        return Ok(None);
+    }
+    let fingerprint = configuration_fingerprint(&route_models);
+    let source_hash = brief_polish_source_hash(brief_id, markdown);
+    let item = brief_polish_item(brief_id, markdown);
+    let identity = ContentWorkIdentity {
+        canonical_resource_type: "brief".to_owned(),
+        canonical_resource_id: brief_id.to_owned(),
+        pipeline: BRIEF_POLISH_PIPELINE.to_owned(),
+        variant: BRIEF_POLISH_VARIANT.to_owned(),
+        target_lang: TARGET_LANG.to_owned(),
+        source_hash: source_hash.clone(),
+        protocol_version: GLOBAL_PROTOCOL_VERSION.to_owned(),
+    };
+    let identity_id = crate::content_source_identity::identity_id_for(&identity)?;
+    let mut tx = pool.begin().await?;
+    let has_projection: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.content_current_result_projections WHERE identity_id = $1)",
+    )
+    .bind(&identity_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if has_projection {
+        tx.commit().await?;
+        return Ok(Some(source_hash));
+    }
+    let already_active: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.content_work_items WHERE canonical_resource_type = 'brief' AND canonical_resource_id = $1 AND pipeline = $2 AND variant = $3 AND target_lang = $4 AND protocol_version = $5 AND source_hash = $6 AND status IN ('queued', 'running', 'ready', 'deferred_provider', 'blocked_config'))",
+    )
+    .bind(brief_id)
+    .bind(BRIEF_POLISH_PIPELINE)
+    .bind(BRIEF_POLISH_VARIANT)
+    .bind(TARGET_LANG)
+    .bind(GLOBAL_PROTOCOL_VERSION)
+    .bind(&source_hash)
+    .fetch_one(&mut *tx)
+    .await?;
+    if already_active {
+        tx.commit().await?;
+        return Ok(Some(source_hash));
+    }
+    // Readers look the document up by exact identity hash, so two source
+    // versions may coexist without overwriting each other. Superseding here
+    // would let a stale caller retire the current version; extra old work is
+    // harmless, a wrongly retired current version is not.
+    let snapshot = serde_json::to_string(&json!({
+        "source_blocks": item.source_blocks,
+        "target_slots": item.target_slots,
+        "source_revision": {},
+        "evidence_snapshot_id": Value::Null,
+        "evidence_status": "not_required",
+    }))?;
+    let token_estimate = i64::try_from(
+        item.source_blocks
+            .iter()
+            .map(|block| block.text.chars().count())
+            .sum::<usize>(),
+    )
+    .unwrap_or(i64::MAX);
+    let work_item_id = local_id::generate_local_id();
+    let inserted = sqlx::query(
+        "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, token_estimate, attempt_count, evidence_status, created_at, updated_at) VALUES ($1, 'brief', $2, $3, $4, $5, $6, $7, 'postgres-default', $8, $9, 'queued', 0, $10, 0, 'not_required', now(), now()) ON CONFLICT (canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile) DO NOTHING",
+    )
+    .bind(&work_item_id)
+    .bind(brief_id)
+    .bind(BRIEF_POLISH_PIPELINE)
+    .bind(BRIEF_POLISH_VARIANT)
+    .bind(TARGET_LANG)
+    .bind(&source_hash)
+    .bind(GLOBAL_PROTOCOL_VERSION)
+    .bind(&snapshot)
+    .bind(&fingerprint)
+    .bind(token_estimate)
+    .execute(&mut *tx)
+    .await
+    .context("admit brief polishing work")?;
+    if inserted.rows_affected() > 0 {
+        // Register the identity with the admitted work so the next read finds
+        // the queued row instead of admitting the same document again.
+        let registered_identity_id =
+            ensure_identity_registered(&mut tx, &identity, Utc::now()).await?;
+        link_identity_member(
+            &mut tx,
+            &work_item_id,
+            &registered_identity_id,
+            &identity,
+            Utc::now(),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(Some(source_hash))
+}
+
+/// Read the polished Markdown document of one exact brief identity.
+///
+/// `None` covers every state without a readable document: no work at all, and
+/// work that is only queued, running, deferred, failed or configuration-blocked.
+/// The caller then falls back to the deterministic brief. The pre-identity
+/// projection shape is read the same way
+/// [`crate::postgres_content_overlay::read_polishing_state`] reads one.
+pub(crate) async fn read_brief_polish_document(
+    pool: &sqlx::PgPool,
+    brief_id: &str,
+    source_hash: &str,
+) -> Result<Option<String>> {
+    let overlay = crate::postgres_content_overlay::OverlayState::load(pool).await;
+    let raw = if overlay.identity_upgrade_complete() {
+        let key = ContentWorkIdentity {
+            canonical_resource_type: "brief".to_owned(),
+            canonical_resource_id: brief_id.to_owned(),
+            pipeline: BRIEF_POLISH_PIPELINE.to_owned(),
+            variant: BRIEF_POLISH_VARIANT.to_owned(),
+            target_lang: TARGET_LANG.to_owned(),
+            source_hash: source_hash.to_owned(),
+            protocol_version: GLOBAL_PROTOCOL_VERSION.to_owned(),
+        };
+        let identity_id = crate::content_source_identity::identity_id_for(&key)?;
+        sqlx::query_scalar::<_, String>(
+            "SELECT payload_json FROM public.content_current_result_projections WHERE identity_id = $1",
+        )
+        .bind(&identity_id)
+        .fetch_optional(pool)
+        .await?
+    } else {
+        sqlx::query_scalar::<_, String>(
+            r#"
+            SELECT payload_json
+            FROM public.content_result_projections
+            WHERE canonical_resource_type = 'brief'
+              AND canonical_resource_id = $1
+              AND pipeline = $2
+              AND variant = $3
+              AND target_lang = $4
+              AND protocol_version = $5
+              AND source_hash = $6
+            ORDER BY updated_at DESC, id DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(brief_id)
+        .bind(BRIEF_POLISH_PIPELINE)
+        .bind(BRIEF_POLISH_VARIANT)
+        .bind(TARGET_LANG)
+        .bind(GLOBAL_PROTOCOL_VERSION)
+        .bind(source_hash)
+        .fetch_optional(pool)
+        .await?
+    };
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let payload = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}));
+    Ok(payload
+        .get(BRIEF_DOCUMENT_SLOT)
+        .and_then(Value::as_str)
+        .map(str::to_owned))
+}
+
 /// Five-minute cooldown shared with the SQLite manual-retry contract.
 const POLISH_RETRY_COOLDOWN_SECS: i64 = 5 * 60;
 
@@ -2025,7 +2307,10 @@ pub(crate) async fn admit_release_polish(
         let Some(source) = load_release_polish_source(pool, *release_id).await? else {
             continue;
         };
-        let mut variants: Vec<&str> = vec!["smart"];
+        // The reading variants are the whole contract: one work item per reading
+        // audience for a source that states a change, and none for a source that
+        // does not.
+        let mut variants: Vec<&str> = Vec::new();
         if source.actionable {
             variants.push(translations::RELEASE_READING_PUBLIC_VARIANT);
             variants.push(translations::RELEASE_READING_AUTHORIZED_VARIANT);
@@ -2450,10 +2735,7 @@ mod tests {
             .await?;
 
             let admitted = admit_release_polish(&pool, &[42], "m1", false).await?;
-            assert_eq!(
-                admitted, 3,
-                "smart plus the two audience reading variants are admitted"
-            );
+            assert_eq!(admitted, 2, "both reading variants are admitted");
             let admitted_again = admit_release_polish(&pool, &[42], "m1", false).await?;
             assert_eq!(admitted_again, 0, "an active work item is not re-admitted");
 
@@ -2463,41 +2745,42 @@ mod tests {
                 api_key: "test-key".to_owned(),
             };
             let http = Client::new();
-            let claim = claim_next(&pool, "m1")
-                .await?
-                .expect("queued polishing work is claimable");
-            assert_eq!(claim.work.pipeline, "polishing");
-            assert_eq!(claim.work.variant, "smart");
-            execute(&pool, &http, &ai, &claim).await?;
-            // The audience reading variants are admitted beside the legacy
-            // contract and run through the same worker: public first, then
-            // authorized.
-            let public_claim = claim_next(&pool, "m1")
-                .await?
-                .expect("public reading work is claimable");
-            assert_eq!(public_claim.work.pipeline, "polishing");
+            // Both reading variants run through the same worker. Their claim
+            // order is not part of the contract, so the set is collected first.
+            let mut claimed = Vec::new();
+            for _ in 0..2 {
+                let claim = claim_next(&pool, "m1")
+                    .await?
+                    .expect("reading work is claimable");
+                assert_eq!(claim.work.pipeline, "polishing");
+                execute(&pool, &http, &ai, &claim).await?;
+                claimed.push(claim);
+            }
+            let mut claimed_variants: Vec<String> = claimed
+                .iter()
+                .map(|claim| claim.work.variant.clone())
+                .collect();
+            claimed_variants.sort();
             assert_eq!(
-                public_claim.work.variant,
-                translations::RELEASE_READING_PUBLIC_VARIANT
+                claimed_variants,
+                vec![
+                    translations::RELEASE_READING_AUTHORIZED_VARIANT.to_owned(),
+                    translations::RELEASE_READING_PUBLIC_VARIANT.to_owned(),
+                ]
             );
-            execute(&pool, &http, &ai, &public_claim).await?;
-            let authorized_claim = claim_next(&pool, "m1")
-                .await?
-                .expect("authorized reading work is claimable");
-            assert_eq!(
-                authorized_claim.work.variant,
-                translations::RELEASE_READING_AUTHORIZED_VARIANT
-            );
-            execute(&pool, &http, &ai, &authorized_claim).await?;
-            for published in [&public_claim, &authorized_claim] {
+            for claim in &claimed {
                 let published_status: String = sqlx::query_scalar(
                     "SELECT status FROM public.content_work_items WHERE id = $1",
                 )
-                .bind(&published.work.id)
+                .bind(&claim.work.id)
                 .fetch_one(&pool)
                 .await?;
                 assert_eq!(published_status, "ready");
             }
+            let claim = claimed
+                .iter()
+                .find(|claim| claim.work.variant == translations::RELEASE_READING_PUBLIC_VARIANT)
+                .expect("the public reading variant is claimed");
 
             let (status, attempt_count): (String, i32) = sqlx::query_as(
                 "SELECT status, attempt_count FROM public.content_work_items WHERE id = $1",
@@ -2509,13 +2792,13 @@ mod tests {
             assert_eq!(attempt_count, 1);
 
             let payload: String = sqlx::query_scalar(
-                "SELECT payload_json FROM public.content_current_result_projections p JOIN public.content_work_identities i ON i.id = p.identity_id WHERE i.variant = 'smart'",
+                "SELECT payload_json FROM public.content_current_result_projections p JOIN public.content_work_identities i ON i.id = p.identity_id WHERE i.variant = $1",
             )
+            .bind(translations::RELEASE_READING_PUBLIC_VARIANT)
             .fetch_one(&pool)
             .await?;
             let payload: Value = serde_json::from_str(&payload)?;
-            assert_eq!(payload["title_zh"], json!("é¡¹ç›® v1 å‘å¸ƒ"));
-            assert_eq!(payload["summary_md"], json!("- æ–°å¢žäº†å¹¶å‘Œå¤„ç†"));
+            assert_eq!(payload["reading"]["outcome"], json!("changes"));
 
             let events: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM public.content_attempt_events WHERE work_item_id = $1",
@@ -2577,7 +2860,7 @@ mod tests {
             .await?;
             let admitted_text = admit_release_polish(&pool, &[46], "m1", false).await?;
             assert_eq!(
-                admitted_text, 3,
+                admitted_text, 2,
                 "admission tolerates the imported bigint cache_hit column for every variant"
             );
             sqlx::query(
@@ -2586,7 +2869,7 @@ mod tests {
             .execute(&pool)
             .await?;
             sqlx::query(
-                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, cache_hit, token_estimate, attempt_count, evidence_status, lease_owner, lease_expires_at, created_at, updated_at) VALUES ('expired-work', 'release', '45', 'polishing', 'smart', 'zh-CN', 'expired', $1, 'postgres-default', '{}', 'fingerprint', 'running', 0, DEFAULT, 0, 1, 'not_required', 'dead-worker', (now() - interval '5 minutes')::text, (now() - interval '10 minutes')::text, (now() - interval '10 minutes')::text)",
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, cache_hit, token_estimate, attempt_count, evidence_status, lease_owner, lease_expires_at, created_at, updated_at) VALUES ('expired-work', 'release', '45', 'polishing', 'smart_public', 'zh-CN', 'expired', $1, 'postgres-default', '{}', 'fingerprint', 'running', 0, DEFAULT, 0, 1, 'not_required', 'dead-worker', (now() - interval '5 minutes')::text, (now() - interval '10 minutes')::text, (now() - interval '10 minutes')::text)",
             )
             .bind(GLOBAL_PROTOCOL_VERSION)
             .execute(&pool)
@@ -2610,7 +2893,7 @@ mod tests {
             // A malformed snapshot must end in a recorded content failure, not a
             // permanently running claim that recovery requeues forever.
             sqlx::query(
-                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, cache_hit, token_estimate, attempt_count, evidence_status, created_at, updated_at) VALUES ('poison-work', 'release', '43', 'polishing', 'smart', 'zh-CN', 'poison', $1, 'postgres-default', 'not-json', 'fingerprint', 'queued', 0, DEFAULT, 0, 0, 'not_required', now(), now())",
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, cache_hit, token_estimate, attempt_count, evidence_status, created_at, updated_at) VALUES ('poison-work', 'release', '43', 'polishing', 'smart_public', 'zh-CN', 'poison', $1, 'postgres-default', 'not-json', 'fingerprint', 'queued', 0, DEFAULT, 0, 0, 'not_required', now(), now())",
             )
             .bind(GLOBAL_PROTOCOL_VERSION)
             .execute(&pool)
@@ -2644,7 +2927,7 @@ mod tests {
                 "target_slots": ["title_zh", "summary_md"]
             }))?;
             sqlx::query(
-                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, cache_hit, token_estimate, attempt_count, evidence_status, created_at, updated_at) VALUES ('length-work', 'release', '44', 'polishing', 'smart', 'zh-CN', 'length', $1, 'postgres-default', $2, 'fingerprint', 'queued', 0, DEFAULT, 0, 0, 'not_required', now(), now())",
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, cache_hit, token_estimate, attempt_count, evidence_status, created_at, updated_at) VALUES ('length-work', 'release', '44', 'polishing', 'smart_public', 'zh-CN', 'length', $1, 'postgres-default', $2, 'fingerprint', 'queued', 0, DEFAULT, 0, 0, 'not_required', now(), now())",
             )
             .bind(GLOBAL_PROTOCOL_VERSION)
             .bind(&sd)
@@ -2687,7 +2970,7 @@ mod tests {
                 "target_slots": ["title_zh", "summary_md"]
             }))?;
             sqlx::query(
-                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, cache_hit, token_estimate, attempt_count, evidence_status, created_at, updated_at) VALUES ('empty-length-work', 'release', '47', 'polishing', 'smart', 'zh-CN', 'empty-length', $1, 'postgres-default', $2, 'fingerprint', 'queued', 0, DEFAULT, 0, 0, 'not_required', now(), now())",
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, cache_hit, token_estimate, attempt_count, evidence_status, created_at, updated_at) VALUES ('empty-length-work', 'release', '47', 'polishing', 'smart_public', 'zh-CN', 'empty-length', $1, 'postgres-default', $2, 'fingerprint', 'queued', 0, DEFAULT, 0, 0, 'not_required', now(), now())",
             )
             .bind(GLOBAL_PROTOCOL_VERSION)
             .bind(&empty)
@@ -2747,7 +3030,7 @@ mod tests {
                 "target_slots": ["title_zh", "summary_md"]
             }))?;
             sqlx::query(
-                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, cache_hit, token_estimate, attempt_count, evidence_status, created_at, updated_at) VALUES ('always-empty-work', 'release', '48', 'polishing', 'smart', 'zh-CN', 'always-empty', $1, 'postgres-default', $2, 'fingerprint', 'queued', 0, DEFAULT, 0, 0, 'not_required', now(), now())",
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, cache_hit, token_estimate, attempt_count, evidence_status, created_at, updated_at) VALUES ('always-empty-work', 'release', '48', 'polishing', 'smart_public', 'zh-CN', 'always-empty', $1, 'postgres-default', $2, 'fingerprint', 'queued', 0, DEFAULT, 0, 0, 'not_required', now(), now())",
             )
             .bind(GLOBAL_PROTOCOL_VERSION)
             .bind(&always)
@@ -2802,7 +3085,7 @@ mod tests {
                 "target_slots": ["title_zh", "summary_md"]
             }))?;
             sqlx::query(
-                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, cache_hit, token_estimate, attempt_count, evidence_status, created_at, updated_at) VALUES ('recovery-empty-work', 'release', '49', 'polishing', 'smart', 'zh-CN', 'recovery-empty', $1, 'postgres-default', $2, 'fingerprint', 'queued', 0, DEFAULT, 0, 0, 'not_required', now(), now())",
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, cache_hit, token_estimate, attempt_count, evidence_status, created_at, updated_at) VALUES ('recovery-empty-work', 'release', '49', 'polishing', 'smart_public', 'zh-CN', 'recovery-empty', $1, 'postgres-default', $2, 'fingerprint', 'queued', 0, DEFAULT, 0, 0, 'not_required', now(), now())",
             )
             .bind(GLOBAL_PROTOCOL_VERSION)
             .bind(&truncated_recovery)
@@ -2835,7 +3118,7 @@ mod tests {
                 "target_slots": ["title_zh", "summary_md"]
             }))?;
             sqlx::query(
-                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, cache_hit, token_estimate, attempt_count, evidence_status, created_at, updated_at) VALUES ('recovery-reject-work', 'release', '50', 'polishing', 'smart', 'zh-CN', 'recovery-reject', $1, 'postgres-default', $2, 'fingerprint', 'queued', 0, DEFAULT, 0, 0, 'not_required', now(), now())",
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, priority, cache_hit, token_estimate, attempt_count, evidence_status, created_at, updated_at) VALUES ('recovery-reject-work', 'release', '50', 'polishing', 'smart_public', 'zh-CN', 'recovery-reject', $1, 'postgres-default', $2, 'fingerprint', 'queued', 0, DEFAULT, 0, 0, 'not_required', now(), now())",
             )
             .bind(GLOBAL_PROTOCOL_VERSION)
             .bind(&rejected_recovery)
@@ -3382,7 +3665,7 @@ mod tests {
         fingerprint: &str,
     ) -> anyhow::Result<()> {
         sqlx::query(
-            "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, created_at, updated_at) VALUES ($1, 'release', '42', 'polishing', 'smart', 'zh-CN', 'source', $2, 'postgres-default', '{}', $3, 'queued', 0, now()::text, now()::text)",
+            "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, created_at, updated_at) VALUES ($1, 'release', '42', 'polishing', 'smart_public', 'zh-CN', 'source', $2, 'postgres-default', '{}', $3, 'queued', 0, now()::text, now()::text)",
         )
         .bind(id)
         .bind(GLOBAL_PROTOCOL_VERSION)
@@ -3449,7 +3732,7 @@ mod tests {
             // Production shape: the stored fingerprint already equals the live
             // route, so the old `<>` predicate matched nothing.
             sqlx::query(
-                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, failure_class, created_at, updated_at) VALUES ('blocked-work', 'release', '42', 'polishing', 'smart', 'zh-CN', 'source', $1, 'postgres-default', '{}', $2, 'blocked_config', 1, 'configuration', now()::text, now()::text)",
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, failure_class, created_at, updated_at) VALUES ('blocked-work', 'release', '42', 'polishing', 'smart_public', 'zh-CN', 'source', $1, 'postgres-default', '{}', $2, 'blocked_config', 1, 'configuration', now()::text, now()::text)",
             )
             .bind(GLOBAL_PROTOCOL_VERSION)
             .bind(&live_route_fingerprint)
@@ -3503,7 +3786,7 @@ mod tests {
         let result = async {
             let live_route_fingerprint = configuration_fingerprint(&["m1".to_owned()]);
             sqlx::query(
-                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, failure_class, created_at, updated_at) VALUES ('rejected-work', 'release', '42', 'polishing', 'smart', 'zh-CN', 'source', $1, 'postgres-default', '{}', $2, 'blocked_config', 1, 'configuration', now()::text, now()::text)",
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, failure_class, created_at, updated_at) VALUES ('rejected-work', 'release', '42', 'polishing', 'smart_public', 'zh-CN', 'source', $1, 'postgres-default', '{}', $2, 'blocked_config', 1, 'configuration', now()::text, now()::text)",
             )
             .bind(GLOBAL_PROTOCOL_VERSION)
             .bind(&live_route_fingerprint)
@@ -3549,7 +3832,7 @@ mod tests {
         let result = async {
             let live_route_fingerprint = configuration_fingerprint(&["m1".to_owned()]);
             sqlx::query(
-                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, failure_class, created_at, updated_at) VALUES ('credential-work', 'release', '42', 'polishing', 'smart', 'zh-CN', 'source', $1, 'postgres-default', '{}', $2, 'blocked_config', 1, 'configuration', now()::text, now()::text)",
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, failure_class, created_at, updated_at) VALUES ('credential-work', 'release', '42', 'polishing', 'smart_public', 'zh-CN', 'source', $1, 'postgres-default', '{}', $2, 'blocked_config', 1, 'configuration', now()::text, now()::text)",
             )
             .bind(GLOBAL_PROTOCOL_VERSION)
             .bind(&live_route_fingerprint)
@@ -3599,7 +3882,7 @@ mod tests {
         let result = async {
             let live_route_fingerprint = configuration_fingerprint(&["m1".to_owned()]);
             sqlx::query(
-                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, failure_class, created_at, updated_at) VALUES ('answered-work', 'release', '42', 'polishing', 'smart', 'zh-CN', 'source', $1, 'postgres-default', '{}', $2, 'blocked_config', 1, 'configuration', now()::text, now()::text)",
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, failure_class, created_at, updated_at) VALUES ('answered-work', 'release', '42', 'polishing', 'smart_public', 'zh-CN', 'source', $1, 'postgres-default', '{}', $2, 'blocked_config', 1, 'configuration', now()::text, now()::text)",
             )
             .bind(GLOBAL_PROTOCOL_VERSION)
             .bind(&live_route_fingerprint)
@@ -3665,7 +3948,7 @@ mod tests {
         release_id: i64,
     ) -> anyhow::Result<Vec<String>> {
         let mut variants: Vec<String> = sqlx::query_scalar(
-            "SELECT variant FROM public.content_work_items WHERE canonical_resource_type = 'release' AND canonical_resource_id = $1 AND pipeline = 'polishing' ORDER BY variant",
+            "SELECT variant FROM public.content_work_items WHERE canonical_resource_type = 'release' AND canonical_resource_id = $1 AND pipeline = 'polishing' AND status NOT IN ('cancelled', 'superseded') ORDER BY variant",
         )
         .bind(release_id.to_string())
         .fetch_all(pool)
@@ -3691,18 +3974,18 @@ mod tests {
             let admitted = admit_release_polish(&pool, &ids, "m1", false).await?;
             assert_eq!(
                 admitted,
-                POLISH_ADMISSION_CAP * 3,
-                "the cap bounds Releases, so the full considered batch inserts three variants each"
+                POLISH_ADMISSION_CAP * 2,
+                "the cap bounds Releases, so the full considered batch inserts both reading variants each"
             );
 
-            // Considered Releases each have all three variants; the rest have
+            // Considered Releases each have both variants; the rest have
             // nothing. A variant-counting cap would leave the last considered
             // Release with a partial set instead.
             for id in ids.iter().take(POLISH_ADMISSION_CAP) {
                 let variants = polished_variants(&pool, *id).await?;
                 assert_eq!(
                     variants,
-                    vec!["smart", "smart_authorized", "smart_public"],
+                    vec!["smart_authorized", "smart_public"],
                     "considered Release {id} must keep its whole variant set"
                 );
             }
@@ -3728,11 +4011,11 @@ mod tests {
         result
     }
 
-    /// An existing `smart` row must not block the audience variants: admission
-    /// is per variant, and a truncated Release has to be able to catch up.
+    /// An outstanding legacy summary must not block the reading variants, and
+    /// the retirement must leave it superseded rather than extend it.
     #[tokio::test]
     #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
-    async fn polish_admits_audience_variants_when_smart_already_exists() -> anyhow::Result<()> {
+    async fn polish_retires_legacy_summary_and_admits_reading_variants() -> anyhow::Result<()> {
         let (admin, pool, database, _) = create_admission_database().await?;
         let result = async {
             insert_changed_release(&pool, 9_100, "v1").await?;
@@ -3782,17 +4065,212 @@ mod tests {
             assert_eq!(inserted, 1, "the truncated Release starts with smart only");
             assert_eq!(polished_variants(&pool, 9_100).await?, vec!["smart"]);
 
-            // The next sync must fill in the missing audiences. `smart` itself
-            // contributes zero, so the return value counts only the new rows.
-            let admitted = admit_release_polish(&pool, &[9_100], "m1", false).await?;
+            // The retirement is not scoped to admission: a row left queued by an
+            // earlier deployment is not claimable, while a live reading variant
+            // is. The control row is newer, so ordering alone would not explain
+            // which row the claim takes.
+            sqlx::query(
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, created_at, updated_at) VALUES ('control-work', 'release', '9101', 'polishing', 'smart_public', 'zh-CN', 'control', $1, 'postgres-default', '{}', 'fingerprint', 'queued', 0, now()::text, now()::text)",
+            )
+            .bind(GLOBAL_PROTOCOL_VERSION)
+            .execute(&pool)
+            .await?;
+            let claimed = claim_next(&pool, "m1")
+                .await?
+                .expect("a live reading variant stays claimable");
+            assert_eq!(claimed.work.id, "control-work");
+            let untouched: (String, i32) = sqlx::query_as(
+                "SELECT status, attempt_count FROM public.content_work_items WHERE canonical_resource_type = 'release' AND canonical_resource_id = '9100' AND pipeline = 'polishing' AND variant = 'smart'",
+            )
+            .fetch_one(&pool)
+            .await?;
             assert_eq!(
-                admitted, 2,
-                "an existing smart row must not block the audience variants"
+                untouched,
+                ("queued".to_owned(), 0),
+                "the retired summary is never claimed"
+            );
+
+            // The sweep is global rather than batch-scoped, and an announcement
+            // keeps its own single-summary variant.
+            sqlx::query(
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, created_at, updated_at) VALUES ('announcement-summary', 'announcement', 'acme/demo#7', 'polishing', 'smart', 'zh-CN', 'announcement', $1, 'postgres-default', '{}', 'fingerprint', 'queued', 0, now()::text, now()::text)",
+            )
+            .bind(GLOBAL_PROTOCOL_VERSION)
+            .execute(&pool)
+            .await?;
+            // A published summary and a failed one are the audit facts the
+            // retirement keeps: only a state that could still run is ended.
+            sqlx::query(
+                "INSERT INTO public.content_work_items (id, canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile, source_snapshot_json, configuration_fingerprint, status, attempt_count, failure_class, finished_at, created_at, updated_at) VALUES ('ready-summary', 'release', '9102', 'polishing', 'smart', 'zh-CN', 'ready', $1, 'postgres-default', '{}', 'fingerprint', 'ready', 1, NULL, now()::text, now()::text, now()::text), ('failed-summary', 'release', '9103', 'polishing', 'smart', 'zh-CN', 'failed', $1, 'postgres-default', '{}', 'fingerprint', 'failed', 1, 'provider', now()::text, now()::text, now()::text)",
+            )
+            .bind(GLOBAL_PROTOCOL_VERSION)
+            .execute(&pool)
+            .await?;
+            assert_eq!(
+                retire_legacy_release_smart_work(&pool).await?,
+                1,
+                "only the retired Release summary is superseded"
             );
             assert_eq!(
+                retire_legacy_release_smart_work(&pool).await?,
+                0,
+                "the sweep is idempotent"
+            );
+            let terminal: Vec<(String, String, Option<String>, bool)> = sqlx::query_as(
+                "SELECT id, status, failure_class, finished_at IS NOT NULL FROM public.content_work_items WHERE id IN ('failed-summary', 'ready-summary') ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await?;
+            assert_eq!(
+                terminal,
+                vec![
+                    (
+                        "failed-summary".to_owned(),
+                        "failed".to_owned(),
+                        Some("provider".to_owned()),
+                        true,
+                    ),
+                    ("ready-summary".to_owned(), "ready".to_owned(), None, true),
+                ],
+                "terminal summaries stay untouched audit facts"
+            );
+            let announcement_status: String = sqlx::query_scalar(
+                "SELECT status FROM public.content_work_items WHERE id = 'announcement-summary'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                announcement_status, "queued",
+                "an announcement summary is not retired"
+            );
+
+            // The next sync admits the reading variants for the same Release.
+            let admitted = admit_release_polish(&pool, &[9_100], "m1", false).await?;
+            assert_eq!(admitted, 2, "both reading variants are admitted");
+            assert_eq!(
                 polished_variants(&pool, 9_100).await?,
-                vec!["smart", "smart_authorized", "smart_public"],
-                "the truncated Release catches up to its full variant set"
+                vec!["smart_authorized", "smart_public"],
+                "the reading variants replace the retired summary"
+            );
+            let retired: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.content_work_items WHERE canonical_resource_type = 'release' AND canonical_resource_id = '9100' AND pipeline = 'polishing' AND variant = 'smart' AND status = 'superseded'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(retired, 1, "the outstanding summary is retired, not extended");
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        drop_admission_database(&admin, pool, &database).await?;
+        result
+    }
+
+    /// The brief document hash is the identity the worker and the reader both
+    /// derive: identical input must hash identically and any edit, or a different
+    /// brief, must move it.
+    #[test]
+    fn brief_polish_source_hash_is_stable_and_content_scoped() {
+        let document = "# 今日简报\n\n- 新增了内容润色流水线\n";
+        assert_eq!(
+            brief_polish_source_hash("brief-1", document),
+            brief_polish_source_hash("brief-1", document)
+        );
+        assert_ne!(
+            brief_polish_source_hash("brief-1", document),
+            brief_polish_source_hash("brief-1", "# 今日简报\n")
+        );
+        assert_ne!(
+            brief_polish_source_hash("brief-1", document),
+            brief_polish_source_hash("brief-2", document),
+            "the brief id is part of the polishing identity"
+        );
+    }
+
+    /// A brief is admitted once per source hash and never reopens a terminal
+    /// row; until the worker publishes, the reader reports no document.
+    #[tokio::test]
+    #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
+    async fn postgres_brief_polish_admission_is_idempotent() -> anyhow::Result<()> {
+        let (admin, pool, database, _) = create_admission_database().await?;
+        let result = async {
+            let document = "# 今日简报\n\n- 新增了内容润色流水线\n";
+            let hash = admit_brief_polish_request(&pool, "brief-1", document, "m1")
+                .await?
+                .expect("a configured route admits the brief");
+            assert_eq!(
+                admit_brief_polish_request(&pool, "brief-1", document, "m1")
+                    .await?
+                    .as_deref(),
+                Some(hash.as_str())
+            );
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*)::bigint FROM public.content_work_items WHERE canonical_resource_type = 'brief' AND canonical_resource_id = 'brief-1' AND pipeline = 'brief_polishing'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(count, 1, "the same source hash is admitted once");
+
+            // Queued work and a hash that was never admitted both have no
+            // document to read.
+            assert!(
+                read_brief_polish_document(&pool, "brief-1", &hash)
+                    .await?
+                    .is_none()
+            );
+            assert!(
+                read_brief_polish_document(&pool, "brief-1", "unadmitted")
+                    .await?
+                    .is_none()
+            );
+
+            // A published projection is readable through the exact identity, and
+            // the admission then stops inserting work for it.
+            let work_item_id: String = sqlx::query_scalar(
+                "SELECT id FROM public.content_work_items WHERE canonical_resource_id = 'brief-1' AND pipeline = 'brief_polishing'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            let identity = ContentWorkIdentity {
+                canonical_resource_type: "brief".to_owned(),
+                canonical_resource_id: "brief-1".to_owned(),
+                pipeline: BRIEF_POLISH_PIPELINE.to_owned(),
+                variant: BRIEF_POLISH_VARIANT.to_owned(),
+                target_lang: TARGET_LANG.to_owned(),
+                source_hash: hash.clone(),
+                protocol_version: GLOBAL_PROTOCOL_VERSION.to_owned(),
+            };
+            let identity_id = crate::content_source_identity::identity_id_for(&identity)?;
+            sqlx::query(
+                "INSERT INTO public.content_current_result_projections (identity_id, work_item_id, active_work_item_id, source_projection_id, payload_json, published_at, updated_at) VALUES ($1, $2, $2, NULL, $3, now()::text, now()::text)",
+            )
+            .bind(&identity_id)
+            .bind(&work_item_id)
+            .bind(json!({ "document_markdown": "# 今日简报（润色后）\n" }).to_string())
+            .execute(&pool)
+            .await?;
+            assert_eq!(
+                read_brief_polish_document(&pool, "brief-1", &hash).await?,
+                Some("# 今日简报（润色后）\n".to_owned())
+            );
+
+            // The short-circuit the comment above promises: with the projection
+            // current, admitting the same document resolves the identity and
+            // inserts nothing.
+            assert_eq!(
+                admit_brief_polish_request(&pool, "brief-1", document, "m1")
+                    .await?
+                    .as_deref(),
+                Some(hash.as_str()),
+                "an admitted identity still resolves to its source hash"
+            );
+            let after_projection: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM public.content_work_items WHERE canonical_resource_id = 'brief-1' AND pipeline = 'brief_polishing'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                after_projection, 1,
+                "a published projection stops admitting new work"
             );
             Ok::<_, anyhow::Error>(())
         }

@@ -140,7 +140,7 @@ mod tests {
 
     #[test]
     fn postgres_migrator_has_an_independent_baseline() {
-        assert_eq!(MIGRATOR.iter().count(), 26);
+        assert_eq!(MIGRATOR.iter().count(), 29);
         assert_eq!(MIGRATOR.iter().next().expect("baseline").version, 1);
         let content = MIGRATOR
             .iter()
@@ -595,5 +595,101 @@ mod tests {
             .await?;
         admin.close().await;
         result
+    }
+
+    /// The constraint and the runtime vocabulary must never drift: a value the
+    /// engine writes but the CHECK rejects makes every snapshot write fail, and
+    /// a value the CHECK allows but no constant names is an orphan nobody can
+    /// find. Adding a source is therefore one edit in `briefs.rs` plus this
+    /// migration that widens the CHECK, so the comparison reads the newest
+    /// definition rather than one migration's frozen text.
+    #[test]
+    fn brief_generation_source_migration_matches_the_runtime_vocabulary() {
+        let migration = MIGRATOR
+            .iter()
+            .filter(|migration| {
+                migration
+                    .sql
+                    .contains("ADD CONSTRAINT briefs_generation_source_check CHECK")
+            })
+            .next_back()
+            .expect("brief generation source migration");
+        for source in crate::briefs::generation_source::KNOWN {
+            assert!(
+                migration.sql.contains(&format!("'{source}'")),
+                "migration 28 is missing the runtime generation source {source}"
+            );
+        }
+        // The comparison has to hold in both directions: a value the CHECK
+        // allows but no constant names is an orphan nobody can find.
+        let check = migration
+            .sql
+            .split_once("generation_source IN (")
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .expect("generation_source CHECK")
+            .0;
+        let allowed = check
+            .split(',')
+            .map(|value| value.trim().trim_matches('\''))
+            .filter(|value| !value.is_empty())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            allowed,
+            crate::briefs::generation_source::KNOWN.to_vec(),
+            "the CHECK and the runtime vocabulary must list the same values"
+        );
+        assert!(migration.sql.contains("NOT VALID"));
+        assert!(
+            migration
+                .sql
+                .contains("DROP INDEX IF EXISTS public.idx_briefs_user_window_unique")
+        );
+    }
+
+    /// The `brief_polishing` pipeline is admitted only if migration 27 widened
+    /// every content check it touches, and widened them without validating the
+    /// rows already stored.
+    #[test]
+    fn brief_polish_pipeline_migration_widens_the_content_checks() {
+        let migration = MIGRATOR
+            .iter()
+            .find(|migration| migration.version == 27)
+            .expect("brief polish pipeline migration");
+        for constraint in [
+            "content_work_items_pipeline_check",
+            "content_work_items_canonical_resource_type_check",
+            "content_result_projections_pipeline_check",
+            "content_result_projections_canonical_resource_type_check",
+            "content_work_identities_pipeline_check",
+            "content_work_identities_canonical_resource_type_check",
+            "content_legacy_observations_pipeline_check",
+        ] {
+            assert!(
+                migration
+                    .sql
+                    .contains(&format!("ADD CONSTRAINT {constraint}")),
+                "migration 27 does not widen {constraint}"
+            );
+        }
+        assert!(migration.sql.contains("'brief_polishing'"));
+        assert!(migration.sql.contains("'brief'"));
+        assert!(migration.sql.contains("NOT VALID"));
+    }
+
+    /// The refresh cursor is created forward-only with a seeded row, so applying
+    /// it to a database that already has it changes nothing.
+    #[test]
+    fn brief_refresh_cursor_migration_is_forward_only() {
+        let migration = MIGRATOR
+            .iter()
+            .find(|migration| migration.version == 29)
+            .expect("brief refresh cursor migration");
+        assert!(
+            migration
+                .sql
+                .contains("CREATE TABLE IF NOT EXISTS public.brief_refresh_cursor")
+        );
+        assert!(migration.sql.contains("ON CONFLICT (id) DO NOTHING"));
+        assert!(migration.sql.contains("last_created_at text"));
     }
 }

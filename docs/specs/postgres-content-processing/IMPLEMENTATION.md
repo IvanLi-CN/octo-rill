@@ -15,7 +15,7 @@
   - `REQ-PGCP-002`: 待实现，复用 `content_identity_upgrade` 身份与 `content_*` 表。
   - `REQ-PGCP-003`: 已实现，复用 `postgres_translate::complete_with_audit` 与 `content_processing::validate_output`。
   - `REQ-PGCP-004`: 待实现，复用 `llm_model_health`、`llm_recovery_flags` 与既有退避常量。
-  - `REQ-PGCP-005`: 部分实现：Release `smart` 润色已可由 PG worker 执行并发布投影；reading 变体（`smart_public`/`smart_authorized`）、公告与通知仍待 evidence producer 与对应适配。
+  - `REQ-PGCP-005`: 部分实现：Release 阅读变体（`smart_public`/`smart_authorized`）已可由 PG worker 执行并发布投影，旧形态 `smart` 变体停止写入，并在 worker 领取谓词与 recovery loop 的全局扫描两侧退役；公告与通知仍待 evidence producer 与对应适配。整篇日报润色已作为 `brief_polishing` pipeline（`canonical_resource_type = 'brief'`，variant `document`，slot `document_markdown`）接入同一 worker：admission 与读投影在 `src/postgres_content.rs`，输出契约（V2 canonical + release 结构保序）在 `src/content_processing::validate_output`，DDL 在 `migrations_pg/0027_brief_polish_pipeline.sql`。
   - `REQ-PGCP-006`: 待实现；当前生产仍有 `translation.generate` 独自运行。第 1.5 分片已确保终态工作不会被自动入队重新排队，读投影的 PostgreSQL 生产者仍缺位。
   - `REQ-PGCP-007`: 读接口已存在；待新写入后验证。
   - `REQ-PGCP-008`: 已实现：单行 `FOR UPDATE SKIP LOCKED` 认领、发布与审计写入幂等、单条失败不影响其他工作项。
@@ -43,7 +43,7 @@
 ## 修复顺序
 
 1. 管理读真实状态：去掉无 observation 时对当前 legacy 工作行的 `legacy_conflict` 合成，按真实状态与尝试数展示（REQ-PGCP-010）。
-2. 翻译投影发布 + 受众润色变体：翻译完成写投影，producer 补 `smart_public`/`smart_authorized`（REQ-PGCP-011）。
+2. 翻译投影发布：翻译完成写投影（REQ-PGCP-011，翻译侧由退役主题接管）；受众润色变体已由 PG producer 准入并执行（REQ-PGCP-005）。
 3. 既有 366 条输出回填为投影：零新增尝试、按 identity + `source_hash` 幂等写入。
 4. 翻译 admission 迁入全局生产者；按用户端点变适配器。
 5. 退役旧 `translation.generate` 自动入队（SQLite 退役 PR 4 的功能门禁）。
@@ -51,14 +51,14 @@
 ## Remaining Gaps
 
 - 契约抽取：`build_prompt`/`validate_output` 已共用，但失败分类仍分属于两条链路。
-- PG admission：请求关联、缓存命中与 supersede 仍走 `translation.generate` 路径；只有 Release 刷新的 `smart` 润色有了 PG 侧准入。
+- PG admission：请求关联、缓存命中与 supersede 仍走 `translation.generate` 路径；Release 阅读变体与整篇日报润色有了 PG 侧准入。
 - 生产入口：`/api/translate/requests` 仍写 `translation_work_items`；全局通路尚未切换。
-- 润色/阅读：`smart_public`/`smart_authorized` 需要 PostgreSQL evidence producer；公告与通知未接入。
+- 润色/阅读：Release 阅读变体（`smart_public`/`smart_authorized`）已由 PG worker 执行并发布投影（admission 写 `evidence_status = 'not_required'`，领取直接接受）；公告与通知的润色适配仍未接入。
 - 指标：worker 目前只有结构化日志，未接 Prometheus 计数。
 - 退役 legacy `translation.generate` 自动入队尚未开始。
 - 管理读模型：切换后翻译只落按用户工作行且无 observation，管理端与活动图把它合成为 `legacy_conflict`；`REQ-PGCP-010` 未实现（2026-11-25 实测 48/48 活动 cell 为中性）。
 - 公开读：global 模式详情只读全局投影，翻译输出未投影，公开详情返回 `translated.status=missing`；切换后 366/366 条已完成翻译无缓存行。`REQ-PGCP-011` 未实现。
-- 受众变体：全局 producer 只 admit `smart`，公开受众只读 `smart_public`；公开 `smart.status=missing`。
+- 受众变体：全局 producer 为有变更的 Release admit 整组阅读变体（`smart_public` / `smart_authorized`），公开受众读 `smart_public`、已授权受众读 `smart_authorized`；`smart` 变体只保留给公告。
 - 数据修复：需要把上述 366 条既有输出以零新增尝试转为投影，尚未开始。
 
 ## Related Changes

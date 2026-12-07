@@ -3139,6 +3139,9 @@ async fn defer_queued_for_provider(state: &AppState) -> Result<()> {
 }
 
 pub(crate) fn build_prompt(snapshot: &SourceSnapshot, pipeline: &str) -> (String, String) {
+    if pipeline == crate::postgres_content::BRIEF_POLISH_PIPELINE {
+        return build_brief_polish_prompt_pair(snapshot);
+    }
     let is_release_reading =
         pipeline == "polishing" && snapshot.target_slots.iter().any(|slot| slot == "reading");
     let system = if is_release_reading {
@@ -3164,6 +3167,27 @@ pub(crate) fn build_prompt(snapshot: &SourceSnapshot, pipeline: &str) -> (String
         }
     })
         .to_string();
+    (system.to_owned(), user)
+}
+
+/// Prompt for the whole-document daily-brief polish.
+///
+/// The editorial rules are the shared brief content contract
+/// ([`crate::brief_content::build_brief_polish_prompt`]); this wrapper only adds
+/// the JSON envelope the global worker persists as a projection.
+fn build_brief_polish_prompt_pair(snapshot: &SourceSnapshot) -> (String, String) {
+    let source_markdown = snapshot
+        .source_blocks
+        .iter()
+        .find(|block| block.slot == "body_markdown")
+        .map(|block| block.text.as_str())
+        .unwrap_or_default();
+    let system = "你是发布日报编辑器，负责在不丢失信息的前提下用简体中文优化可读性。只输出一个 JSON 对象，不要解释，不要输出 Markdown 代码围栏。";
+    let user = format!(
+        "{rules}\n\n输出格式：只输出一个 JSON 对象，形如 {{\"{slot}\": \"<润色后的完整日报正文>\"}}；顶层直接包含该字段，不要包在 output、result 或 data 里。",
+        rules = crate::brief_content::build_brief_polish_prompt(source_markdown),
+        slot = crate::postgres_content::BRIEF_DOCUMENT_SLOT,
+    );
     (system.to_owned(), user)
 }
 
@@ -3565,6 +3589,7 @@ pub(crate) fn validate_output(
         .as_object()
         .ok_or_else(|| anyhow!("global content output is not an object"))?;
     let mut reading = None;
+    let mut normalized_document = None;
     for slot in target_slots {
         let Some(value) = object.get(slot) else {
             return Err(anyhow!(
@@ -3659,6 +3684,42 @@ pub(crate) fn validate_output(
             reading = Some(parsed);
             continue;
         }
+        if slot == crate::postgres_content::BRIEF_DOCUMENT_SLOT {
+            let raw_document = value
+                .as_str()
+                .ok_or_else(|| anyhow!("global content output target slot is not text: {slot}"))?;
+            // The document is persisted sanitized: an outer fence or a stripped
+            // link must never reach the snapshot, and the canonical contract is
+            // what the reader and the next polish identity both hash.
+            let sanitized = crate::brief_content::sanitize_markdown_links(
+                crate::brief_content::strip_outer_markdown_fence(raw_document),
+            );
+            if sanitized.trim().is_empty() {
+                anyhow::bail!("polished brief document is empty");
+            }
+            if !crate::brief_content::brief_content_is_canonical(&sanitized) {
+                anyhow::bail!("polished brief document is not canonical V2 markdown");
+            }
+            let source = source_blocks
+                .iter()
+                .find(|block| block.slot == "body_markdown")
+                .map(|block| block.text.as_str())
+                .unwrap_or_default();
+            if !crate::brief_content::preserves_release_link_sequence(source, &sanitized) {
+                anyhow::bail!("polished brief document reordered or dropped release links");
+            }
+            if !crate::brief_content::preserves_release_detail_presence(source, &sanitized) {
+                anyhow::bail!("polished brief document added or dropped release detail blocks");
+            }
+            if !crate::brief_content::preserves_social_summary_items(source, &sanitized) {
+                anyhow::bail!("polished brief document changed the social summary items");
+            }
+            if crate::brief_content::brief_has_trivial_release_publish_summaries(&sanitized) {
+                anyhow::bail!("polished brief document contains placeholder summaries");
+            }
+            normalized_document = Some(sanitized);
+            continue;
+        }
         let body_without_source = slot == "body_md"
             && !source_blocks
                 .iter()
@@ -3727,7 +3788,14 @@ pub(crate) fn validate_output(
     // lifecycle, identity, or other control fields into a result projection.
     let projection = target_slots
         .iter()
-        .filter_map(|slot| object.get(slot).map(|value| (slot.clone(), value.clone())))
+        .filter_map(|slot| {
+            if slot == crate::postgres_content::BRIEF_DOCUMENT_SLOT {
+                return normalized_document
+                    .clone()
+                    .map(|document| (slot.clone(), Value::String(document)));
+            }
+            object.get(slot).map(|value| (slot.clone(), value.clone()))
+        })
         .collect();
     Ok(Value::Object(projection))
 }
@@ -9909,6 +9977,49 @@ mod tests {
         ] {
             assert!(validate_output(raw, &target_slots, &source_blocks).is_err());
         }
+    }
+
+    /// The brief document is the whole daily brief, so a polish that keeps the
+    /// canonical shape while swapping real social activity for the empty state
+    /// must be refused: nothing downstream would notice the loss.
+    #[test]
+    fn brief_document_output_keeps_the_social_summary_items() {
+        let source = concat!(
+            "## 项目更新\n\n",
+            "### [acme/rocket](https://github.com/acme/rocket)\n\n",
+            "- [v1.0.0](/acme/rocket/releases/tag/v1.0.0?from=briefs) · 2026-12-05T02:00:00Z\n",
+            "  - 修复：重试不再丢弃队列。\n\n",
+            "## 获星与关注\n\n",
+            "### 获星\n\n",
+            "- [acme/rocket](https://github.com/acme/rocket)：@alice、@bob\n\n",
+            "### 关注\n\n",
+            "- @carol\n",
+        );
+        let slot = crate::postgres_content::BRIEF_DOCUMENT_SLOT.to_owned();
+        let target_slots = [slot.clone()];
+        let source_blocks = [translations::TranslationSourceBlock {
+            slot: "body_markdown".to_owned(),
+            text: source.to_owned(),
+        }];
+        let accepted = json!({ slot.clone(): source }).to_string();
+        validate_output(&accepted, &target_slots, &source_blocks)
+            .expect("the document the engine built is acceptable");
+
+        let emptied = source.replace(
+            "### 获星\n\n- [acme/rocket](https://github.com/acme/rocket)：@alice、@bob\n\n### 关注\n\n- @carol\n",
+            "- 本时间窗口内没有新的获星或关注动态。\n",
+        );
+        assert_ne!(emptied, source, "the social items are the point");
+        let error = validate_output(
+            &json!({ slot: emptied }).to_string(),
+            &target_slots,
+            &source_blocks,
+        )
+        .expect_err("losing the social items must be refused");
+        assert!(
+            error.to_string().contains("social summary"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

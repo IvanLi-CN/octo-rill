@@ -101,6 +101,24 @@ export const TASK_CATALOGUE: readonly GeneratedPlanTaskType[] = [
 		triggerable: false,
 	},
 	{
+		group_key: "briefs",
+		group_label: "日报",
+		label: "日报内容修复",
+		lane: "scheduled",
+		task_type: "brief.refresh_content",
+		trigger_params: [],
+		triggerable: false,
+	},
+	{
+		group_key: "briefs",
+		group_label: "日报",
+		label: "日报历史重算",
+		lane: "scheduled",
+		task_type: "brief.history_recompute",
+		trigger_params: [],
+		triggerable: false,
+	},
+	{
 		group_key: "operations",
 		group_label: "运维",
 		label: "Webhook 管理",
@@ -197,6 +215,8 @@ export const TASK_LABEL_BY_TYPE: Readonly<Record<string, string>> = {
 export const TASK_LANE_BY_TYPE: Readonly<Record<string, GeneratedTaskLane>> = {
 	"brief.daily_slot": "scheduled",
 	"brief.generate": "scheduled",
+	"brief.history_recompute": "scheduled",
+	"brief.refresh_content": "scheduled",
 	"polish.backfill": "scheduled",
 	"release.reading_backfill": "scheduled",
 	"retry.recent_failures": "scheduled",

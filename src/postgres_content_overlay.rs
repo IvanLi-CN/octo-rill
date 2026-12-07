@@ -108,6 +108,14 @@ impl OverlayState {
     pub(crate) const fn is_global(self) -> bool {
         matches!(self.mode, ContentMode::Global)
     }
+
+    /// Whether the work-identity upgrade has completed, i.e. the current
+    /// projections are the source of truth instead of the legacy tables. The
+    /// content worker's own readers need this without re-reading the control
+    /// rows.
+    pub(crate) const fn identity_upgrade_complete(self) -> bool {
+        self.identity_upgrade_complete
+    }
 }
 
 async fn identity_upgrade_complete(pool: &PgPool) -> Result<bool, sqlx::Error> {
@@ -1084,14 +1092,15 @@ pub(crate) enum ReleaseAudience {
 impl ReleaseAudience {
     /// Polishing variants that may serve this audience.
     ///
-    /// Public output never inherits the authorized (or legacy `smart`) variant,
-    /// which can be derived from private compare evidence. Authorized viewers
-    /// may also read the pre-cutover `smart` projections, matching the legacy
-    /// `read_global_release_smart_with_legacy_fallback` rule.
+    /// Public output never inherits the authorized variant, whose evidence can
+    /// be private. The retired single-summary variant is not listed for either
+    /// audience: no runtime writes it, so a reader that fell back to it would
+    /// only ever serve pre-cutover rows while hiding that its Release has no
+    /// current reading.
     pub(crate) const fn polishing_variants(self) -> &'static [&'static str] {
         match self {
             Self::Public => &[translations::RELEASE_READING_PUBLIC_VARIANT],
-            Self::Authorized => &[translations::RELEASE_READING_AUTHORIZED_VARIANT, "smart"],
+            Self::Authorized => &[translations::RELEASE_READING_AUTHORIZED_VARIANT],
         }
     }
 }
@@ -1520,16 +1529,18 @@ mod audience_tests {
         );
     }
 
-    /// Authorized viewers keep the audit reading variant first, with the
-    /// pre-cutover `smart` projection as the documented fallback.
+    /// Authorized viewers keep the audit reading variant only. The retired
+    /// single-summary variant is not a fallback any more: nothing writes it, so
+    /// serving it would only expose pre-cutover rows and hide that the Release
+    /// has no current reading.
     #[test]
-    fn authorized_audience_reads_its_variant_then_legacy_smart() {
+    fn authorized_audience_reads_only_its_variant() {
         let variants = ReleaseAudience::Authorized.polishing_variants();
         assert_eq!(
-            variants[0],
-            translations::RELEASE_READING_AUTHORIZED_VARIANT
+            variants,
+            &[translations::RELEASE_READING_AUTHORIZED_VARIANT]
         );
-        assert_eq!(variants.last().copied(), Some("smart"));
+        assert!(!variants.contains(&"smart"));
         assert!(!variants.contains(&translations::RELEASE_READING_PUBLIC_VARIANT));
     }
 }

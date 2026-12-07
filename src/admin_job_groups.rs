@@ -36,6 +36,8 @@ pub(crate) const POSTGRES_TASK_EXECUTOR_TYPES: &[&str] = &[
     TASK_WEBHOOK_PUSH_RECONCILE,
     jobs::TASK_BRIEF_GENERATE,
     jobs::TASK_BRIEF_DAILY_SLOT,
+    crate::postgres_tasks::TASK_BRIEF_REFRESH_CONTENT,
+    crate::postgres_tasks::TASK_BRIEF_HISTORY_RECOMPUTE,
     TASK_TRANSLATION_GENERATE,
     crate::postgres_tasks::TASK_POLISH_BACKFILL,
 ];
@@ -73,14 +75,6 @@ pub(crate) const LEGACY_TASK_TYPES: &[AdminJobLegacyTaskType] = &[
     AdminJobLegacyTaskType {
         task_type: crate::jobs::TASK_SYNC_STARRED_RECONCILE,
         label: "星标全量对账",
-    },
-    AdminJobLegacyTaskType {
-        task_type: jobs::TASK_BRIEF_HISTORY_RECOMPUTE,
-        label: "日报历史重算",
-    },
-    AdminJobLegacyTaskType {
-        task_type: jobs::TASK_BRIEF_REFRESH_CONTENT,
-        label: "日报内容修复",
     },
     AdminJobLegacyTaskType {
         task_type: jobs::TASK_WEBHOOK_PUSH_AUDIT,
@@ -269,6 +263,16 @@ pub(crate) const ADMIN_JOB_TASK_GROUPS: &[AdminJobTaskGroup] = &[
             spec(
                 jobs::TASK_BRIEF_GENERATE,
                 "日报生成",
+                AdminJobTaskLane::Scheduled,
+            ),
+            spec(
+                crate::postgres_tasks::TASK_BRIEF_REFRESH_CONTENT,
+                "日报内容修复",
+                AdminJobTaskLane::Scheduled,
+            ),
+            spec(
+                crate::postgres_tasks::TASK_BRIEF_HISTORY_RECOMPUTE,
+                "日报历史重算",
                 AdminJobTaskLane::Scheduled,
             ),
         ],
