@@ -447,6 +447,11 @@ pub async fn run_consumer_group_until_shutdown(
                 }
             }
             _ = ticker.tick() => {
+                // A stop that arrived while the previous task ran must win over
+                // an overdue tick: a drain may not claim new work.
+                if *stop.borrow() {
+                    return Ok(());
+                }
                 if let Err(error) = run_registered_once_for_types(
                     &pool,
                     &runtime_owner_id,

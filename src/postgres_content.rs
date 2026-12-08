@@ -2480,7 +2480,7 @@ pub(crate) async fn sync_linked_request_status(
     let (view_status, result_status) = match work_status {
         "ready" => ("completed", Some("ready")),
         "running" => ("running", None),
-        "queued" | "blocked_config" | "deferred_provider" => ("queued", None),
+        "queued" | "awaiting_session" | "blocked_config" | "deferred_provider" => ("queued", None),
         _ => ("failed", Some("error")),
     };
     sqlx::query(

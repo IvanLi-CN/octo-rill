@@ -166,9 +166,11 @@ function SegmentBar({
 			<div
 				className="bg-muted h-2.5 w-full rounded-full"
 				title={
-					folded.unavailableSources > 0
-						? "可读来源当前无待办"
-						: "该消费组当前无待办"
+					folded.unavailableSources === queue.sources.length
+						? "来源不可用"
+						: folded.unavailableSources > 0
+							? "可读来源当前无待办"
+							: "该消费组当前无待办"
 				}
 			/>
 		);

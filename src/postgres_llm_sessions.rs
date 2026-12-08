@@ -200,7 +200,6 @@ pub(crate) async fn finish(
 }
 
 /// Running sessions per model, for the scheduler status surface.
-#[allow(clippy::result_large_err)]
 pub(crate) async fn running_counts(pool: &PgPool) -> Result<Vec<(String, i64)>, sqlx::Error> {
     sqlx::query_as::<_, (String, i64)>(
         "SELECT model, COUNT(*)::bigint FROM public.llm_sessions WHERE status = 'running' GROUP BY model",
@@ -210,7 +209,6 @@ pub(crate) async fn running_counts(pool: &PgPool) -> Result<Vec<(String, i64)>, 
 }
 
 /// Work waiting for a session slot across both tracks.
-#[allow(clippy::result_large_err)]
 pub(crate) async fn awaiting_total(pool: &PgPool) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar::<_, i64>(
         "SELECT (SELECT COUNT(*) FROM public.job_tasks WHERE status = 'awaiting_session') + (SELECT COUNT(*) FROM public.content_work_items WHERE status = 'awaiting_session')",

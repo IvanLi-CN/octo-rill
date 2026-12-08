@@ -4171,6 +4171,7 @@ export function JobManagement({
 					llmCallId: callId,
 				},
 				drawerFromTab: taskDrawerFromTab,
+				realtimeFilters: latestRealtimeFiltersRef.current,
 			});
 		},
 		[activeTaskDrawerTaskId, navigateAdminJobsRoute, tab, taskDrawerFromTab],

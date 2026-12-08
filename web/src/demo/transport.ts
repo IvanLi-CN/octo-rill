@@ -848,6 +848,27 @@ function findDemoReadableSectionItems(model: DemoModel, sectionId: string) {
 	);
 }
 
+// Mirror of the server's consumer-group declaration: the demo transport serves
+// the same drill-down requests as the API.
+const DEMO_TASK_CONSUMER_GROUP_BY_TYPE: Record<string, string> = {
+	"sync.starred": "star",
+	"sync.notifications": "star",
+	"sync.all": "star",
+	"sync.access_refresh": "star",
+	"sync.releases": "release",
+	"sync.repo_release": "release",
+	"brief.daily_slot": "brief",
+	"brief.generate": "brief",
+	"brief.refresh_content": "brief",
+	"brief.history_recompute": "brief",
+	"translation.generate": "polish",
+	"polish.backfill": "polish",
+	"webhook.push.manage": "ops",
+	"webhook.push.reconcile": "ops",
+	"retry.recent_failures": "ops",
+	"release.reading_backfill": "ops",
+};
+
 function filterTasks(
 	items: AdminRealtimeTaskItem[],
 	searchParams: URLSearchParams,
@@ -855,6 +876,7 @@ function filterTasks(
 	const status = searchParams.get("status") ?? "all";
 	const taskType = searchParams.get("task_type");
 	const taskGroup = searchParams.get("task_group");
+	const consumerGroup = searchParams.get("consumer_group");
 	const page = Number(searchParams.get("page") ?? "1");
 	const pageSize = Number(searchParams.get("page_size") ?? "20");
 
@@ -864,6 +886,12 @@ function filterTasks(
 	}
 	if (taskType) {
 		filtered = filtered.filter((item) => item.task_type === taskType);
+	}
+	if (consumerGroup) {
+		filtered = filtered.filter(
+			(item) =>
+				DEMO_TASK_CONSUMER_GROUP_BY_TYPE[item.task_type] === consumerGroup,
+		);
 	}
 	if (taskGroup === "realtime") {
 		filtered = filtered.filter(
