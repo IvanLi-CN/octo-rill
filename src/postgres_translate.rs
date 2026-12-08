@@ -589,8 +589,10 @@ pub(crate) async fn translate_work_item_for_task(
     let call_ids_json = serde_json::to_string(&audit.call_ids).unwrap_or_else(|_| "[]".to_owned());
     let now = Utc::now();
     // One close point for every exit below, so a failed attempt cannot leak its
-    // slot into the next one.
-    crate::postgres_llm_sessions::finish(
+    // slot into the next one. The close is best effort: a transient error here
+    // must not discard a produced result or strand the request in `running`,
+    // which nothing reconciles afterwards.
+    if let Err(error) = crate::postgres_llm_sessions::finish(
         pool,
         &session.id,
         if result.is_ok() {
@@ -601,7 +603,9 @@ pub(crate) async fn translate_work_item_for_task(
         now,
     )
     .await
-    .context("close the polishing session")?;
+    {
+        tracing::warn!(%error, session_id = %session.id, "closing the polishing session failed");
+    }
     match result {
         Ok((title, summary)) => {
             finish_request(
