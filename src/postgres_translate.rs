@@ -568,9 +568,13 @@ pub(crate) async fn translate_work_item_for_task(
     {
         Ok(scope) => scope,
         Err(error) => {
-            crate::postgres_llm_sessions::finish(pool, &session.id, "failed", Utc::now())
-                .await
-                .context("close the polishing session")?;
+            // Closing is best effort here: the attempt never started, and the
+            // close error must not replace the failure that caused it.
+            if let Err(close_error) =
+                crate::postgres_llm_sessions::finish(pool, &session.id, "failed", Utc::now()).await
+            {
+                tracing::warn!(%close_error, session_id = %session.id, "closing the polishing session failed");
+            }
             return Err(error);
         }
     };
