@@ -518,9 +518,21 @@ pub(crate) async fn translate_work_item_for_task(
         }
     };
     let owner = crate::postgres_llm_sessions::SessionOwner::task(parent_task_id, work_item_id);
-    let Some(session) =
-        crate::postgres_llm_sessions::acquire(pool, &candidates, owner, now).await?
-    else {
+    let session = match crate::postgres_llm_sessions::acquire(pool, &candidates, owner, now).await {
+        Ok(session) => session,
+        Err(error) => {
+            fail_request_before_attempt(
+                pool,
+                work_item_id,
+                request_id.as_deref(),
+                &error.to_string(),
+                now,
+            )
+            .await?;
+            return Err(error);
+        }
+    };
+    let Some(session) = session else {
         return Err(crate::postgres_worker::AwaitingSession {
             retry_after: chrono::Duration::seconds(
                 crate::postgres_llm_sessions::SESSION_WAIT_BACKOFF_SECONDS,
