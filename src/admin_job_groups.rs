@@ -420,10 +420,6 @@ pub(crate) fn consumer_group_for_task_type(
         .find(|group| group.task_types.contains(&task_type))
 }
 
-/// Claim allow-list for one consumer group, in the worker's claim contract shape.
-///
-/// An unknown key yields an empty list, which the claim path treats as "claim
-/// nothing": a partially migrated worker must not pick up unowned work.
 /// Task types the queue view and the list filter group under `key`, including
 /// declared types that have no executor yet. Only claim loops intersect with
 /// the executor list; the segment count and the drill-down must agree.
@@ -439,6 +435,10 @@ pub(crate) fn consumer_group_task_types(key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Claim allow-list for one consumer group, in the worker's claim contract shape.
+///
+/// An unknown key yields an empty list, which the claim path treats as "claim
+/// nothing": a partially migrated worker must not pick up unowned work.
 pub(crate) fn consumer_group_claim_types(key: &str) -> Vec<String> {
     find_consumer_group(key)
         .map(|group| {

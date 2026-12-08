@@ -85,7 +85,7 @@
 
 ### REQ-PGR-010
 
-- 每个逻辑调用 MUST 在自己的**会话**内执行：会话开始时由调度器按 `admin_runtime_settings.llm_models_json` 的顺序与 `llm_model_health` 选出一个模型，只有退避已到期的模型可被选中，并在整个会话期间保持不变。会话内的模型固定取代了本节原来的“调用内候选切换”（见 ADR 0031 与 `docs/specs/admin-job-consumer-groups/SPEC.md`）。全部候选都在退避时 MUST NOT 发起上游请求：任务或工作项挂起为 `awaiting_session` 等退避到期，而不是立即失败；一个模型都没配置时 MUST fail closed。任一候选成功 MUST 清零该模型的连续失败计数与退避。
+- 每个逻辑调用 MUST 在自己的**会话**内执行：会话开始时由调度器按 `admin_runtime_settings.llm_models_json` 的顺序与 `llm_model_health` 选出一个模型，只有退避已到期的模型可被选中，并在整个会话期间保持不变。会话内的模型固定取代了本节原来的“调用内候选切换”（见 ADR 0031 与 `docs/specs/admin-job-consumer-groups/SPEC.md`）。全部候选都在退避时 MUST NOT 发起上游请求：任务挂起为 `awaiting_session` 等退避到期，内容工作项不被领取、留在 `queued` 等下一次领取，而不是立即失败；一个模型都没配置时 MUST fail closed。任一候选成功 MUST 清零该模型的连续失败计数与退避。
 - `transient`/`rate_limited` 在同一会话内最多尝试两次；`empty_content` 与 HTTP 401/403 凭证拒绝 MUST NOT 重试同一会话。会话不跨候选累计尝试次数，因此单次 `complete` 的上游请求上界是两次；跨模型的继续尝试由任务在下一个会话里决定，而不是在同一次调用里换模型。
 - 每个模型 MUST 维护连续相关失败计数并按指数退避：第 1–3 次失败各退避 10 秒，第 4 次起按 1、2、4、8、16 分钟翻倍，MUST 以 30 分钟封顶。HTTP 401/403 的凭证拒绝 MUST 计入同一退避；凭证拒绝后本会话结束，下一个会话选模时会跳过已进入退避的模型。其他 4xx（如 400/404/422）MUST NOT 写入健康退避。任一成功 MUST 清零该模型的连续失败计数与退避。管理员保存 LLM 运行时配置 MUST 清零所有模型的连续失败计数与退避。
 - `llm_calls` MUST 记录实际 `model`、`final_model` 与所属会话（`session_id`）；同一会话内 `model` 与 `final_model` MUST 相同。`fallback_count` 保留为历史列，会话路径写 0：模型不再在一次逻辑调用内切换。

@@ -307,9 +307,12 @@ async fn collect_queue_view(
                 sources.push(status_source(
                     "repo_release_work_items",
                     &release_items,
-                    "pending",
+                    // `deferred` is the ledger's only waiting state: the runtime
+                    // never writes `pending`, and a deferred row waits for the
+                    // upstream budget rather than for a claim slot.
+                    "deferred",
                     "running",
-                    &["deferred"],
+                    &[],
                     None,
                 ));
                 sources.push(backoff_source(&backoff));
@@ -542,12 +545,17 @@ async fn load_brief_backlog(
                 String,
             ),
         >(
-            "SELECT window_start_utc::text, window_end_utc::text, effective_time_zone,
-                    effective_local_boundary, generation_source, updated_at::text
-             FROM public.briefs
-             WHERE user_id = $1 AND date = $2
-             ORDER BY updated_at DESC, id DESC
-             LIMIT 1",
+            // `brief_snapshot_is_visible` parses RFC3339, and PostgreSQL's
+            // timestamptz text (`2026-12-08 06:00:00+00`) is not RFC3339, so the
+            // timestamps are rendered in that shape here.
+            r#"SELECT to_char(window_start_utc AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '+00:00',
+                      to_char(window_end_utc AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '+00:00',
+                      effective_time_zone, effective_local_boundary, generation_source,
+                      to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '+00:00'
+               FROM public.briefs
+               WHERE user_id = $1 AND date = $2
+               ORDER BY updated_at DESC, id DESC
+               LIMIT 1"#,
         )
         .bind(&user_id)
         .bind(&key_date_text)
@@ -2561,6 +2569,63 @@ async fn load_llm_event_batch(pool: &PgPool, cursor: &StreamCursor) -> Vec<LlmSt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The backlog reuses `brief_snapshot_is_visible`, whose parser is RFC3339
+    /// only: the query must hand it that shape, or every generated snapshot
+    /// counts as owed and the segment never drains.
+    #[tokio::test]
+    #[ignore = "requires TEST_PG_TASKS_URL pointing at an isolated PostgreSQL 18 cluster"]
+    async fn postgres_brief_backlog_drains_when_the_snapshot_is_visible() -> anyhow::Result<()> {
+        let admin_url = std::env::var("TEST_PG_TASKS_URL")?;
+        let admin = sqlx::PgPool::connect(&admin_url).await?;
+        let database = format!("brief_backlog_{}", crate::local_id::generate_local_id());
+        sqlx::query(&format!("CREATE DATABASE {database}"))
+            .execute(&admin)
+            .await?;
+        let mut url = url::Url::parse(&admin_url)?;
+        url.set_path(&database);
+        let pool = sqlx::PgPool::connect(url.as_str()).await?;
+        let result = async {
+            sqlx::raw_sql(
+                r#"
+                CREATE TABLE public.admin_runtime_settings(id integer PRIMARY KEY CHECK (id = 1), daily_brief_schedule_local_time text NOT NULL);
+                CREATE TABLE public.users(id text PRIMARY KEY, is_disabled bigint NOT NULL, paused_at text, daily_brief_time_zone text);
+                CREATE TABLE public.briefs(id text PRIMARY KEY, user_id text NOT NULL, date text NOT NULL, window_start_utc timestamptz, window_end_utc timestamptz, effective_time_zone text, effective_local_boundary text, generation_source text NOT NULL, content_markdown text NOT NULL, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL);
+                INSERT INTO public.admin_runtime_settings(id, daily_brief_schedule_local_time) VALUES (1, '00:00');
+                INSERT INTO public.users(id, is_disabled, paused_at, daily_brief_time_zone) VALUES ('u1', 0, NULL, 'UTC');
+                "#,
+            )
+            .execute(&pool)
+            .await?;
+            let now = chrono::DateTime::parse_from_rfc3339("2026-12-07T12:00:00Z")?
+                .with_timezone(&Utc);
+            let local_time = chrono::NaiveTime::from_hms_opt(0, 0, 0).expect("midnight");
+            assert_eq!(
+                load_brief_backlog(&pool, "UTC", local_time, now).await?,
+                1,
+                "a due user without a brief is owed one"
+            );
+            sqlx::query(
+                "INSERT INTO public.briefs(id, user_id, date, window_start_utc, window_end_utc, effective_time_zone, effective_local_boundary, generation_source, content_markdown, created_at, updated_at) VALUES ('b1', 'u1', '2026-12-06', '2026-12-05T00:00:00Z', '2026-12-06T00:00:00Z', 'UTC', '2026-12-06', 'scheduled', 'x', $1, $1)",
+            )
+            .bind(now)
+            .execute(&pool)
+            .await?;
+            assert_eq!(
+                load_brief_backlog(&pool, "UTC", local_time, now).await?,
+                0,
+                "a generated, visible brief drains the backlog"
+            );
+            Ok(())
+        }
+        .await;
+        pool.close().await;
+        sqlx::query(&format!("DROP DATABASE {database} WITH (FORCE)"))
+            .execute(&admin)
+            .await?;
+        admin.close().await;
+        result
+    }
 
     #[test]
     fn brief_backlog_waits_for_the_local_generation_time() {
