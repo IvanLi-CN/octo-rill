@@ -798,7 +798,7 @@ export type AdminJobsQueueView = {
 	key: string;
 	label: string;
 	oldest_wait_seconds: number | null;
-	failed_24h: number;
+	failed_24h: number | null;
 	sources: AdminJobsQueueSource[];
 };
 export type AdminJobsOverviewResponse = {

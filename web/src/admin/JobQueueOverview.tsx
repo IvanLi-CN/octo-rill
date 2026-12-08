@@ -217,10 +217,16 @@ export function JobQueueOverview({
 	}));
 	const totals = { ...EMPTY_TOTALS };
 	const applicable = { ...EMPTY_APPLICABLE };
-	let failed24h = 0;
+	let failed24h: number | null = 0;
 	let oldestWait: number | null = null;
 	for (const row of rows) {
-		failed24h += row.queue.failed_24h;
+		// A group whose aggregate failed reports null: the total is then
+		// incomplete, never a sum that silently drops it.
+		if (row.queue.failed_24h === null) {
+			failed24h = null;
+		} else if (failed24h !== null) {
+			failed24h += row.queue.failed_24h;
+		}
 		if (row.queue.oldest_wait_seconds !== null) {
 			oldestWait =
 				oldestWait === null
@@ -270,7 +276,8 @@ export function JobQueueOverview({
 								</span>
 							))}
 							<span className="text-muted-foreground text-xs">
-								近 24h 失败 {failed24h} · 最老等待 {formatWait(oldestWait)}
+								近 24h 失败 {failed24h ?? "—"} · 最老等待{" "}
+								{formatWait(oldestWait)}
 							</span>
 						</div>
 					</div>
@@ -292,7 +299,7 @@ export function JobQueueOverview({
 								) : null}
 							</div>
 							<span className="text-muted-foreground text-xs">
-								近 24h 失败 {queue.failed_24h} · 最老等待{" "}
+								近 24h 失败 {queue.failed_24h ?? "—"} · 最老等待{" "}
 								{formatWait(queue.oldest_wait_seconds)}
 							</span>
 						</div>

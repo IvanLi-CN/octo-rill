@@ -144,6 +144,7 @@ claim 白名单与 `POSTGRES_TASK_EXECUTOR_TYPES` 取交集：声明中存在但
 - 样例中顶层 `queued` / `running` 是迁移期保留的全链路计数，与被展示消费组的来源数字不是同一口径的求和关系；实现时不得用来源数字覆盖它们。
 - `queues[].key` 取值即消费组 key；`queues` 是消费组维度的队列深度，与列表筛选维度 `task_group` 无关。
 - `sources[].state` 取值为 `ok` 或 `unavailable`；`unavailable` 时该来源的计数不得以 0 解释（REQ-OBS-005）。
+- `queues[].failed_24h` 在聚合查询失败时为 `null`，前端显示为 `—`；此时全局合计也不得给出一个遗漏该组的数字。
 - `sources[].awaiting_plan` 由该消费组的资格查询提供：日报欠账（`briefs_backlog`）是第一个这样的来源，它计入待编排。尚未接入资格查询的消费组返回 `null`，前端显示为“未接入”，不得显示为 0。
 - `sources[].awaiting_session` 与 `sources[].blocked` 同理：该状态尚未由运行时产生时返回 `null`。`blocked` 当前只在 `content_work_items` 来源上可用，计入 `blocked_config` 与 `deferred_provider`；REQ-CONSUMER-005 落地后这两个状态只存在于迁移期历史行，新的阻塞来源（模型健康与工厂资格条件）随工厂主题接入。
 - `repo_release_backoff` 来源把退避窗内的仓库计为待派发：它们的刷新工作已知且在等待，而不是未接入。

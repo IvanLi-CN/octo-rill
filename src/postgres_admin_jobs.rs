@@ -212,7 +212,7 @@ struct AdminJobQueueView {
     key: &'static str,
     label: &'static str,
     oldest_wait_seconds: Option<i64>,
-    failed_24h: i64,
+    failed_24h: Option<i64>,
     sources: Vec<AdminJobQueueSource>,
 }
 
@@ -267,7 +267,7 @@ async fn collect_queue_view(
         now,
     )
     .await;
-    let job_tasks_ok = job_tasks.is_ok() && failures.is_ok();
+    let job_tasks_ok = job_tasks.is_ok();
 
     let mut views = Vec::new();
     for group in admin_job_groups::consumer_groups() {
@@ -277,11 +277,11 @@ async fn collect_queue_view(
             .and_then(|map| map.get(group.key))
             .cloned()
             .unwrap_or_default();
+        // A failed aggregate is unavailable, not zero (REQ-OBS-005).
         let failed_24h = failures
             .as_ref()
             .ok()
-            .and_then(|map| map.get(group.key).copied())
-            .unwrap_or(0);
+            .and_then(|map| map.get(group.key).copied());
         let mut sources = Vec::new();
         if job_tasks_ok {
             let mut job_source = AdminJobQueueSource::ok("job_tasks");
@@ -518,7 +518,7 @@ async fn load_brief_backlog(
     )
     .fetch_all(pool)
     .await?;
-    let mut owed = 0_i64;
+    let mut due: Vec<(String, String, crate::briefs::DailyBriefPreferences)> = Vec::new();
     for (user_id, time_zone) in users {
         let preferences = crate::briefs::DailyBriefPreferences {
             local_time,
@@ -533,49 +533,68 @@ async fn load_brief_backlog(
         let Ok(key_date) = crate::briefs::key_date_for_now(&preferences, now) else {
             continue;
         };
-        let key_date_text = key_date.to_string();
-        let row = sqlx::query_as::<
-            _,
-            (
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                String,
-                String,
-            ),
-        >(
-            // `brief_snapshot_is_visible` parses RFC3339, and PostgreSQL's
-            // timestamptz text (`2026-12-08 06:00:00+00`) is not RFC3339, so the
-            // timestamps are rendered in that shape here.
-            r#"SELECT to_char(window_start_utc AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '+00:00',
-                      to_char(window_end_utc AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '+00:00',
-                      effective_time_zone, effective_local_boundary, generation_source,
-                      to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '+00:00'
-               FROM public.briefs
-               WHERE user_id = $1 AND date = $2
-               ORDER BY updated_at DESC, id DESC
-               LIMIT 1"#,
-        )
-        .bind(&user_id)
-        .bind(&key_date_text)
-        .fetch_optional(pool)
-        .await?;
-        let visible = row.is_some_and(
-            |(start, end, zone, boundary, generation_source, updated_at)| {
-                crate::briefs::brief_snapshot_is_visible(
-                    &key_date_text,
-                    start.as_deref(),
-                    end.as_deref(),
-                    zone.as_deref(),
-                    boundary.as_deref(),
-                    &generation_source,
-                    &updated_at,
-                    &preferences,
-                    now,
-                )
-            },
-        );
+        due.push((user_id, key_date.to_string(), preferences));
+    }
+    if due.is_empty() {
+        return Ok(0);
+    }
+    // One round trip for every due user: the overview is re-read on each SSE
+    // refresh, so a per-user query would grow with the active user count.
+    let user_ids: Vec<String> = due.iter().map(|(user_id, _, _)| user_id.clone()).collect();
+    let mut dates: Vec<String> = due.iter().map(|(_, date, _)| date.clone()).collect();
+    dates.sort_unstable();
+    dates.dedup();
+    type BriefRow = (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+    );
+    let rows = sqlx::query_as::<_, BriefRow>(
+        // `brief_snapshot_is_visible` parses RFC3339, and PostgreSQL's
+        // timestamptz text (`2026-12-08 06:00:00+00`) is not RFC3339, so the
+        // timestamps are rendered in that shape here.
+        r#"SELECT DISTINCT ON (user_id, date)
+                  user_id, date,
+                  to_char(window_start_utc AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '+00:00',
+                  to_char(window_end_utc AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '+00:00',
+                  effective_time_zone, effective_local_boundary, generation_source,
+                  to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '+00:00'
+           FROM public.briefs
+           WHERE user_id = ANY($1) AND date = ANY($2)
+           ORDER BY user_id, date, updated_at DESC, id DESC"#,
+    )
+    .bind(&user_ids)
+    .bind(&dates)
+    .fetch_all(pool)
+    .await?;
+    let mut latest: HashMap<(String, String), BriefRow> = rows
+        .into_iter()
+        .map(|row| ((row.0.clone(), row.1.clone()), row))
+        .collect();
+    let mut owed = 0_i64;
+    for (user_id, key_date_text, preferences) in due {
+        let visible = latest
+            .remove(&(user_id, key_date_text.clone()))
+            .is_some_and(
+                |(_, _, start, end, zone, boundary, generation_source, updated_at)| {
+                    crate::briefs::brief_snapshot_is_visible(
+                        &key_date_text,
+                        start.as_deref(),
+                        end.as_deref(),
+                        zone.as_deref(),
+                        boundary.as_deref(),
+                        &generation_source,
+                        &updated_at,
+                        &preferences,
+                        now,
+                    )
+                },
+            );
         if !visible {
             owed += 1;
         }
