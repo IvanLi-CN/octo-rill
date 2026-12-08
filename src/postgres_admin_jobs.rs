@@ -240,7 +240,7 @@ const RELEASE_WORK_ITEM_STATUS_SQL: &str = "SELECT w.status, COUNT(*)::bigint \
        ) \
      GROUP BY w.status";
 const CONTENT_WORK_STATUS_SQL: &str = "SELECT status, COUNT(*)::bigint FROM public.content_work_items \
-     WHERE pipeline = 'polishing' \
+     WHERE pipeline IN ('polishing', 'brief_polishing') \
        AND status IN ('queued', 'running', 'awaiting_session', 'blocked_config', 'deferred_provider') \
      GROUP BY status";
 
@@ -520,13 +520,21 @@ async fn load_brief_backlog(
     .fetch_all(pool)
     .await?;
     let mut due: Vec<(String, String, crate::briefs::DailyBriefPreferences)> = Vec::new();
+    // Validating a zone scans 400 sample days and the resolved value depends
+    // only on the stored string, so resolve each distinct value once.
+    let mut zone_cache: HashMap<Option<String>, String> = HashMap::new();
     for (user_id, time_zone) in users {
         let preferences = crate::briefs::DailyBriefPreferences {
             local_time,
-            time_zone: crate::briefs::resolve_daily_brief_time_zone(
-                default_time_zone,
-                time_zone.as_deref(),
-            ),
+            time_zone: zone_cache
+                .entry(time_zone.clone())
+                .or_insert_with(|| {
+                    crate::briefs::resolve_daily_brief_time_zone(
+                        default_time_zone,
+                        time_zone.as_deref(),
+                    )
+                })
+                .clone(),
         };
         if !brief_is_due(&preferences, now) {
             continue;

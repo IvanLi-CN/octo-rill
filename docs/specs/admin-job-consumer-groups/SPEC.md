@@ -114,7 +114,7 @@ claim 白名单与 `POSTGRES_TASK_EXECUTOR_TYPES` 取交集：声明中存在但
 | `brief` | `job_tasks` | `brief.*` |
 | `brief` | `briefs_backlog` | 已到期但仍无可见当日日报的用户欠账 |
 | `polish` | `job_tasks` | `translation.generate`、`polish.backfill` |
-| `polish` | `content_work_items` | `pipeline='polishing'` 的工作项 |
+| `polish` | `content_work_items` | `pipeline='polishing'` 的工作项，以及同一执行器承载的 `pipeline='brief_polishing'`（日报文档润色） |
 | `ops` | `job_tasks` | Webhook 与回填类类型 |
 
 ### `GET /api/admin/jobs/overview`（Modify）
