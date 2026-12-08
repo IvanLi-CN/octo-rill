@@ -472,6 +472,62 @@ fn is_retryable_sqlx_error(error: &sqlx::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A parked task whose cancel was requested must reach its terminal state
+    /// without waiting for a model slot; a parked task without one keeps
+    /// waiting while the model stays saturated.
+    #[tokio::test]
+    #[ignore = "requires TEST_PG_TASKS_URL pointing at an isolated PostgreSQL 18 cluster"]
+    async fn postgres_cancelled_awaiting_session_task_skips_the_slot_gate() -> anyhow::Result<()> {
+        let admin_url = std::env::var("TEST_PG_TASKS_URL")?;
+        let admin = sqlx::PgPool::connect(&admin_url).await?;
+        let database = format!("job_cancel_{}", crate::local_id::generate_local_id());
+        sqlx::query(&format!("CREATE DATABASE {database}"))
+            .execute(&admin)
+            .await?;
+        let mut url = url::Url::parse(&admin_url)?;
+        url.set_path(&database);
+        let pool = sqlx::PgPool::connect(url.as_str()).await?;
+        let result = async {
+            sqlx::raw_sql(
+                r#"
+                CREATE TABLE public.admin_runtime_settings(id integer PRIMARY KEY CHECK (id = 1), llm_max_concurrency integer NOT NULL CHECK (llm_max_concurrency > 0), llm_models_json text NOT NULL);
+                CREATE TABLE public.llm_sessions(id text PRIMARY KEY, model text NOT NULL, status text NOT NULL, created_at timestamptz NOT NULL);
+                CREATE TABLE public.job_tasks(id text PRIMARY KEY, task_type text NOT NULL, status text NOT NULL, source text NOT NULL, requested_by text, payload_json text NOT NULL, cancel_requested bigint NOT NULL DEFAULT 0, available_at timestamptz, created_at timestamptz NOT NULL, started_at timestamptz, runtime_owner_id text, lease_heartbeat_at timestamptz, updated_at timestamptz NOT NULL);
+                CREATE TABLE public.repo_release_sync_state(repo_id bigint PRIMARY KEY, backoff_until text);
+                CREATE TABLE public.job_task_events(id text PRIMARY KEY, task_id text NOT NULL, event_type text NOT NULL, payload_json text NOT NULL, created_at timestamptz NOT NULL);
+                INSERT INTO public.admin_runtime_settings(id, llm_max_concurrency, llm_models_json) VALUES (1, 1, '["m1"]');
+                INSERT INTO public.llm_sessions(id, model, status, created_at) VALUES ('s1', 'm1', 'running', now());
+                INSERT INTO public.job_tasks(id, task_type, status, source, payload_json, cancel_requested, available_at, created_at, updated_at) VALUES ('t-cancel', 'translation.generate', 'awaiting_session', 'user', '{}', 1, now() - interval '1 minute', now() - interval '2 minutes', now() - interval '2 minutes');
+                "#,
+            )
+            .execute(&pool)
+            .await?;
+            let claimed = super::claim_next_queued_task_for_types(&pool, "owner", chrono::Utc::now(), None)
+                .await?
+                .expect("a cancelled parked task is claimable without a slot");
+            assert_eq!(claimed.id, "t-cancel");
+            sqlx::query(
+                "INSERT INTO public.job_tasks(id, task_type, status, source, payload_json, cancel_requested, available_at, created_at, updated_at) VALUES ('t-parked', 'translation.generate', 'awaiting_session', 'user', '{}', 0, now() - interval '1 minute', now() - interval '2 minutes', now() - interval '2 minutes')",
+            )
+            .execute(&pool)
+            .await?;
+            assert!(
+                super::claim_next_queued_task_for_types(&pool, "owner", chrono::Utc::now(), None)
+                    .await?
+                    .is_none(),
+                "a parked row without a cancel request waits for a slot"
+            );
+            Ok(())
+        }
+        .await;
+        pool.close().await;
+        sqlx::query(&format!("DROP DATABASE {database} WITH (FORCE)"))
+            .execute(&admin)
+            .await?;
+        admin.close().await;
+        result
+    }
+
     #[test]
     fn claim_contract_uses_skip_locked_and_returning() {
         let source = include_str!("postgres_jobs.rs");

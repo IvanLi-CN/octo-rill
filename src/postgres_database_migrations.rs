@@ -155,6 +155,11 @@ mod tests {
         assert!(
             sessions
                 .sql
+                .contains("VALIDATE CONSTRAINT content_work_items_status_check")
+        );
+        assert!(
+            sessions
+                .sql
                 .contains("idx_llm_sessions_pg_running_created_at")
         );
         let content = MIGRATOR

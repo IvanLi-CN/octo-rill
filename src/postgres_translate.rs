@@ -1810,13 +1810,22 @@ pub(crate) async fn complete_with_audit(
                 })?,
         },
     };
-    let health = load_route_health(pool)
-        .await
-        .map_err(|failure| CompletionFailure::Provider {
-            failure,
-            attempts_used: 0,
-        })?;
-    let candidates = route_candidates(&models, &health, Utc::now());
+    // A granted session already passed the health check; re-filtering it would
+    // turn a mid-session cooldown into a configuration failure and park work
+    // that `AuditRecorder::complete` would still run on the pinned model.
+    let candidates = match session_id {
+        Some(_) => models.clone(),
+        None => {
+            let health =
+                load_route_health(pool)
+                    .await
+                    .map_err(|failure| CompletionFailure::Provider {
+                        failure,
+                        attempts_used: 0,
+                    })?;
+            route_candidates(&models, &health, Utc::now())
+        }
+    };
     if candidates.is_empty() {
         return Err(CompletionFailure::Provider {
             failure: LlmFailure::configuration(),
