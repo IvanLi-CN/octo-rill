@@ -986,6 +986,15 @@ function demoCollectionRecords() {
 		last_attempt_at: null,
 		finished_at: null,
 	};
+	const blocked = {
+		status: "blocked_config",
+		display_status: "blocked_config",
+		status_origin: "global_work",
+		attempt_count: 0,
+		started_at: null,
+		last_attempt_at: null,
+		finished_at: null,
+	};
 	return {
 		release: [
 			{
@@ -1007,6 +1016,16 @@ function demoCollectionRecords() {
 				detected_at: "2026-07-08T09:10:00+08:00",
 				generated_at: null,
 				polish: recovered,
+			},
+			{
+				id: "291058024",
+				kind: "release",
+				repository: "octo-demo/release-lab",
+				title: "v2.32.0（配置阻塞）",
+				occurred_at: "2026-07-08T09:30:00+08:00",
+				detected_at: "2026-07-08T09:31:00+08:00",
+				generated_at: null,
+				polish: blocked,
 			},
 		],
 		announcement: [

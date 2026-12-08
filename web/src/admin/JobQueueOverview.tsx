@@ -252,11 +252,14 @@ export function JobQueueOverview({
 				</CardDescription>
 			</CardHeader>
 			<CardContent className="space-y-3 px-4 pb-4 pt-0 sm:px-6">
-				{loading && rows.length === 0 ? (
-					<p className="text-muted-foreground text-sm">加载中…</p>
-				) : null}
-				{!loading && rows.length === 0 ? (
-					<p className="text-muted-foreground text-sm">暂无队列数据。</p>
+				{rows.length === 0 ? (
+					<p className="text-muted-foreground text-sm">
+						{queues === null
+							? loading
+								? "加载中…"
+								: "队列数据不可用。"
+							: "暂无队列数据。"}
+					</p>
 				) : null}
 				{rows.length > 0 ? (
 					<div className="flex flex-wrap items-baseline justify-between gap-2 border-b pb-2">
