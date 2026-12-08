@@ -277,11 +277,12 @@ async fn collect_queue_view(
             .and_then(|map| map.get(group.key))
             .cloned()
             .unwrap_or_default();
-        // A failed aggregate is unavailable, not zero (REQ-OBS-005).
+        // A failed aggregate is unavailable (REQ-OBS-005); a successful one that
+        // has no row for this group means zero failures, which is a real value.
         let failed_24h = failures
             .as_ref()
             .ok()
-            .and_then(|map| map.get(group.key).copied());
+            .map(|map| map.get(group.key).copied().unwrap_or(0));
         let mut sources = Vec::new();
         if job_tasks_ok {
             let mut job_source = AdminJobQueueSource::ok("job_tasks");

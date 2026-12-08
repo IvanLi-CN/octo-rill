@@ -495,6 +495,7 @@ mod tests {
                 CREATE TABLE public.job_tasks(id text PRIMARY KEY, task_type text NOT NULL, status text NOT NULL, source text NOT NULL, requested_by text, payload_json text NOT NULL, cancel_requested bigint NOT NULL DEFAULT 0, available_at timestamptz, created_at timestamptz NOT NULL, started_at timestamptz, runtime_owner_id text, lease_heartbeat_at timestamptz, updated_at timestamptz NOT NULL);
                 CREATE TABLE public.repo_release_sync_state(repo_id bigint PRIMARY KEY, backoff_until text);
                 CREATE TABLE public.job_task_events(id text PRIMARY KEY, task_id text NOT NULL, event_type text NOT NULL, payload_json text NOT NULL, created_at timestamptz NOT NULL);
+                CREATE TABLE public.llm_model_health(model text PRIMARY KEY, cooldown_until timestamptz);
                 INSERT INTO public.admin_runtime_settings(id, llm_max_concurrency, llm_models_json) VALUES (1, 1, '["m1"]');
                 INSERT INTO public.llm_sessions(id, model, status, created_at) VALUES ('s1', 'm1', 'running', now());
                 INSERT INTO public.job_tasks(id, task_type, status, source, payload_json, cancel_requested, available_at, created_at, updated_at) VALUES ('t-cancel', 'translation.generate', 'awaiting_session', 'user', '{}', 1, now() - interval '1 minute', now() - interval '2 minutes', now() - interval '2 minutes');
@@ -516,6 +517,22 @@ mod tests {
                     .await?
                     .is_none(),
                 "a parked row without a cancel request waits for a slot"
+            );
+            // Free the slot but cool the model: the limiter would not grant, so
+            // the gate must stay closed and the parked row must keep waiting.
+            sqlx::query("UPDATE public.llm_sessions SET status = 'succeeded' WHERE id = 's1'")
+                .execute(&pool)
+                .await?;
+            sqlx::query(
+                "INSERT INTO public.llm_model_health(model, cooldown_until) VALUES ('m1', now() + interval '1 hour')",
+            )
+            .execute(&pool)
+            .await?;
+            assert!(
+                super::claim_next_queued_task_for_types(&pool, "owner", chrono::Utc::now(), None)
+                    .await?
+                    .is_none(),
+                "a cooling model does not open the gate"
             );
             Ok(())
         }

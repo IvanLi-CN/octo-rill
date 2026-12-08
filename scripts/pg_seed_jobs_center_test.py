@@ -367,6 +367,12 @@ def main():
             # source instead of being counted twice.
             assert release_ledger['queued'] == 1, release_ledger
             assert release_ledger['running'] == 1, release_ledger
+            # A clean group reports a real zero, not the null that means the
+            # aggregate itself failed.
+            assert all(
+                isinstance(queue['failed_24h'], int)
+                for queue in overview['queues']
+            ), overview
             polish = next(queue for queue in overview['queues'] if queue['key'] == 'polish')
             assert polish['sources'][0]['awaiting_session'] == 0, polish
             # The blocked segment belongs to the content source; a job-task

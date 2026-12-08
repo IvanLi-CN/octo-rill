@@ -89,6 +89,15 @@ const SLOT_AVAILABLE_SQL: &str = r#"(EXISTS (
                   END
                 ) AS configured(model)
                 WHERE settings.id = 1
+                  -- A cooling model is not a candidate: the limiter drops it
+                  -- before granting, so its headroom must not open the gate.
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM public.llm_model_health AS health
+                    WHERE lower(health.model) = lower(configured.model)
+                      AND health.cooldown_until IS NOT NULL
+                      AND health.cooldown_until > now()
+                  )
                   AND (
                     SELECT COUNT(*)
                     FROM public.llm_sessions AS live

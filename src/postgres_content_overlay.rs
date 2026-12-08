@@ -1236,7 +1236,10 @@ async fn latest_polishing_work_status(
 ) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar::<_, String>(
         r#"
-        SELECT status
+        -- A parked row is presented as queued: the detail contract has no
+        -- `awaiting_session` value, and ranking it below failed would hide the
+        -- pending state behind an older failed row.
+        SELECT CASE status WHEN 'awaiting_session' THEN 'queued' ELSE status END
         FROM public.content_work_items
         WHERE canonical_resource_type = $1
           AND canonical_resource_id = $2
@@ -1247,6 +1250,7 @@ async fn latest_polishing_work_status(
         ORDER BY CASE status
           WHEN 'ready' THEN 0
           WHEN 'queued' THEN 1
+          WHEN 'awaiting_session' THEN 1
           WHEN 'running' THEN 2
           WHEN 'deferred_provider' THEN 3
           WHEN 'blocked_config' THEN 4
