@@ -187,6 +187,24 @@ def main():
                '{"trigger":"scheduler"}', NULL, NULL, 0,
                now() - interval '15 minutes', now() - interval '14 minutes',
                NULL, now() - interval '14 minutes');
+            INSERT INTO public.repo_release_work_items
+              (id, repo_id, repo_full_name, status, request_origin, deadline_at,
+               created_at, updated_at, runtime_owner_id)
+            VALUES
+              -- Waiting for the anonymous budget: the release group counts it as
+              -- queued (`pending` is never written by the runtime).
+              ('wi-deferred', 9001, 'acme/deferred', 'deferred', 'system',
+               now() + interval '1 hour', now() - interval '10 minutes',
+               now() - interval '10 minutes', NULL),
+              -- Owned by the running `rt-repo` task: the job-task source already
+              -- reports this refresh, so the ledger must not count it twice.
+              ('wi-owned', 9002, 'acme/owned', 'running', 'system',
+               now() + interval '1 hour', now() - interval '39 minutes',
+               now() - interval '39 minutes', 'rt-repo'),
+              -- A ledger-only running row (no live owner) still counts.
+              ('wi-orphan', 9003, 'acme/orphan', 'running', 'system',
+               now() + interval '1 hour', now() - interval '20 minutes',
+               now() - interval '20 minutes', NULL);
             INSERT INTO public.job_task_events (id, task_id, event_type, payload_json, created_at)
             VALUES
               ('sub-1-collect', 'sub-1', 'task.progress',
@@ -337,6 +355,18 @@ def main():
                 )
                 assert job_source['state'] == 'ok', job_source
                 assert isinstance(job_source['awaiting_session'], int), job_source
+            release_ledger = next(
+                source
+                for queue in overview['queues']
+                if queue['key'] == 'release'
+                for source in queue['sources']
+                if source['source'] == 'repo_release_work_items'
+            )
+            # The deferred row is the ledger's only waiting state; the running
+            # row owned by the live `rt-repo` task is reported by the job-task
+            # source instead of being counted twice.
+            assert release_ledger['queued'] == 1, release_ledger
+            assert release_ledger['running'] == 1, release_ledger
             polish = next(queue for queue in overview['queues'] if queue['key'] == 'polish')
             assert polish['sources'][0]['awaiting_session'] == 0, polish
             # The blocked segment belongs to the content source; a job-task

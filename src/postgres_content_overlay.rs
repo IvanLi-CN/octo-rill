@@ -28,8 +28,13 @@ const TARGET_LANG: &str = "zh-CN";
 
 /// Work statuses that still represent in-flight processing. The legacy read
 /// paths show retained text for these instead of the raw status.
-const ACTIVE_WORK_STATUSES: [&str; 4] =
-    ["queued", "running", "deferred_provider", "blocked_config"];
+const ACTIVE_WORK_STATUSES: [&str; 5] = [
+    "queued",
+    "awaiting_session",
+    "running",
+    "deferred_provider",
+    "blocked_config",
+];
 
 // ---------------------------------------------------------------------------
 // Mode
@@ -167,6 +172,13 @@ impl ContentProjection {
     /// statuses visible (`keep_active`); announcements degrade them to
     /// `ready`/`missing` from the retained text.
     pub(crate) fn smart_status(&self, keep_active: bool) -> String {
+        // A parked row waits for a model slot; it is in flight, not a distinct
+        // presentation state, so every consumer sees the queued vocabulary.
+        let status = if self.status == "awaiting_session" {
+            "queued"
+        } else {
+            self.status.as_str()
+        };
         let (outcome, reading_incompatible) = reading_state(&self.payload);
         if self.status == "ready" {
             if outcome.as_deref() == Some("insufficient") {
@@ -176,17 +188,17 @@ impl ContentProjection {
                 return "incompatible".to_owned();
             }
         }
-        if keep_active && ACTIVE_WORK_STATUSES.contains(&self.status.as_str()) {
-            return self.status.clone();
+        if keep_active && ACTIVE_WORK_STATUSES.contains(&status) {
+            return status.to_owned();
         }
-        if ACTIVE_WORK_STATUSES.contains(&self.status.as_str()) {
+        if ACTIVE_WORK_STATUSES.contains(&status) {
             if self.has_text() {
                 "ready".to_owned()
             } else {
                 "missing".to_owned()
             }
         } else {
-            self.status.clone()
+            status.to_owned()
         }
     }
 }
@@ -534,7 +546,7 @@ pub(crate) async fn read_polishing_state(
         }));
     }
     let row = sqlx::query(
-        "SELECT id, status, failure_class FROM public.content_work_items WHERE canonical_resource_type = $1 AND canonical_resource_id = $2 AND pipeline = 'polishing' AND variant = $3 AND target_lang = $4 AND protocol_version = $5 AND source_hash = $6 ORDER BY CASE status WHEN 'ready' THEN 0 WHEN 'queued' THEN 1 WHEN 'running' THEN 2 WHEN 'deferred_provider' THEN 3 WHEN 'blocked_config' THEN 4 WHEN 'failed' THEN 5 ELSE 6 END, updated_at DESC, id DESC LIMIT 1",
+        "SELECT id, status, failure_class FROM public.content_work_items WHERE canonical_resource_type = $1 AND canonical_resource_id = $2 AND pipeline = 'polishing' AND variant = $3 AND target_lang = $4 AND protocol_version = $5 AND source_hash = $6 ORDER BY CASE status WHEN 'ready' THEN 0 WHEN 'queued' THEN 1 WHEN 'awaiting_session' THEN 1 WHEN 'running' THEN 2 WHEN 'deferred_provider' THEN 3 WHEN 'blocked_config' THEN 4 WHEN 'failed' THEN 5 ELSE 6 END, updated_at DESC, id DESC LIMIT 1",
     )
     .bind(resource_type)
     .bind(resource_id)
@@ -596,7 +608,7 @@ pub(crate) type PolishingStateKey = (String, String, String);
 fn polishing_status_rank(status: &str) -> u8 {
     match status {
         "ready" => 0,
-        "queued" => 1,
+        "queued" | "awaiting_session" => 1,
         "running" => 2,
         "deferred_provider" => 3,
         "blocked_config" => 4,
