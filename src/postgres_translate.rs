@@ -204,6 +204,43 @@ struct AttemptOutcome<'a> {
 
 /// Persist the terminal attempt state for the work item and its request.
 #[allow(clippy::too_many_arguments)]
+/// Record a polish failure that happened before any attempt could start.
+///
+/// Without this the request stays `queued` forever: the task is finalized as
+/// failed, nothing re-enqueues `translation.generate`, and retry only accepts
+/// a terminal request.
+async fn fail_request_before_attempt(
+    pool: &PgPool,
+    work_item_id: &str,
+    request_id: Option<&str>,
+    error_text: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await.context("begin pre-attempt failure")?;
+    sqlx::query(
+        "UPDATE public.translation_work_items SET status = 'failed', result_status = 'error', error_text = $1, finished_at = $2, updated_at = $2 WHERE id = $3 AND status NOT IN ('completed', 'failed')",
+    )
+    .bind(error_text)
+    .bind(now)
+    .bind(work_item_id)
+    .execute(&mut *tx)
+    .await
+    .context("fail the translation work item before its attempt")?;
+    if let Some(request_id) = request_id {
+        sqlx::query(
+            "UPDATE public.translation_requests SET status = 'failed', result_status = 'error', error_text = $1, finished_at = $2, updated_at = $2 WHERE id = $3 AND status NOT IN ('completed', 'failed')",
+        )
+        .bind(error_text)
+        .bind(now)
+        .bind(request_id)
+        .execute(&mut *tx)
+        .await
+        .context("fail the translation request before its attempt")?;
+    }
+    tx.commit().await.context("commit pre-attempt failure")?;
+    Ok(())
+}
+
 async fn finish_request(
     pool: &PgPool,
     user_id: &str,
@@ -444,15 +481,42 @@ pub(crate) async fn translate_work_item_for_task(
         smart_kind,
     );
     let now = Utc::now();
-    let models = route_models(pool, ai.model.as_str())
-        .await
-        .map_err(|failure| anyhow!("{}", failure.message))?;
+    let models = match route_models(pool, ai.model.as_str()).await {
+        Ok(models) => models,
+        Err(failure) => {
+            fail_request_before_attempt(
+                pool,
+                work_item_id,
+                request_id.as_deref(),
+                &failure.message,
+                now,
+            )
+            .await?;
+            return Err(anyhow!("{}", failure.message));
+        }
+    };
     // No configured model at all is a configuration failure, not something to
     // wait for: parking would hide the misconfiguration behind a backoff.
     if models.is_empty() {
-        return Err(anyhow!("no model is configured for polishing"));
+        let message = "no model is configured for polishing";
+        fail_request_before_attempt(pool, work_item_id, request_id.as_deref(), message, now)
+            .await?;
+        return Err(anyhow!("{message}"));
     }
-    let candidates = session_candidates_from(pool, &models, now).await?;
+    let candidates = match session_candidates_from(pool, &models, now).await {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            fail_request_before_attempt(
+                pool,
+                work_item_id,
+                request_id.as_deref(),
+                &error.to_string(),
+                now,
+            )
+            .await?;
+            return Err(error);
+        }
+    };
     let owner = crate::postgres_llm_sessions::SessionOwner::task(parent_task_id, work_item_id);
     let Some(session) =
         crate::postgres_llm_sessions::acquire(pool, &candidates, owner, now).await?
@@ -2101,6 +2165,60 @@ mod tests {
         record_model_success, route_candidates, route_models, run_polish,
         smart_target_from_persisted, start_attempt, task_target_kind,
     };
+
+    /// A polish failure before any attempt exists must still land on the
+    /// request and work item: otherwise the request stays `queued` and cannot
+    /// be retried.
+    #[tokio::test]
+    #[ignore = "requires TEST_PG_TASKS_URL pointing at an isolated PostgreSQL 18 cluster"]
+    async fn postgres_pre_attempt_failure_fails_the_request() -> anyhow::Result<()> {
+        let admin_url = std::env::var("TEST_PG_TASKS_URL")?;
+        let admin = sqlx::PgPool::connect(&admin_url).await?;
+        let database = format!("pre_attempt_{}", crate::local_id::generate_local_id());
+        sqlx::query(&format!("CREATE DATABASE {database}"))
+            .execute(&admin)
+            .await?;
+        let mut url = url::Url::parse(&admin_url)?;
+        url.set_path(&database);
+        let pool = sqlx::PgPool::connect(url.as_str()).await?;
+        let result = async {
+            sqlx::raw_sql(
+                r#"
+                CREATE TABLE public.translation_work_items(id text PRIMARY KEY, status text NOT NULL, result_status text, error_text text, finished_at timestamptz, updated_at timestamptz);
+                CREATE TABLE public.translation_requests(id text PRIMARY KEY, status text NOT NULL, result_status text, error_text text, finished_at timestamptz, updated_at timestamptz);
+                INSERT INTO public.translation_work_items(id, status) VALUES ('w1', 'queued'), ('w2', 'completed');
+                INSERT INTO public.translation_requests(id, status) VALUES ('r1', 'queued'), ('r2', 'completed');
+                "#,
+            )
+            .execute(&pool)
+            .await?;
+            let now = chrono::Utc::now();
+            super::fail_request_before_attempt(&pool, "w1", Some("r1"), "no model", now).await?;
+            super::fail_request_before_attempt(&pool, "w2", Some("r2"), "late", now).await?;
+            let states = sqlx::query_as::<_, (String, Option<String>, String, Option<String>)>(
+                "SELECT w.status, w.error_text, r.status, r.error_text FROM public.translation_work_items w JOIN public.translation_requests r ON r.id = CASE w.id WHEN 'w1' THEN 'r1' ELSE 'r2' END ORDER BY w.id",
+            )
+            .fetch_all(&pool)
+            .await?;
+            assert_eq!(
+                states[0],
+                ("failed".to_owned(), Some("no model".to_owned()), "failed".to_owned(), Some("no model".to_owned()))
+            );
+            assert_eq!(
+                states[1],
+                ("completed".to_owned(), None, "completed".to_owned(), None),
+                "a terminal row keeps its state"
+            );
+            Ok(())
+        }
+        .await;
+        pool.close().await;
+        sqlx::query(&format!("DROP DATABASE {database} WITH (FORCE)"))
+            .execute(&admin)
+            .await?;
+        admin.close().await;
+        result
+    }
 
     #[test]
     fn polish_failure_code_labels_a_budget_truncation() {
