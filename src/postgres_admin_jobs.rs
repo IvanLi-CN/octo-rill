@@ -841,8 +841,10 @@ fn push_task_filters(query: &mut QueryBuilder<'_, Postgres>, filters: &TaskFilte
     }
     if !filters.consumer_group.is_empty() && filters.consumer_group != "all" {
         // An unknown group resolves to an empty list: fail closed rather than
-        // listing work the caller did not ask for.
-        let task_types = admin_job_groups::consumer_group_claim_types(&filters.consumer_group);
+        // listing work the caller did not ask for. This uses the full
+        // declaration so a type without an executor is still listable while
+        // the queue view counts it.
+        let task_types = admin_job_groups::consumer_group_task_types(&filters.consumer_group);
         query
             .push(" AND task_type = ANY(")
             .push_bind(task_types)

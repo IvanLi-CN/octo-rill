@@ -39,9 +39,6 @@ use crate::{
 
 pub const STATUS_QUEUED: &str = "queued";
 pub const STATUS_RUNNING: &str = "running";
-/// Parked because no model session could be granted. The task holds no
-/// execution slot while it waits; `available_at` carries the backoff.
-pub const STATUS_AWAITING_SESSION: &str = "awaiting_session";
 pub const STATUS_SUCCEEDED: &str = "succeeded";
 pub const STATUS_FAILED: &str = "failed";
 pub const STATUS_CANCELED: &str = "canceled";

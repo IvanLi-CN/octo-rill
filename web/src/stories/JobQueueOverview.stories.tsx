@@ -229,8 +229,8 @@ export const AwaitingProducerStates: Story = {
 		const canvas = within(canvasElement);
 		// Sources without a producer report null: those states must read as
 		// 未接入, never as a zero.
-		expect(canvas.queryByRole("button", { name: /待编排/ })).toBeNull();
-		expect(canvas.queryByRole("button", { name: /等待会话/ })).toBeNull();
+		expect(canvas.getAllByText("待编排 未接入")).toHaveLength(2);
+		expect(canvas.getAllByText("等待会话 未接入")).toHaveLength(2);
 		await expect(canvas.getByText("1 个来源不可用")).toBeVisible();
 	},
 };

@@ -189,7 +189,7 @@ function SegmentBar({
 						aria-label={`${queue.label} ${segment.label} ${value}`}
 						onClick={() => onDrilldown(queue.key, segment.state)}
 						className={cn(
-							"h-full transition-opacity hover:opacity-80",
+							"h-full min-w-2 transition-opacity hover:opacity-80",
 							segment.barClass,
 						)}
 						style={{ width: `${(value / total) * 100}%` }}

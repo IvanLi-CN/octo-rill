@@ -47,7 +47,6 @@ const TASK_CONSUMER_GROUP_BY_TYPE: Record<string, string> = {
 	"sync.notifications": "star",
 	"sync.all": "star",
 	"sync.access_refresh": "star",
-	"sync.subscriptions": "star",
 	"sync.releases": "release",
 	"sync.repo_release": "release",
 	"brief.daily_slot": "brief",

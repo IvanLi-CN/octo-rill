@@ -91,7 +91,7 @@
 - `llm_calls` MUST 记录实际 `model`、`final_model` 与所属会话（`session_id`）；同一会话内 `model` 与 `final_model` MUST 相同。`fallback_count` 保留为历史列，会话路径写 0：模型不再在一次逻辑调用内切换。
 - `AI_MODEL` 仅为成功读取 settings 行且持久化模型列表为空时的运行期 fallback，MUST NOT 覆盖非空列表。settings 行缺失、settings/health 读取或解析失败 MUST fail closed，不得静默回退到 `AI_MODEL` 或把缺失的 health 当作全部可用。
 - Inputs: 持久化模型列表、`llm_model_health`、provider 响应。
-- Outputs: 选中的模型、候选切换与冷却事实、可归因的 LLM 审计行。
+- Outputs: 会话授予时的选模与冷却事实、可归因的 LLM 审计行。
 
 ### REQ-PGR-011
 

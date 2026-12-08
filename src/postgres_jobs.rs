@@ -368,7 +368,13 @@ async fn claim_once(
         FROM job_tasks AS candidate
         WHERE candidate.status IN ('queued', 'awaiting_session')
           AND (candidate.available_at IS NULL OR candidate.available_at <= $1)
-          AND (candidate.status = 'queued' OR {slot_gate})
+          -- A cancelled row only needs to be claimed to reach its terminal
+          -- state, so the slot gate must not hold it hostage.
+          AND (
+            candidate.status = 'queued'
+            OR candidate.cancel_requested <> 0
+            OR {slot_gate}
+          )
           AND (
             candidate.task_type NOT IN ('sync.subscriptions', 'retry.recent_failures')
             OR NOT EXISTS (

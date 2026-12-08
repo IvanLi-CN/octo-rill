@@ -570,6 +570,25 @@ export function buildAdminJobsRouteUrl(
 	if (route.taskDrawerRoute) {
 		if (route.drawerFromTab) {
 			searchParams.set("from", route.drawerFromTab);
+			// The drawer sits on top of a filtered list; keep that list's
+			// filters in the URL so closing the drawer restores it.
+			const filters =
+				route.drawerFromTab === "realtime"
+					? realtimeRouteFiltersToSearch(
+							route.realtimeFilters ?? DEFAULT_REALTIME_ROUTE_FILTERS,
+						)
+					: route.drawerFromTab === "llm"
+						? llmCallRouteFiltersToSearch(
+								route.llmCallFilters ?? parseLlmCallRouteFilters({}),
+							)
+						: route.drawerFromTab === "ai_records"
+							? aiRecordRouteFiltersToSearch(
+									route.aiRecordFilters ?? DEFAULT_AI_RECORD_ROUTE_FILTERS,
+								)
+							: {};
+			for (const [key, value] of Object.entries(filters)) {
+				if (value) searchParams.set(key, value);
+			}
 		}
 	} else if (route.primaryTab === "llm") {
 		const filters = llmCallRouteFiltersToSearch(

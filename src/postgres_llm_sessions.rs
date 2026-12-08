@@ -78,7 +78,7 @@ pub(crate) fn slot_available_sql() -> &'static str {
 // idle system and strand every parked row. An empty configured list falls back
 // to the env model, which SQL cannot count here, so the gate stays open and
 // `acquire` decides.
-const SLOT_AVAILABLE_SQL: &str = r#"EXISTS (
+const SLOT_AVAILABLE_SQL: &str = r#"(EXISTS (
                 SELECT 1
                 FROM public.admin_runtime_settings AS settings
                 CROSS JOIN LATERAL jsonb_array_elements_text(
@@ -106,7 +106,7 @@ const SLOT_AVAILABLE_SQL: &str = r#"EXISTS (
                       ELSE '[]'::jsonb
                     END
                   ) = 0
-              )"#;
+              ))"#;
 
 /// Parallel sessions allowed per model.
 ///

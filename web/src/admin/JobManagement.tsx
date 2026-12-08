@@ -825,6 +825,8 @@ function taskStatusLabel(status: string) {
 			return "已取消";
 		case "cancelled":
 			return "已取消";
+		case "awaiting_session":
+			return "等待会话";
 		case "skipped":
 			return "已跳过";
 		default:
@@ -974,6 +976,7 @@ const REALTIME_STATUS_FILTER_OPTIONS: Array<{
 	{ value: "running", label: "状态：运行中" },
 	{ value: "failed", label: "状态：失败" },
 	{ value: "succeeded", label: "状态：成功" },
+	{ value: "awaiting_session", label: "状态：等待会话" },
 	{ value: "canceled", label: "状态：取消" },
 ];
 
@@ -1418,6 +1421,7 @@ type RealtimeStatusFilter =
 	| "running"
 	| "failed"
 	| "succeeded"
+	| "awaiting_session"
 	| "canceled";
 
 function isRealtimeStatusFilter(value: string): value is RealtimeStatusFilter {
@@ -4096,6 +4100,7 @@ export function JobManagement({
 				taskDrawerRoute: { taskId, llmCallId: null },
 				drawerFromTab: tab,
 				subscriptionDetailTaskId: null,
+				realtimeFilters: latestRealtimeFiltersRef.current,
 			});
 		},
 		[navigateAdminJobsRoute, tab],
@@ -4176,6 +4181,7 @@ export function JobManagement({
 			primaryTab: taskDrawerFromTab ?? "realtime",
 			taskDrawerRoute: null,
 			drawerFromTab: null,
+			realtimeFilters: latestRealtimeFiltersRef.current,
 		});
 	}, [navigateAdminJobsRoute, taskDrawerFromTab]);
 
@@ -4188,6 +4194,7 @@ export function JobManagement({
 				llmCallId: null,
 			},
 			drawerFromTab: taskDrawerFromTab,
+			realtimeFilters: latestRealtimeFiltersRef.current,
 		});
 	}, [activeTaskDrawerTaskId, navigateAdminJobsRoute, tab, taskDrawerFromTab]);
 

@@ -424,6 +424,21 @@ pub(crate) fn consumer_group_for_task_type(
 ///
 /// An unknown key yields an empty list, which the claim path treats as "claim
 /// nothing": a partially migrated worker must not pick up unowned work.
+/// Task types the queue view and the list filter group under `key`, including
+/// declared types that have no executor yet. Only claim loops intersect with
+/// the executor list; the segment count and the drill-down must agree.
+pub(crate) fn consumer_group_task_types(key: &str) -> Vec<String> {
+    find_consumer_group(key)
+        .map(|group| {
+            group
+                .task_types
+                .iter()
+                .map(|task_type| (*task_type).to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub(crate) fn consumer_group_claim_types(key: &str) -> Vec<String> {
     find_consumer_group(key)
         .map(|group| {
@@ -821,6 +836,9 @@ mod tests {
         let ops = consumer_group_claim_types("ops");
         assert!(!ops.contains(&jobs::TASK_RELEASE_READING_BACKFILL.to_owned()));
         assert!(!ops.contains(&jobs::TASK_RETRY_RECENT_FAILURES.to_owned()));
+        let ops_observed = consumer_group_task_types("ops");
+        assert!(ops_observed.contains(&jobs::TASK_RELEASE_READING_BACKFILL.to_owned()));
+        assert!(ops_observed.contains(&jobs::TASK_RETRY_RECENT_FAILURES.to_owned()));
         assert_eq!(
             consumer_group_for_task_type(jobs::TASK_RELEASE_READING_BACKFILL)
                 .map(|group| group.key),

@@ -150,6 +150,8 @@ mod tests {
         assert!(sessions.sql.contains("session_id"));
         assert!(sessions.sql.contains("'awaiting_session'"));
         assert!(sessions.sql.contains("content_work_items_status_check"));
+        assert!(sessions.sql.contains("pg_get_constraintdef"));
+        assert!(sessions.sql.contains("DROP CONSTRAINT %I"));
         assert!(
             sessions
                 .sql
