@@ -409,7 +409,7 @@ fn summary_state_from_projection(
                 changes,
             }
         }
-        "queued" | "running" | "deferred_provider" | "blocked_config" => {
+        "queued" | "awaiting_session" | "running" | "deferred_provider" | "blocked_config" => {
             BriefReleaseSummaryState::Pending
         }
         "failed" | "cancelled" | "superseded" => BriefReleaseSummaryState::Failed,
