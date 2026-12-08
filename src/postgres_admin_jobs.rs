@@ -227,8 +227,18 @@ struct ConsumerGroupTaskCounts {
 
 const STAR_EPOCH_STATUS_SQL: &str = "SELECT status, COUNT(*)::bigint FROM public.star_sync_epochs \
      WHERE status IN ('queued', 'running') GROUP BY status";
-const RELEASE_WORK_ITEM_STATUS_SQL: &str = "SELECT status, COUNT(*)::bigint FROM public.repo_release_work_items \
-     WHERE status IN ('pending', 'running', 'deferred') GROUP BY status";
+const RELEASE_WORK_ITEM_STATUS_SQL: &str = "SELECT w.status, COUNT(*)::bigint \
+     FROM public.repo_release_work_items w \
+     WHERE w.status IN ('pending', 'running', 'deferred') \
+       AND ( \
+         w.status <> 'running' \
+         OR w.runtime_owner_id IS NULL \
+         OR NOT EXISTS ( \
+           SELECT 1 FROM public.job_tasks t \
+           WHERE t.id = w.runtime_owner_id AND t.status = 'running' \
+         ) \
+       ) \
+     GROUP BY w.status";
 const CONTENT_WORK_STATUS_SQL: &str = "SELECT status, COUNT(*)::bigint FROM public.content_work_items \
      WHERE pipeline = 'polishing' \
        AND status IN ('queued', 'running', 'awaiting_session', 'blocked_config', 'deferred_provider') \
