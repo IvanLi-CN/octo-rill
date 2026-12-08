@@ -202,8 +202,6 @@ struct AttemptOutcome<'a> {
     retry_eligible: bool,
 }
 
-/// Persist the terminal attempt state for the work item and its request.
-#[allow(clippy::too_many_arguments)]
 /// Record a polish failure that happened before any attempt could start.
 ///
 /// Without this the request stays `queued` forever: the task is finalized as
@@ -241,6 +239,8 @@ async fn fail_request_before_attempt(
     Ok(())
 }
 
+/// Persist the terminal attempt state for the work item and its request.
+#[allow(clippy::too_many_arguments)]
 async fn finish_request(
     pool: &PgPool,
     user_id: &str,
