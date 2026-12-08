@@ -171,6 +171,22 @@ async function installAdminJobsMocks(
 			updated_at: "2026-02-26T02:01:00Z",
 		},
 		{
+			id: "task-polish-queued-1",
+			task_type: "translation.generate",
+			task_group: "translation",
+			legacy: false,
+			status: "queued",
+			source: "user.polish",
+			requested_by: CURRENT_USER_ID,
+			parent_task_id: null,
+			cancel_requested: false,
+			error_message: null,
+			created_at: "2026-02-26T03:10:00Z",
+			started_at: null,
+			finished_at: null,
+			updated_at: "2026-02-26T03:10:00Z",
+		},
+		{
 			id: "task-smart-running-1",
 			task_type: "sync.repo_release",
 			legacy: false,
@@ -839,6 +855,7 @@ async function installAdminJobsMocks(
 				if (status !== "all" && task.status !== status) return false;
 				if (
 					consumerGroup &&
+					consumerGroup !== "all" &&
 					TASK_CONSUMER_GROUP_BY_TYPE[task.task_type] !== consumerGroup
 				) {
 					return false;

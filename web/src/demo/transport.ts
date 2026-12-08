@@ -887,7 +887,7 @@ function filterTasks(
 	if (taskType) {
 		filtered = filtered.filter((item) => item.task_type === taskType);
 	}
-	if (consumerGroup) {
+	if (consumerGroup && consumerGroup !== "all") {
 		filtered = filtered.filter(
 			(item) =>
 				DEMO_TASK_CONSUMER_GROUP_BY_TYPE[item.task_type] === consumerGroup,
