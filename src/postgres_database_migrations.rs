@@ -140,8 +140,23 @@ mod tests {
 
     #[test]
     fn postgres_migrator_has_an_independent_baseline() {
-        assert_eq!(MIGRATOR.iter().count(), 31);
+        assert_eq!(MIGRATOR.iter().count(), 32);
         assert_eq!(MIGRATOR.iter().next().expect("baseline").version, 1);
+        let content_claim = MIGRATOR
+            .iter()
+            .find(|migration| migration.version == 32)
+            .expect("content work claim migration");
+        assert!(content_claim.sql.contains("idx_content_work_items_claim"));
+        assert!(
+            content_claim
+                .sql
+                .contains("idx_content_work_items_blocked_updated")
+        );
+        assert!(
+            content_claim
+                .sql
+                .contains("idx_content_attempt_provider_admissions_work_attempt")
+        );
         let admin_sort = MIGRATOR
             .iter()
             .find(|migration| migration.version == 31)
