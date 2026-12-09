@@ -316,6 +316,146 @@ pub(crate) const ADMIN_JOB_TASK_GROUPS: &[AdminJobTaskGroup] = &[
     },
 ];
 
+/// How the runtime consumes a task type: the claim loop that owns it.
+///
+/// This is deliberately not a `lane`: `lane` already names the reading mode in
+/// the product and [`AdminJobTaskLane`] names how a type enters the queue. A
+/// consumer group answers a different question — which types share one claim
+/// loop.
+///
+/// Exactly one loop per group, always. A group's throughput comes from how fast
+/// its executor finishes a task, never from loop count: `sync.releases` already
+/// bounds its own in-flight requests with `repo_release_worker_concurrency`, so
+/// extra loops would multiply that budget instead of sharing it.
+#[derive(Debug)]
+pub(crate) struct AdminJobConsumerGroup {
+    pub(crate) key: &'static str,
+    pub(crate) label: &'static str,
+    pub(crate) task_types: &'static [&'static str],
+}
+
+/// Group -> label -> task types for the current PostgreSQL runtime.
+///
+/// This is the single declaration the claim loops, the plan-task catalogue and
+/// the job center's queue view all derive from. It replaces the single FIFO
+/// consumer: one long task used to block every other task type.
+pub(crate) const ADMIN_JOB_CONSUMER_GROUPS: &[AdminJobConsumerGroup] = &[
+    AdminJobConsumerGroup {
+        key: "star",
+        label: "星标与账号采集",
+        task_types: &[
+            crate::postgres_tasks::TASK_SYNC_STARRED,
+            crate::postgres_tasks::TASK_SYNC_NOTIFICATIONS,
+            jobs::TASK_SYNC_ALL,
+            jobs::TASK_SYNC_ACCESS_REFRESH,
+        ],
+    },
+    AdminJobConsumerGroup {
+        key: "release",
+        label: "Release 同步与仓库刷新",
+        task_types: &[
+            crate::postgres_tasks::TASK_SYNC_RELEASES,
+            TASK_SYNC_REPO_RELEASE,
+        ],
+    },
+    AdminJobConsumerGroup {
+        key: "brief",
+        label: "日报",
+        task_types: &[
+            jobs::TASK_BRIEF_DAILY_SLOT,
+            jobs::TASK_BRIEF_GENERATE,
+            crate::postgres_tasks::TASK_BRIEF_REFRESH_CONTENT,
+            crate::postgres_tasks::TASK_BRIEF_HISTORY_RECOMPUTE,
+        ],
+    },
+    AdminJobConsumerGroup {
+        key: "polish",
+        label: "润色",
+        task_types: &[
+            TASK_TRANSLATION_GENERATE,
+            crate::postgres_tasks::TASK_POLISH_BACKFILL,
+        ],
+    },
+    AdminJobConsumerGroup {
+        key: "ops",
+        label: "运维",
+        task_types: &[
+            jobs::TASK_WEBHOOK_PUSH_MANAGE,
+            TASK_WEBHOOK_PUSH_RECONCILE,
+            jobs::TASK_RETRY_RECENT_FAILURES,
+            jobs::TASK_RELEASE_READING_BACKFILL,
+        ],
+    },
+];
+
+/// What the worker has to spawn: one claim loop per group, with its allow-list.
+///
+/// Keeping the plan in the declaration's file means a new group cannot be
+/// declared without a loop, and no loop can exist without a declaration.
+pub(crate) fn consumer_group_loop_plan() -> Vec<(&'static str, Vec<String>)> {
+    consumer_groups()
+        .map(|group| (group.key, consumer_group_claim_types(group.key)))
+        .collect()
+}
+
+pub(crate) fn consumer_groups() -> impl Iterator<Item = &'static AdminJobConsumerGroup> {
+    ADMIN_JOB_CONSUMER_GROUPS.iter()
+}
+
+pub(crate) fn find_consumer_group(key: &str) -> Option<&'static AdminJobConsumerGroup> {
+    ADMIN_JOB_CONSUMER_GROUPS
+        .iter()
+        .find(|group| group.key == key)
+}
+
+/// The consumer group that owns a task type, if any.
+///
+/// `None` means the type belongs to no group: imported history, or a type that
+/// was added without a group. Only a group's types count as queue depth.
+pub(crate) fn consumer_group_for_task_type(
+    task_type: &str,
+) -> Option<&'static AdminJobConsumerGroup> {
+    ADMIN_JOB_CONSUMER_GROUPS
+        .iter()
+        .find(|group| group.task_types.contains(&task_type))
+}
+
+/// Task types the queue view and the list filter group under `key`, including
+/// declared types that have no executor yet. Only claim loops intersect with
+/// the executor list; the segment count and the drill-down must agree.
+pub(crate) fn consumer_group_task_types(key: &str) -> Vec<String> {
+    find_consumer_group(key)
+        .map(|group| {
+            group
+                .task_types
+                .iter()
+                .map(|task_type| (*task_type).to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Claim allow-list for one consumer group, in the worker's claim contract shape.
+///
+/// An unknown key yields an empty list, which the claim path treats as "claim
+/// nothing": a partially migrated worker must not pick up unowned work.
+pub(crate) fn consumer_group_claim_types(key: &str) -> Vec<String> {
+    find_consumer_group(key)
+        .map(|group| {
+            group
+                .task_types
+                .iter()
+                // The queue view groups every declared type, but a loop may
+                // only claim types that have a PostgreSQL executor: a parked
+                // `release.reading_backfill` row must stay queued instead of
+                // being claimed and failed.
+                .filter(|task_type| POSTGRES_TASK_EXECUTOR_TYPES.contains(task_type))
+                .map(|task_type| (*task_type).to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub(crate) fn runtime_task_specs() -> impl Iterator<Item = &'static AdminJobTaskTypeSpec> {
     ADMIN_JOB_TASK_GROUPS
         .iter()
@@ -623,5 +763,98 @@ mod tests {
         assert!(!sync.contains(&crate::postgres_tasks::TASK_SYNC_SUBSCRIPTIONS));
         assert!(!sync.contains(&crate::postgres_tasks::TASK_SYNC_STARRED));
         assert!(scheduled_group_task_types("unknown").is_empty());
+    }
+
+    #[test]
+    fn consumer_groups_partition_the_runtime_task_types() {
+        let keys = consumer_groups().map(|group| group.key).collect::<Vec<_>>();
+        assert_eq!(keys, vec!["star", "release", "brief", "polish", "ops"]);
+        for spec in runtime_task_specs() {
+            let owners = consumer_groups()
+                .filter(|group| group.task_types.contains(&spec.task_type))
+                .count();
+            assert_eq!(
+                owners, 1,
+                "{} must belong to exactly one consumer group",
+                spec.task_type
+            );
+        }
+        for group in consumer_groups() {
+            assert!(!group.task_types.is_empty(), "group {} is empty", group.key);
+        }
+    }
+
+    #[test]
+    fn consumer_group_assignment_matches_the_declared_surface() {
+        let group_of =
+            |task_type: &str| consumer_group_for_task_type(task_type).map(|group| group.key);
+        assert_eq!(
+            group_of(crate::postgres_tasks::TASK_SYNC_STARRED),
+            Some("star")
+        );
+        assert_eq!(
+            group_of(crate::postgres_tasks::TASK_SYNC_NOTIFICATIONS),
+            Some("star")
+        );
+        assert_eq!(group_of(jobs::TASK_SYNC_ALL), Some("star"));
+        assert_eq!(group_of(jobs::TASK_SYNC_ACCESS_REFRESH), Some("star"));
+        assert_eq!(
+            group_of(crate::postgres_tasks::TASK_SYNC_RELEASES),
+            Some("release")
+        );
+        assert_eq!(group_of(TASK_SYNC_REPO_RELEASE), Some("release"));
+        assert_eq!(group_of(jobs::TASK_BRIEF_DAILY_SLOT), Some("brief"));
+        assert_eq!(group_of(jobs::TASK_BRIEF_GENERATE), Some("brief"));
+        assert_eq!(group_of(TASK_TRANSLATION_GENERATE), Some("polish"));
+        assert_eq!(
+            group_of(crate::postgres_tasks::TASK_POLISH_BACKFILL),
+            Some("polish")
+        );
+        assert_eq!(group_of(jobs::TASK_WEBHOOK_PUSH_MANAGE), Some("ops"));
+        assert_eq!(group_of(TASK_WEBHOOK_PUSH_RECONCILE), Some("ops"));
+        assert_eq!(group_of(jobs::TASK_RETRY_RECENT_FAILURES), Some("ops"));
+        assert_eq!(group_of(jobs::TASK_RELEASE_READING_BACKFILL), Some("ops"));
+        assert_eq!(group_of("unknown.task.type"), None);
+
+        assert_eq!(consumer_group_claim_types("polish").len(), 2);
+        assert!(consumer_group_claim_types("unknown").is_empty());
+    }
+
+    #[test]
+    fn consumer_group_claim_types_stay_executable() {
+        for group in consumer_groups() {
+            for task_type in consumer_group_claim_types(group.key) {
+                assert!(
+                    POSTGRES_TASK_EXECUTOR_TYPES.contains(&task_type.as_str()),
+                    "{} claims {task_type}, which has no PostgreSQL executor",
+                    group.key
+                );
+            }
+        }
+        // Parked by design until an executor exists: observed in `ops`, never
+        // claimed, so the queued row survives instead of being failed.
+        let ops = consumer_group_claim_types("ops");
+        assert!(!ops.contains(&jobs::TASK_RELEASE_READING_BACKFILL.to_owned()));
+        assert!(!ops.contains(&jobs::TASK_RETRY_RECENT_FAILURES.to_owned()));
+        let ops_observed = consumer_group_task_types("ops");
+        assert!(ops_observed.contains(&jobs::TASK_RELEASE_READING_BACKFILL.to_owned()));
+        assert!(ops_observed.contains(&jobs::TASK_RETRY_RECENT_FAILURES.to_owned()));
+        assert_eq!(
+            consumer_group_for_task_type(jobs::TASK_RELEASE_READING_BACKFILL)
+                .map(|group| group.key),
+            Some("ops")
+        );
+    }
+
+    #[test]
+    fn every_consumer_group_runs_one_loop_with_a_non_empty_claim_list() {
+        let plan = consumer_group_loop_plan();
+        assert_eq!(plan.len(), consumer_groups().count());
+        for (key, claim_types) in &plan {
+            assert!(!claim_types.is_empty(), "group {key} claims nothing");
+            assert_eq!(*claim_types, consumer_group_claim_types(key));
+        }
+        let keys = plan.iter().map(|(key, _)| *key).collect::<Vec<_>>();
+        assert_eq!(keys, vec!["star", "release", "brief", "polish", "ops"]);
     }
 }

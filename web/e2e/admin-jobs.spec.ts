@@ -37,6 +37,28 @@ type AdminJobsMockOptions = {
 	emitSubscriptionProgressEvents?: boolean;
 	currentUserLogin?: string;
 	activityRefreshOnSecondRequest?: boolean;
+	realtimeRequests?: URL[];
+};
+
+// Mirror of the server's consumer-group declaration, so a drill-down that drops
+// the parameter cannot stay green.
+const TASK_CONSUMER_GROUP_BY_TYPE: Record<string, string> = {
+	"sync.starred": "star",
+	"sync.notifications": "star",
+	"sync.all": "star",
+	"sync.access_refresh": "star",
+	"sync.releases": "release",
+	"sync.repo_release": "release",
+	"brief.daily_slot": "brief",
+	"brief.generate": "brief",
+	"brief.refresh_content": "brief",
+	"brief.history_recompute": "brief",
+	"translation.generate": "polish",
+	"polish.backfill": "polish",
+	"webhook.push.manage": "ops",
+	"webhook.push.reconcile": "ops",
+	"retry.recent_failures": "ops",
+	"release.reading_backfill": "ops",
 };
 
 function sleep(ms: number) {
@@ -225,6 +247,22 @@ async function installAdminJobsMocks(
 			started_at: "2026-02-26T15:00:02Z",
 			finished_at: "2026-02-26T15:02:10Z",
 			updated_at: "2026-02-26T15:02:10Z",
+		},
+		{
+			id: "task-polish-queued-1",
+			task_type: "translation.generate",
+			task_group: "translation",
+			legacy: false,
+			status: "queued",
+			source: "user.polish",
+			requested_by: CURRENT_USER_ID,
+			parent_task_id: null,
+			cancel_requested: false,
+			error_message: null,
+			created_at: "2026-02-26T03:10:00Z",
+			started_at: null,
+			finished_at: null,
+			updated_at: "2026-02-26T03:10:00Z",
 		},
 	];
 
@@ -757,8 +795,52 @@ async function installAdminJobsMocks(
 				running: 1,
 				failed_24h: 1,
 				succeeded_24h: 3,
-				enabled_scheduled_slots: slots.filter((slot) => slot.enabled).length,
-				total_scheduled_slots: slots.length,
+				generated_at: "2026-03-01T00:00:00Z",
+				queues: [
+					{
+						key: "star",
+						label: "星标与账号采集",
+						oldest_wait_seconds: 20,
+						failed_24h: 0,
+						sources: [
+							{
+								source: "job_tasks",
+								state: "ok",
+								awaiting_plan: null,
+								queued: 1,
+								running: 1,
+								awaiting_session: null,
+								blocked: null,
+							},
+						],
+					},
+					{
+						key: "polish",
+						label: "润色",
+						oldest_wait_seconds: 90,
+						failed_24h: 1,
+						sources: [
+							{
+								source: "job_tasks",
+								state: "ok",
+								awaiting_plan: null,
+								queued: 1,
+								running: 0,
+								awaiting_session: null,
+								blocked: null,
+							},
+							{
+								source: "content_work_items",
+								state: "unavailable",
+								awaiting_plan: null,
+								queued: 0,
+								running: 0,
+								awaiting_session: null,
+								blocked: null,
+							},
+						],
+					},
+				],
 			});
 		}
 
@@ -767,8 +849,17 @@ async function installAdminJobsMocks(
 			const taskType = url.searchParams.get("task_type") ?? "";
 			const excludeTaskType = url.searchParams.get("exclude_task_type") ?? "";
 			const taskGroup = url.searchParams.get("task_group") ?? "all";
+			const consumerGroup = url.searchParams.get("consumer_group") ?? "";
+			options.realtimeRequests?.push(url);
 			const filtered = tasks.filter((task) => {
 				if (status !== "all" && task.status !== status) return false;
+				if (
+					consumerGroup &&
+					consumerGroup !== "all" &&
+					TASK_CONSUMER_GROUP_BY_TYPE[task.task_type] !== consumerGroup
+				) {
+					return false;
+				}
 				if (taskType && task.task_type !== taskType) return false;
 				if (excludeTaskType && task.task_type === excludeTaskType) return false;
 				const lane = TASK_LANE_BY_TYPE[task.task_type];
@@ -1938,7 +2029,11 @@ async function installAdminJobsMocks(
 
 test("admin can manage jobs center", async ({ page }) => {
 	test.slow();
-	await installAdminJobsMocks(page, { emitSubscriptionProgressEvents: true });
+	const realtimeRequests: URL[] = [];
+	await installAdminJobsMocks(page, {
+		emitSubscriptionProgressEvents: true,
+		realtimeRequests,
+	});
 	await page.goto("/admin/jobs", { waitUntil: "domcontentloaded" });
 
 	const realtimeTab = page.getByRole("tab", { name: "实时异步任务" });
@@ -1953,7 +2048,12 @@ test("admin can manage jobs center", async ({ page }) => {
 	await expect(
 		page.getByRole("navigation", { name: "管理员导航" }),
 	).toBeVisible();
-	await expect(page.getByRole("heading", { name: "任务总览" })).toBeVisible();
+	await expect(page.getByRole("heading", { name: "队列深度" })).toBeVisible();
+	await expect(
+		page.getByRole("button", { name: "润色 待派发 1" }),
+	).toBeVisible();
+	// A source the server cannot read is named, never summed as zero.
+	await expect(page.getByText("1 个来源不可用")).toBeVisible();
 	await expect(realtimeTab).toHaveAttribute("aria-selected", "true");
 	await expect(
 		page.getByRole("combobox", { name: "实时异步任务状态筛选" }),
@@ -2240,6 +2340,19 @@ test("admin can manage jobs center", async ({ page }) => {
 	await llmCallCardAgain.getByRole("button", { name: "详情" }).click();
 	await page.getByRole("button", { name: "关闭", exact: true }).click();
 	await expect(llmSheet).not.toBeVisible();
+
+	// The queue view drills into the job list with the consumer group applied.
+	await page.getByRole("button", { name: "润色 待派发 1" }).click();
+	await expect(page).toHaveURL(/consumer_group=polish/);
+	await expect(page.getByText("消费组：润色")).toBeVisible();
+	// The group spans lanes, so the request must not also pin the realtime lane.
+	const groupRequest = realtimeRequests.find(
+		(request) => request.searchParams.get("consumer_group") === "polish",
+	);
+	expect(groupRequest).toBeDefined();
+	expect(groupRequest?.searchParams.get("task_group")).toBeNull();
+	await page.getByRole("button", { name: "清除消费组筛选" }).click();
+	await expect(page.getByText("消费组：润色")).toHaveCount(0);
 });
 
 test("admin task interval drafts validate only when saved", async ({
@@ -4393,7 +4506,11 @@ test("skipped subscription workflow renders skipped semantics", async ({
 			exact: true,
 		}),
 	).toBeVisible();
-	await expect(page.getByText("等待")).toHaveCount(0);
+	// The queue view above the tabs renders "最老等待" too; this assertion is
+	// about the workflow's own stage badges, so scope it to them.
+	await expect(
+		page.locator("[data-slot='badge']").getByText("等待"),
+	).toHaveCount(0);
 	await expect(
 		page.locator("[data-slot='badge']").getByText("成功"),
 	).toHaveCount(0);

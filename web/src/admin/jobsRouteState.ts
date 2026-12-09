@@ -63,8 +63,47 @@ export const DEFAULT_AI_RECORD_ROUTE_FILTERS: AiRecordRouteFilters = {
 	attemptMax: null,
 };
 
+export type RealtimeRouteFilters = {
+	status: string;
+	consumerGroup: string;
+};
+
+export const DEFAULT_REALTIME_ROUTE_FILTERS: RealtimeRouteFilters = {
+	status: "all",
+	consumerGroup: "",
+};
+
+export function parseRealtimeRouteFilters(
+	search: Pick<AdminJobsSearchInput, "rt_status" | "consumer_group">,
+): RealtimeRouteFilters {
+	return {
+		status:
+			typeof search.rt_status === "string" && search.rt_status
+				? search.rt_status
+				: DEFAULT_REALTIME_ROUTE_FILTERS.status,
+		consumerGroup:
+			typeof search.consumer_group === "string"
+				? search.consumer_group
+				: DEFAULT_REALTIME_ROUTE_FILTERS.consumerGroup,
+	};
+}
+
+export function realtimeRouteFiltersToSearch(
+	filters: RealtimeRouteFilters,
+): AdminJobsSearchInput {
+	return {
+		rt_status:
+			filters.status === DEFAULT_REALTIME_ROUTE_FILTERS.status
+				? undefined
+				: filters.status,
+		consumer_group: filters.consumerGroup || undefined,
+	};
+}
+
 export type AdminJobsSearchInput = {
 	from?: string;
+	rt_status?: string;
+	consumer_group?: string;
 	llm_status?: string;
 	llm_model?: string;
 	llm_source?: string;
@@ -104,6 +143,7 @@ export type AdminJobsRouteState = {
 	primaryTab: AdminJobsPrimaryTab;
 	taskDrawerRoute: TaskDrawerRoute | null;
 	drawerFromTab: AdminJobsPrimaryTab | null;
+	realtimeFilters?: RealtimeRouteFilters;
 	subscriptionDetailTaskId?: string | null;
 	llmCallFilters?: LlmCallRouteFilters;
 	aiRecordDetailRoute?: AiRecordDetailRoute | null;
@@ -121,6 +161,8 @@ export const ADMIN_SUBSCRIPTION_SETTINGS_AUTO_OPEN_SESSION_KEY =
 
 const ADMIN_JOBS_ROUTE_QUERY_KEYS = [
 	"from",
+	"rt_status",
+	"consumer_group",
 	"llm_status",
 	"llm_model",
 	"llm_source",
@@ -424,6 +466,10 @@ export function parseAdminJobsRoute(
 		: null;
 	const taskDrawerRoute = parseTaskDrawerRoute(pathname);
 	const aiRecordDetailRoute = parseAiRecordDetailRoute(pathname, searchParams);
+	const realtimeFilters = parseRealtimeRouteFilters({
+		rt_status: searchParams.get("rt_status") ?? undefined,
+		consumer_group: searchParams.get("consumer_group") ?? undefined,
+	});
 	const aiRecordFilters = {
 		...parsedAiRecordFilters,
 		kind: aiRecordDetailRoute?.kind ?? parsedAiRecordFilters.kind,
@@ -437,6 +483,7 @@ export function parseAdminJobsRoute(
 			subscriptionDetailTaskId: null,
 			llmCallFilters,
 			aiRecordFilters,
+			realtimeFilters,
 		};
 	}
 	if (aiRecordDetailRoute) {
@@ -448,6 +495,7 @@ export function parseAdminJobsRoute(
 			llmCallFilters,
 			aiRecordDetailRoute,
 			aiRecordFilters,
+			realtimeFilters,
 		};
 	}
 
@@ -465,6 +513,7 @@ export function parseAdminJobsRoute(
 			),
 			llmCallFilters,
 			aiRecordFilters,
+			realtimeFilters,
 		};
 	}
 
@@ -489,6 +538,7 @@ export function parseAdminJobsRoute(
 		llmCallFilters,
 		aiRecordDetailRoute: null,
 		aiRecordFilters,
+		realtimeFilters,
 	};
 }
 
@@ -520,6 +570,25 @@ export function buildAdminJobsRouteUrl(
 	if (route.taskDrawerRoute) {
 		if (route.drawerFromTab) {
 			searchParams.set("from", route.drawerFromTab);
+			// The drawer sits on top of a filtered list; keep that list's
+			// filters in the URL so closing the drawer restores it.
+			const filters =
+				route.drawerFromTab === "realtime"
+					? realtimeRouteFiltersToSearch(
+							route.realtimeFilters ?? DEFAULT_REALTIME_ROUTE_FILTERS,
+						)
+					: route.drawerFromTab === "llm"
+						? llmCallRouteFiltersToSearch(
+								route.llmCallFilters ?? parseLlmCallRouteFilters({}),
+							)
+						: route.drawerFromTab === "ai_records"
+							? aiRecordRouteFiltersToSearch(
+									route.aiRecordFilters ?? DEFAULT_AI_RECORD_ROUTE_FILTERS,
+								)
+							: {};
+			for (const [key, value] of Object.entries(filters)) {
+				if (value) searchParams.set(key, value);
+			}
 		}
 	} else if (route.primaryTab === "llm") {
 		const filters = llmCallRouteFiltersToSearch(
@@ -540,6 +609,13 @@ export function buildAdminJobsRouteUrl(
 		}
 		if (route.aiRecordDetailRoute?.llmCallId) {
 			searchParams.set("ai_llm", route.aiRecordDetailRoute.llmCallId);
+		}
+	} else if (route.primaryTab === "realtime") {
+		const filters = realtimeRouteFiltersToSearch(
+			route.realtimeFilters ?? DEFAULT_REALTIME_ROUTE_FILTERS,
+		);
+		for (const [key, value] of Object.entries(filters)) {
+			if (value) searchParams.set(key, value);
 		}
 	}
 
@@ -563,6 +639,7 @@ export function buildAdminJobsRouteState(input: {
 		: null;
 	const llmCallFilters = parseLlmCallRouteFilters(input.search);
 	const aiRecordFilters = parseAiRecordRouteFilters(input.search);
+	const realtimeFilters = parseRealtimeRouteFilters(input.search);
 
 	if (input.taskId) {
 		return {
@@ -575,6 +652,7 @@ export function buildAdminJobsRouteState(input: {
 			subscriptionDetailTaskId: null,
 			llmCallFilters,
 			aiRecordFilters,
+			realtimeFilters,
 		};
 	}
 	if (input.aiRecordKind && input.aiRecordId) {
@@ -585,6 +663,7 @@ export function buildAdminJobsRouteState(input: {
 			subscriptionDetailTaskId: null,
 			llmCallFilters,
 			aiRecordFilters,
+			realtimeFilters,
 			aiRecordDetailRoute: {
 				kind: input.aiRecordKind,
 				id: input.aiRecordId,
@@ -603,12 +682,19 @@ export function buildAdminJobsRouteState(input: {
 		subscriptionDetailTaskId: input.subscriptionDetailTaskId ?? null,
 		llmCallFilters,
 		aiRecordFilters,
+		realtimeFilters,
 	};
 }
 
 export function validateAdminJobsSearch(search: Record<string, unknown>) {
 	return {
 		from: typeof search.from === "string" ? search.from : undefined,
+		rt_status:
+			typeof search.rt_status === "string" ? search.rt_status : undefined,
+		consumer_group:
+			typeof search.consumer_group === "string"
+				? search.consumer_group
+				: undefined,
 		llm_status:
 			typeof search.llm_status === "string" ? search.llm_status : undefined,
 		llm_model:

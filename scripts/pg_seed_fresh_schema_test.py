@@ -249,12 +249,44 @@ def main():
                 'running',
                 'failed_24h',
                 'succeeded_24h',
-                'enabled_scheduled_slots',
-                'total_scheduled_slots',
+                'generated_at',
+                'queues',
             }, body
-            assert all(isinstance(value, int) for value in body.values()), body
-            assert body['enabled_scheduled_slots'] == 24, body
-            assert body['total_scheduled_slots'] == 24, body
+            assert all(
+                isinstance(body[key], int)
+                for key in ('queued', 'running', 'failed_24h', 'succeeded_24h')
+            ), body
+            # A fresh database carries no work: every consumer group reports an
+            # empty depth, and the waiting state is produced (a real zero), not
+            # the null that means the runtime cannot report it.
+            assert [queue['key'] for queue in body['queues']] == [
+                'star', 'release', 'brief', 'polish', 'ops',
+            ], body
+            expected_sources = {
+                'star': ['job_tasks', 'star_sync_epochs'],
+                'release': ['job_tasks', 'repo_release_work_items', 'repo_release_backoff'],
+                'brief': ['job_tasks', 'briefs_backlog'],
+                'polish': ['job_tasks', 'content_work_items'],
+                'ops': ['job_tasks'],
+            }
+            for queue in body['queues']:
+                assert [source['source'] for source in queue['sources']] == (
+                    expected_sources[queue['key']]
+                ), queue
+                for source in queue['sources']:
+                    if source['source'] == 'briefs_backlog':
+                        assert isinstance(source['awaiting_plan'], int), source
+                    else:
+                        assert source['awaiting_plan'] is None, source
+            for queue in body['queues']:
+                job_source = next(
+                    source for source in queue['sources'] if source['source'] == 'job_tasks'
+                )
+                assert job_source['state'] == 'ok', job_source
+                assert job_source['queued'] == 0, job_source
+                assert job_source['running'] == 0, job_source
+                assert job_source['awaiting_session'] == 0, job_source
+                assert queue['oldest_wait_seconds'] is None, queue
             checks['admin_jobs_overview'] = 'pass'
 
             # The imported shape carries the translation retry columns; a fresh

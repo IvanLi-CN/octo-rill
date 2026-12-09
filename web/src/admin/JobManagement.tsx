@@ -25,12 +25,14 @@ import {
 	ADMIN_JOBS_BASE_PATH,
 	ADMIN_SUBSCRIPTION_SETTINGS_AUTO_OPEN_SESSION_KEY,
 	DEFAULT_AI_RECORD_ROUTE_FILTERS,
+	DEFAULT_REALTIME_ROUTE_FILTERS,
 	buildAdminJobsRouteUrl,
 	parseLlmCallRouteFilters,
 	parseAdminJobsRoute,
 	type AdminJobsPrimaryTab,
 	type AdminJobsRouteState,
 	type LlmCallRouteFilters,
+	type RealtimeRouteFilters,
 } from "@/admin/jobsRouteState";
 import {
 	type AdminLlmCallDetailResponse,
@@ -77,6 +79,10 @@ import {
 	parsePlanTaskResult,
 } from "./planTaskRenderers";
 import { Badge } from "@/components/ui/badge";
+import {
+	JobQueueOverview,
+	type QueueSegmentState,
+} from "@/admin/JobQueueOverview";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -819,6 +825,8 @@ function taskStatusLabel(status: string) {
 			return "已取消";
 		case "cancelled":
 			return "已取消";
+		case "awaiting_session":
+			return "等待会话";
 		case "skipped":
 			return "已跳过";
 		default:
@@ -968,6 +976,7 @@ const REALTIME_STATUS_FILTER_OPTIONS: Array<{
 	{ value: "running", label: "状态：运行中" },
 	{ value: "failed", label: "状态：失败" },
 	{ value: "succeeded", label: "状态：成功" },
+	{ value: "awaiting_session", label: "状态：等待会话" },
 	{ value: "canceled", label: "状态：取消" },
 ];
 
@@ -1412,7 +1421,14 @@ type RealtimeStatusFilter =
 	| "running"
 	| "failed"
 	| "succeeded"
+	| "awaiting_session"
 	| "canceled";
+
+function isRealtimeStatusFilter(value: string): value is RealtimeStatusFilter {
+	return REALTIME_STATUS_FILTER_OPTIONS.some(
+		(option) => option.value === value,
+	);
+}
 
 const DEFAULT_LLM_CALL_ROUTE_FILTERS = parseLlmCallRouteFilters({});
 
@@ -2125,6 +2141,9 @@ export function JobManagement({
 		demoSnapshot.shareState.sceneId === "admin-jobs-running"
 			? `llm:${demoSnapshot.shareState.llmDataCase}:${demoSnapshot.shareState.llmNetworkProfile}`
 			: "live:llm";
+	const routeRealtimeFilters =
+		routeState.realtimeFilters ?? DEFAULT_REALTIME_ROUTE_FILTERS;
+	const latestRealtimeFiltersRef = useRef(routeRealtimeFilters);
 	const routeLlmCallFilters =
 		routeState.llmCallFilters ?? DEFAULT_LLM_CALL_ROUTE_FILTERS;
 	const latestLlmCallRouteFiltersRef = useRef(routeLlmCallFilters);
@@ -2143,6 +2162,7 @@ export function JobManagement({
 	const [overviewLoading, setOverviewLoading] = useState(false);
 
 	const [statusFilter, setStatusFilter] = useState<RealtimeStatusFilter>("all");
+	const [consumerGroupFilter, setConsumerGroupFilter] = useState<string>("");
 	const [tasks, setTasks] = useState<AdminRealtimeTaskItem[]>([]);
 	const [taskTotal, setTaskTotal] = useState(0);
 	const [taskPage, setTaskPage] = useState(1);
@@ -2576,6 +2596,44 @@ export function JobManagement({
 		[onNavigateRoute],
 	);
 
+	// The drill-down writes its filters into the route, because navigating this
+	// page remounts it: local state would not survive the navigation.
+	useEffect(() => {
+		latestRealtimeFiltersRef.current = routeRealtimeFilters;
+		setStatusFilter(
+			isRealtimeStatusFilter(routeRealtimeFilters.status)
+				? routeRealtimeFilters.status
+				: "all",
+		);
+		setConsumerGroupFilter(routeRealtimeFilters.consumerGroup);
+		setTaskPage(1);
+	}, [routeRealtimeFilters.status, routeRealtimeFilters.consumerGroup]);
+
+	const updateRealtimeRouteFilters = useCallback(
+		(
+			nextFilters: Partial<RealtimeRouteFilters>,
+			options?: { replace?: boolean },
+		) => {
+			const mergedFilters = {
+				...latestRealtimeFiltersRef.current,
+				...nextFilters,
+			};
+			latestRealtimeFiltersRef.current = mergedFilters;
+			setTaskPage(1);
+			navigateAdminJobsRoute(
+				{
+					primaryTab: "realtime",
+					taskDrawerRoute: null,
+					drawerFromTab: null,
+					subscriptionDetailTaskId: null,
+					realtimeFilters: mergedFilters,
+				},
+				options,
+			);
+		},
+		[navigateAdminJobsRoute],
+	);
+
 	useEffect(() => {
 		latestLlmCallRouteFiltersRef.current = routeLlmCallFilters;
 		setLlmStatusFilter(routeLlmCallFilters.status);
@@ -2706,7 +2764,7 @@ export function JobManagement({
 
 	const loadRealtimeTasks = useCallback(
 		async (options?: LoadOptions) => {
-			const requestKey = `${statusFilter}:${taskPage}`;
+			const requestKey = `${statusFilter}:${consumerGroupFilter}:${taskPage}`;
 			if (
 				shouldReuseInitialListRequest(
 					tasksLoadedOnceRef.current,
@@ -2727,7 +2785,14 @@ export function JobManagement({
 			try {
 				const params = new URLSearchParams();
 				params.set("status", statusFilter);
-				params.set("task_group", "realtime");
+				// A consumer group spans lanes: sending the realtime lane as well
+				// would intersect the drill-down with it and empty the list for
+				// every scheduled type (brief, star, release).
+				if (consumerGroupFilter) {
+					params.set("consumer_group", consumerGroupFilter);
+				} else {
+					params.set("task_group", "realtime");
+				}
 				params.set("page", String(taskPage));
 				params.set("page_size", String(TASK_PAGE_SIZE));
 				const res = await apiGetAdminRealtimeTasks(params);
@@ -2749,7 +2814,7 @@ export function JobManagement({
 				}
 			}
 		},
-		[statusFilter, taskPage],
+		[statusFilter, consumerGroupFilter, taskPage],
 	);
 
 	const loadPlanTasks = useCallback(async () => {
@@ -4035,6 +4100,7 @@ export function JobManagement({
 				taskDrawerRoute: { taskId, llmCallId: null },
 				drawerFromTab: tab,
 				subscriptionDetailTaskId: null,
+				realtimeFilters: latestRealtimeFiltersRef.current,
 			});
 		},
 		[navigateAdminJobsRoute, tab],
@@ -4105,6 +4171,7 @@ export function JobManagement({
 					llmCallId: callId,
 				},
 				drawerFromTab: taskDrawerFromTab,
+				realtimeFilters: latestRealtimeFiltersRef.current,
 			});
 		},
 		[activeTaskDrawerTaskId, navigateAdminJobsRoute, tab, taskDrawerFromTab],
@@ -4115,6 +4182,7 @@ export function JobManagement({
 			primaryTab: taskDrawerFromTab ?? "realtime",
 			taskDrawerRoute: null,
 			drawerFromTab: null,
+			realtimeFilters: latestRealtimeFiltersRef.current,
 		});
 	}, [navigateAdminJobsRoute, taskDrawerFromTab]);
 
@@ -4127,6 +4195,7 @@ export function JobManagement({
 				llmCallId: null,
 			},
 			drawerFromTab: taskDrawerFromTab,
+			realtimeFilters: latestRealtimeFiltersRef.current,
 		});
 	}, [activeTaskDrawerTaskId, navigateAdminJobsRoute, tab, taskDrawerFromTab]);
 
@@ -4173,6 +4242,38 @@ export function JobManagement({
 		[loadAll],
 	);
 
+	const onQueueDrilldown = useCallback(
+		(groupKey: string, segment: QueueSegmentState) => {
+			// Provider and configuration blocks live in the content work items, not
+			// in the job list: that segment opens the content tab with its own
+			// polish-status filter instead of an empty task filter.
+			if (segment === "blocked" && groupKey === "polish") {
+				navigateAdminJobsRoute({
+					primaryTab: "ai_records",
+					taskDrawerRoute: null,
+					drawerFromTab: null,
+					aiRecordFilters: {
+						...DEFAULT_AI_RECORD_ROUTE_FILTERS,
+						polishStatus: ["blocked_config", "deferred_provider"],
+					},
+				});
+				return;
+			}
+			// Every segment stays navigable: the waiting state is a real task
+			// status, a block outside the content ledger shows as failed work,
+			// and the planning backlog has no task row yet, so it opens the
+			// group's list unfiltered.
+			const status =
+				segment === "blocked"
+					? "failed"
+					: segment === "awaiting_plan"
+						? "all"
+						: segment;
+			updateRealtimeRouteFilters({ status, consumerGroup: groupKey });
+		},
+		[updateRealtimeRouteFilters],
+	);
+
 	const streamLabel =
 		streamStatus === "connected"
 			? "SSE 已连接"
@@ -4190,42 +4291,11 @@ export function JobManagement({
 
 	return (
 		<div className="space-y-4">
-			<Card className="border-0 bg-transparent shadow-none sm:border sm:bg-card sm:shadow-sm">
-				<CardHeader className="px-0 pb-3 sm:px-6 sm:pb-6">
-					<CardTitle>任务总览</CardTitle>
-				</CardHeader>
-				<CardContent
-					className="grid grid-cols-3 gap-2 px-4 pb-4 pt-0 sm:grid-cols-2 sm:gap-3 sm:px-6 sm:pb-6 lg:grid-cols-3"
-					data-testid="job-overview-metrics"
-				>
-					<div className="min-w-0 px-1 py-1 sm:rounded-lg sm:border sm:bg-card/70 sm:p-3">
-						<p className="truncate text-[10px] text-muted-foreground leading-tight sm:text-xs">
-							队列中
-						</p>
-						<p className="mt-0.5 truncate text-base font-semibold sm:mt-1 sm:text-xl">
-							{formatCount(overview?.queued)}
-						</p>
-					</div>
-					<div className="min-w-0 px-1 py-1 sm:rounded-lg sm:border sm:bg-card/70 sm:p-3">
-						<p className="truncate text-[10px] text-muted-foreground leading-tight sm:text-xs">
-							运行中
-						</p>
-						<p className="mt-0.5 truncate text-base font-semibold sm:mt-1 sm:text-xl">
-							{formatCount(overview?.running)}
-						</p>
-					</div>
-					<div className="min-w-0 px-1 py-1 sm:rounded-lg sm:border sm:bg-card/70 sm:p-3">
-						<p className="truncate text-[10px] text-muted-foreground leading-tight sm:text-xs">
-							<span className="sm:hidden">近24h成/败</span>
-							<span className="hidden sm:inline">近24h 成功 / 失败</span>
-						</p>
-						<p className="mt-0.5 truncate text-base font-semibold sm:mt-1 sm:text-xl">
-							{formatCount(overview?.succeeded_24h)} /{" "}
-							{formatCount(overview?.failed_24h)}
-						</p>
-					</div>
-				</CardContent>
-			</Card>
+			<JobQueueOverview
+				queues={overview?.queues ?? null}
+				loading={overviewLoading}
+				onDrilldown={onQueueDrilldown}
+			/>
 
 			<Tabs
 				value={tab}
@@ -4319,17 +4389,39 @@ export function JobManagement({
 						</CardHeader>
 						<CardContent className="space-y-4">
 							<div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-								<FilterSelect
-									value={statusFilter}
-									onValueChange={(nextValue) => {
-										setTaskPage(1);
-										setStatusFilter(nextValue);
-									}}
-									options={REALTIME_STATUS_FILTER_OPTIONS}
-									placeholder="状态筛选"
-									ariaLabel="实时异步任务状态筛选"
-									className="w-full sm:w-[220px]"
-								/>
+								<div className="flex flex-wrap items-center gap-2">
+									<FilterSelect
+										value={statusFilter}
+										onValueChange={(nextValue) => {
+											updateRealtimeRouteFilters({ status: nextValue });
+										}}
+										options={REALTIME_STATUS_FILTER_OPTIONS}
+										placeholder="状态筛选"
+										ariaLabel="实时异步任务状态筛选"
+										className="w-full sm:w-[220px]"
+									/>
+									{consumerGroupFilter ? (
+										<Badge
+											variant="outline"
+											className="gap-1 border-sky-300 bg-sky-100/80 text-sky-900 dark:border-sky-500/60 dark:bg-sky-500/20 dark:text-sky-100"
+										>
+											消费组：
+											{overview?.queues?.find(
+												(queue) => queue.key === consumerGroupFilter,
+											)?.label ?? consumerGroupFilter}
+											<button
+												type="button"
+												aria-label="清除消费组筛选"
+												className="text-sky-900/70 hover:text-sky-900 dark:text-sky-100/70 dark:hover:text-sky-100"
+												onClick={() => {
+													updateRealtimeRouteFilters({ consumerGroup: "" });
+												}}
+											>
+												×
+											</button>
+										</Badge>
+									) : null}
+								</div>
 								<span className="text-muted-foreground text-xs">
 									共 {formatCount(taskTotal)} 个任务 · 当前用户 #{currentUserId}
 								</span>

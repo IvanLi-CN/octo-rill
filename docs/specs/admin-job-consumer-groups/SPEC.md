@@ -94,9 +94,11 @@
 | --- | --- | --- | --- |
 | `star` | 星标与账号采集 | `sync.starred`、`sync.notifications`、`sync.all`、`sync.access_refresh` | `sync.all` / `sync.access_refresh` 是内部串行的复合任务，保留为单个任务，不拆分 |
 | `release` | Release 同步与仓库刷新 | `sync.releases`、`sync.repo_release` | 仓库刷新账本为 `repo_release_work_items`；`sync.releases` 任务内部用 `repo_release_worker_concurrency` 限定 in-flight 请求 |
-| `brief` | 日报 | `brief.daily_slot`、`brief.generate` | 两个 id 当前由同一个 executor 执行：槽位入队与内容生成尚未分离；日报必须在队列视图中始终可见 |
+| `brief` | 日报 | `brief.daily_slot`、`brief.generate`、`brief.refresh_content`、`brief.history_recompute` | 四个 id 同属日报域：槽位入队与内容生成由同一 executor 承载，内容刷新与历史重算由 brief 流水线执行器承载；日报必须在队列视图中始终可见 |
 | `polish` | 润色 | `translation.generate`、`polish.backfill` | 用户按需请求与工厂派发共用同一执行路径与并发；按需请求是工厂的一种准入理由 |
 | `ops` | 运维 | `webhook.push.manage`、`webhook.push.reconcile`、`retry.recent_failures`、`release.reading_backfill` | 失败重试与回填属运维域 |
+
+claim 白名单与 `POSTGRES_TASK_EXECUTOR_TYPES` 取交集：声明中存在但尚无执行器的类型（`release.reading_backfill`、`retry.recent_failures`）只参与观测分组与列表筛选，不会被领取，因此刻意排队等待执行器的行保持排队，而不是被领取后判失败。
 
 ### 队列来源
 
@@ -112,7 +114,7 @@
 | `brief` | `job_tasks` | `brief.*` |
 | `brief` | `briefs_backlog` | 已到期但仍无可见当日日报的用户欠账 |
 | `polish` | `job_tasks` | `translation.generate`、`polish.backfill` |
-| `polish` | `content_work_items` | `pipeline='polishing'` 的工作项 |
+| `polish` | `content_work_items` | `pipeline='polishing'` 的工作项，以及同一执行器承载的 `pipeline='brief_polishing'`（日报文档润色） |
 | `ops` | `job_tasks` | Webhook 与回填类类型 |
 
 ### `GET /api/admin/jobs/overview`（Modify）
@@ -142,6 +144,7 @@
 - 样例中顶层 `queued` / `running` 是迁移期保留的全链路计数，与被展示消费组的来源数字不是同一口径的求和关系；实现时不得用来源数字覆盖它们。
 - `queues[].key` 取值即消费组 key；`queues` 是消费组维度的队列深度，与列表筛选维度 `task_group` 无关。
 - `sources[].state` 取值为 `ok` 或 `unavailable`；`unavailable` 时该来源的计数不得以 0 解释（REQ-OBS-005）。
+- `queues[].failed_24h` 在聚合查询失败时为 `null`，前端显示为 `—`；此时全局合计也不得给出一个遗漏该组的数字。
 - `sources[].awaiting_plan` 由该消费组的资格查询提供：日报欠账（`briefs_backlog`）是第一个这样的来源，它计入待编排。尚未接入资格查询的消费组返回 `null`，前端显示为“未接入”，不得显示为 0。
 - `sources[].awaiting_session` 与 `sources[].blocked` 同理：该状态尚未由运行时产生时返回 `null`。`blocked` 当前只在 `content_work_items` 来源上可用，计入 `blocked_config` 与 `deferred_provider`；REQ-CONSUMER-005 落地后这两个状态只存在于迁移期历史行，新的阻塞来源（模型健康与工厂资格条件）随工厂主题接入。
 - `repo_release_backoff` 来源把退避窗内的仓库计为待派发：它们的刷新工作已知且在等待，而不是未接入。

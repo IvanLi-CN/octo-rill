@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Validate the PostgreSQL job center read surface with synthetic isolated data.
 
-Covers `GET /api/admin/jobs/overview` (six KPI counters and their 24h windows),
+Covers `GET /api/admin/jobs/overview` (the top-level counters and their 24h
+windows, plus the per-consumer-group queue view),
 `GET /api/admin/jobs/realtime` (`task_group` semantics, status/task_type
 filters, exact totals, page metadata, the complete item shape and subscription
 diagnostics) and `GET /api/admin/jobs/events` (real `text/event-stream`
@@ -186,6 +187,24 @@ def main():
                '{"trigger":"scheduler"}', NULL, NULL, 0,
                now() - interval '15 minutes', now() - interval '14 minutes',
                NULL, now() - interval '14 minutes');
+            INSERT INTO public.repo_release_work_items
+              (id, repo_id, repo_full_name, status, request_origin, deadline_at,
+               created_at, updated_at, runtime_owner_id)
+            VALUES
+              -- Waiting for the anonymous budget: the release group counts it as
+              -- queued (`pending` is never written by the runtime).
+              ('wi-deferred', 9001, 'acme/deferred', 'deferred', 'system',
+               now() + interval '1 hour', now() - interval '10 minutes',
+               now() - interval '10 minutes', NULL),
+              -- Owned by the running `rt-repo` task: the job-task source already
+              -- reports this refresh, so the ledger must not count it twice.
+              ('wi-owned', 9002, 'acme/owned', 'running', 'system',
+               now() + interval '1 hour', now() - interval '39 minutes',
+               now() - interval '39 minutes', 'rt-repo'),
+              -- A ledger-only running row (no live owner) still counts.
+              ('wi-orphan', 9003, 'acme/orphan', 'running', 'system',
+               now() + interval '1 hour', now() - interval '20 minutes',
+               now() - interval '20 minutes', NULL);
             INSERT INTO public.job_task_events (id, task_id, event_type, payload_json, created_at)
             VALUES
               ('sub-1-collect', 'sub-1', 'task.progress',
@@ -298,8 +317,8 @@ def main():
                 'running',
                 'failed_24h',
                 'succeeded_24h',
-                'enabled_scheduled_slots',
-                'total_scheduled_slots',
+                'generated_at',
+                'queues',
             }, overview
             assert overview['queued'] == 1, overview
             assert overview['queued'] == 1, overview
@@ -309,8 +328,61 @@ def main():
             assert overview['failed_24h'] == 1, overview
             # rt-old finished 48h ago and must stay outside the window.
             assert overview['succeeded_24h'] == 6, overview
-            assert overview['enabled_scheduled_slots'] == 24, overview
-            assert overview['total_scheduled_slots'] == 24, overview
+            # The queue view reports depth per consumer group, and each group's
+            # job-task source carries the waiting state the runtime produces.
+            assert [queue['key'] for queue in overview['queues']] == [
+                'star', 'release', 'brief', 'polish', 'ops',
+            ], overview
+            expected_sources = {
+                'star': ['job_tasks', 'star_sync_epochs'],
+                'release': ['job_tasks', 'repo_release_work_items', 'repo_release_backoff'],
+                'brief': ['job_tasks', 'briefs_backlog'],
+                'polish': ['job_tasks', 'content_work_items'],
+                'ops': ['job_tasks'],
+            }
+            for queue in overview['queues']:
+                assert [source['source'] for source in queue['sources']] == (
+                    expected_sources[queue['key']]
+                ), queue
+                for source in queue['sources']:
+                    if source['source'] == 'briefs_backlog':
+                        assert isinstance(source['awaiting_plan'], int), source
+                    else:
+                        assert source['awaiting_plan'] is None, source
+            for queue in overview['queues']:
+                job_source = next(
+                    source for source in queue['sources'] if source['source'] == 'job_tasks'
+                )
+                assert job_source['state'] == 'ok', job_source
+                assert isinstance(job_source['awaiting_session'], int), job_source
+            release_ledger = next(
+                source
+                for queue in overview['queues']
+                if queue['key'] == 'release'
+                for source in queue['sources']
+                if source['source'] == 'repo_release_work_items'
+            )
+            # The deferred row is the ledger's only waiting state; the running
+            # row owned by the live `rt-repo` task is reported by the job-task
+            # source instead of being counted twice.
+            assert release_ledger['queued'] == 1, release_ledger
+            assert release_ledger['running'] == 1, release_ledger
+            # A clean group reports a real zero, not the null that means the
+            # aggregate itself failed.
+            assert all(
+                isinstance(queue['failed_24h'], int)
+                for queue in overview['queues']
+            ), overview
+            polish = next(queue for queue in overview['queues'] if queue['key'] == 'polish')
+            assert polish['sources'][0]['awaiting_session'] == 0, polish
+            # The blocked segment belongs to the content source; a job-task
+            # source leaves it null rather than reporting a fabricated zero.
+            assert all(
+                source['blocked'] is None
+                for queue in overview['queues']
+                for source in queue['sources']
+                if source['source'] == 'job_tasks'
+            ), overview
 
             # ---- task_group semantics ------------------------------------------
             code, realtime_page = realtime(

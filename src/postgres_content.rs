@@ -210,16 +210,22 @@ async fn claim_next(pool: &PgPool, fallback_model: &str) -> Result<Option<Claim>
                target_lang, source_hash, protocol_version, source_snapshot_json,
                attempt_count::integer AS attempt_count
         FROM public.content_work_items
-        WHERE status = 'queued'
+        WHERE status IN ('queued', 'awaiting_session')
           AND {}
           AND evidence_status IN ('not_required', 'ready')
           AND (next_retry_at IS NULL OR next_retry_at::timestamptz <= now())
-          AND (retry_expires_at IS NULL OR retry_expires_at::timestamptz > now())
+          -- The retry window bounds failure retries; waiting for a session is
+          -- not a failure, so that branch is bounded by the slot gate instead.
+          AND (
+            (status = 'queued' AND (retry_expires_at IS NULL OR retry_expires_at::timestamptz > now()))
+            OR (status = 'awaiting_session' AND {slot_gate})
+          )
         ORDER BY priority DESC, created_at ASC
         FOR UPDATE SKIP LOCKED
         LIMIT 1
         "#,
         polish_work_predicate(""),
+        slot_gate = crate::postgres_llm_sessions::slot_available_sql(),
     ))
     .fetch_optional(&mut *tx)
     .await
@@ -229,7 +235,7 @@ async fn claim_next(pool: &PgPool, fallback_model: &str) -> Result<Option<Claim>
         return Ok(None);
     };
     let attempt_count: i32 = sqlx::query_scalar(
-        "UPDATE public.content_work_items SET status = 'running', attempt_count = attempt_count + 1, started_at = now(), lease_owner = $2, lease_expires_at = now() + interval '300 seconds', next_retry_at = NULL, retry_after_at = NULL, updated_at = now() WHERE id = $1 RETURNING attempt_count::integer AS attempt_count",
+        "UPDATE public.content_work_items SET status = 'running', attempt_count = attempt_count + 1, started_at = now(), lease_owner = $2, lease_expires_at = now() + interval '300 seconds', next_retry_at = NULL, retry_after_at = NULL, updated_at = now() WHERE id = $1 AND status IN ('queued', 'awaiting_session') RETURNING attempt_count::integer AS attempt_count",
     )
     .bind(&work.id)
     .bind(LEASE_OWNER)
@@ -672,6 +678,7 @@ struct ContentStageCall<'a> {
     source_revision: &'a str,
     system: &'a str,
     user: &'a str,
+    session_id: Option<&'a str>,
 }
 
 impl ContentStageCall<'_> {
@@ -705,6 +712,7 @@ impl ContentStageCall<'_> {
                 user: self.user,
                 max_tokens,
                 route_snapshot: Some(route),
+                session_id: self.session_id,
                 role,
             },
             Some(&admission),
@@ -754,8 +762,77 @@ fn truncated_outcome() -> FailureOutcome {
     }
 }
 
+/// Park a claimed work item until a model session can be granted.
+///
+/// The item releases its lease and waits as `awaiting_session`; `next_retry_at`
+/// carries the backoff, which is the same gate the claim filter already applies.
+async fn defer_for_session(pool: &PgPool, claim: &Claim) -> Result<()> {
+    let now = Utc::now();
+    let retry_at =
+        now + chrono::Duration::seconds(crate::postgres_llm_sessions::SESSION_WAIT_BACKOFF_SECONDS);
+    sqlx::query(
+        // The park never issued a provider request, so it must not spend the
+        // attempt budget the retry policy counts. The attempt discriminator
+        // keeps a stalled worker from parking a row another worker reclaimed,
+        // because a reclaim always increments `attempt_count`.
+        "UPDATE public.content_work_items SET status = 'awaiting_session', attempt_count = attempt_count - 1, next_retry_at = $1, lease_owner = NULL, lease_expires_at = NULL, updated_at = $2 WHERE id = $3 AND status = 'running' AND lease_owner = $4 AND attempt_count = $5",
+    )
+    .bind(retry_at)
+    .bind(now)
+    .bind(&claim.work.id)
+    .bind(LEASE_OWNER)
+    .bind(claim.work.attempt_count)
+    .execute(pool)
+    .await
+    .context("defer content work for a model session")?;
+    Ok(())
+}
+
 /// Run one claimed work item end to end.
+///
+/// The item runs inside one model session, so every call it makes comes from
+/// the model the session was granted. Work that cannot get a slot parks itself
+/// instead of holding the worker, and the session is closed on every exit:
+/// nothing else ever rewrites a running session row.
 async fn execute(pool: &PgPool, http: &Client, ai_config: &AiConfig, claim: &Claim) -> Result<()> {
+    let now = Utc::now();
+    let candidates =
+        postgres_translate::session_candidates_from(pool, &claim.route_models, now).await?;
+    let owner = crate::postgres_llm_sessions::SessionOwner::work_item(
+        &claim.work.id,
+        i64::from(claim.work.attempt_count),
+    );
+    let Some(session) =
+        crate::postgres_llm_sessions::acquire(pool, &candidates, owner, now).await?
+    else {
+        return defer_for_session(pool, claim).await;
+    };
+    let outcome = execute_claimed(pool, http, ai_config, claim, &session).await;
+    if let Err(error) = crate::postgres_llm_sessions::finish(
+        pool,
+        &session.id,
+        if outcome.is_ok() {
+            "succeeded"
+        } else {
+            "failed"
+        },
+        Utc::now(),
+    )
+    .await
+    {
+        warn!(%error, session_id = %session.id, "closing the content session failed");
+    }
+    outcome
+}
+
+/// Run one claimed work item inside an already granted session.
+async fn execute_claimed(
+    pool: &PgPool,
+    http: &Client,
+    ai_config: &AiConfig,
+    claim: &Claim,
+    session: &crate::postgres_llm_sessions::SessionGrant,
+) -> Result<()> {
     let work = &claim.work;
     // A malformed snapshot is a content failure, not an infrastructure error:
     // leaving the claim running would requeue the same poison row forever.
@@ -783,7 +860,7 @@ async fn execute(pool: &PgPool, http: &Client, ai_config: &AiConfig, claim: &Cla
     let mut attempted_models: Vec<String> = Vec::new();
     let mut attempted_contract_fallbacks = 0_usize;
     let mut call_ordinal_base = 0_i64;
-    let mut route_snapshot = claim.route_models.clone();
+    let mut route_snapshot = vec![session.model.clone()];
     let mut role: Option<&str> = None;
 
     loop {
@@ -801,6 +878,7 @@ async fn execute(pool: &PgPool, http: &Client, ai_config: &AiConfig, claim: &Cla
             source_revision: &source_revision,
             system: &system,
             user: &user,
+            session_id: Some(session.id.as_str()),
         };
         let mut completion = match call
             .run(
@@ -956,7 +1034,10 @@ async fn execute(pool: &PgPool, http: &Client, ai_config: &AiConfig, claim: &Cla
                     )
                     .await;
                 }
-                route_snapshot = remaining;
+                // The session fixes the model: a contract fallback re-runs the
+                // same model at the larger recovery budget instead of
+                // switching, so every call in the session stays attributable.
+                route_snapshot = vec![session.model.clone()];
                 role = Some("fallback");
                 attempted_contract_fallbacks += 1;
             }
@@ -1174,6 +1255,13 @@ async fn run_recovery_loop(pool: PgPool, ai_config: AiConfig, mut shutdown: watc
             _ = recovery.tick() => {
                 if let Err(error) = recover_expired_leases(&pool).await {
                     warn!(%error, "content worker lease recovery failed");
+                }
+                // A worker that died mid-attempt leaves its session running;
+                // only this sweep returns the slot to the model's pool.
+                if let Err(error) =
+                    crate::postgres_llm_sessions::recover_stale(&pool, Utc::now()).await
+                {
+                    warn!(%error, "abandoned content session recovery failed");
                 }
                 if let Err(error) = retire_legacy_release_smart_work(&pool).await {
                     warn!(%error, "content worker legacy variant retirement failed");
@@ -2392,7 +2480,7 @@ pub(crate) async fn sync_linked_request_status(
     let (view_status, result_status) = match work_status {
         "ready" => ("completed", Some("ready")),
         "running" => ("running", None),
-        "queued" | "blocked_config" | "deferred_provider" => ("queued", None),
+        "queued" | "awaiting_session" | "blocked_config" | "deferred_provider" => ("queued", None),
         _ => ("failed", Some("error")),
     };
     sqlx::query(
@@ -2716,10 +2804,15 @@ mod tests {
                 r#"
                 CREATE TABLE public.admin_runtime_settings(id integer PRIMARY KEY, llm_models_json text NOT NULL);
                 INSERT INTO public.admin_runtime_settings(id, llm_models_json) VALUES (1, '["m1"]');
+                -- The worker runs every attempt inside a model session now, so the
+                -- fixture needs the session table and the per-model slot limit.
+                ALTER TABLE public.admin_runtime_settings ADD COLUMN llm_max_concurrency integer NOT NULL DEFAULT 1;
+                CREATE TABLE public.llm_sessions(id text PRIMARY KEY, model text NOT NULL, status text NOT NULL, task_id text, work_item_id text, attempt_no bigint, created_at timestamptz NOT NULL, started_at timestamptz, finished_at timestamptz, updated_at timestamptz NOT NULL);
                 CREATE TABLE public.llm_model_health(model text PRIMARY KEY, relevant_failure_count integer NOT NULL DEFAULT 0, window_started_at timestamptz, cooldown_until timestamptz, last_failure_class text, last_failure_at timestamptz, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL);
                 CREATE TABLE public.llm_calls(id text PRIMARY KEY, status text NOT NULL, source text NOT NULL, model text NOT NULL, requested_by text, parent_task_id text, parent_task_type text, max_tokens bigint NOT NULL, attempt_count bigint NOT NULL DEFAULT 0, scheduler_wait_ms bigint NOT NULL DEFAULT 0, duration_ms bigint, prompt_text text NOT NULL, response_text text, error_text text, created_at text NOT NULL, started_at text, finished_at text, updated_at text NOT NULL, input_messages_json text, output_messages_json text, input_tokens bigint, output_tokens bigint, cached_input_tokens bigint, total_tokens bigint, first_token_wait_ms bigint, parent_translation_batch_id text, runtime_owner_id text, lease_heartbeat_at text, failure_class text, final_model text, fallback_count bigint NOT NULL DEFAULT 0, retry_scheduled_at text, recovery_attempt_count bigint NOT NULL DEFAULT 0, parent_brief_id text, finish_reason text, provider_request_id text, provider_http_status bigint);
                 CREATE TABLE public.llm_call_events(id text PRIMARY KEY, call_id text NOT NULL, event_type text NOT NULL, status text NOT NULL, source text NOT NULL, requested_by text, parent_task_id text, payload_json text, created_at text NOT NULL, failure_class text, model text, attempt bigint, retry_after_ms bigint, from_model text, to_model text, fallback_count bigint);
                 CREATE TABLE public.repo_releases(release_id bigint PRIMARY KEY, repo_id bigint NOT NULL, html_url text NOT NULL, tag_name text NOT NULL, name text, body text, updated_at text, detected_at text);
+                ALTER TABLE public.llm_calls ADD COLUMN session_id text;
                 INSERT INTO public.repo_releases(release_id, repo_id, html_url, tag_name, name, body, updated_at) VALUES (42, 7, 'https://github.com/acme/demo/releases/tag/v1', 'v1', 'v1', 'Batching now processes up to 10 batches per round', '2026-11-24T00:00:00Z');
                 CREATE TABLE public.content_work_items(id text PRIMARY KEY, canonical_resource_type text NOT NULL, canonical_resource_id text NOT NULL, pipeline text NOT NULL, variant text NOT NULL, target_lang text NOT NULL, source_hash text NOT NULL, protocol_version text NOT NULL, model_profile text NOT NULL, source_snapshot_json text NOT NULL, configuration_fingerprint text NOT NULL, status text NOT NULL, priority integer NOT NULL DEFAULT 0, cache_hit boolean NOT NULL DEFAULT false, token_estimate integer NOT NULL DEFAULT 0, batch_id text, lease_owner text, lease_expires_at timestamptz, attempt_count integer NOT NULL DEFAULT 0, next_retry_at timestamptz, retry_expires_at timestamptz, retry_after_at timestamptz, failure_class text, supersedes_work_item_id text, cancelled_at timestamptz, created_at timestamptz NOT NULL, started_at timestamptz, finished_at timestamptz, updated_at timestamptz NOT NULL, evidence_snapshot_id text, evidence_status text NOT NULL DEFAULT 'not_required', UNIQUE (canonical_resource_type, canonical_resource_id, pipeline, variant, target_lang, source_hash, protocol_version, model_profile));
                 CREATE TABLE public.content_attempt_events(id text PRIMARY KEY, work_item_id text NOT NULL, attempt_no bigint NOT NULL, trigger text NOT NULL, event_type text NOT NULL, result_status text, error_code text, error_summary text, failure_class text, retry_disposition text, retry_eligible bigint NOT NULL DEFAULT 0, next_retry_at text, duration_ms bigint, token_count bigint, cost_microunits bigint, created_at text NOT NULL, configuration_snapshot_json text, route_snapshot_json text, configuration_fingerprint text, UNIQUE (work_item_id, attempt_no, event_type));
@@ -3178,6 +3271,10 @@ mod tests {
             INSERT INTO public.content_identity_upgrade_control(id, status, phase) VALUES (1, 'completed', 'complete');
             CREATE TABLE public.admin_runtime_settings(id integer PRIMARY KEY, llm_models_json text NOT NULL);
             INSERT INTO public.admin_runtime_settings(id, llm_models_json) VALUES (1, '["m1"]');
+            -- The claim gate asks whether a model still has a free slot, and the
+            -- worker opens a session before it calls a provider.
+            ALTER TABLE public.admin_runtime_settings ADD COLUMN llm_max_concurrency integer NOT NULL DEFAULT 1;
+            CREATE TABLE public.llm_sessions(id text PRIMARY KEY, model text NOT NULL, status text NOT NULL, task_id text, work_item_id text, attempt_no bigint, created_at timestamptz NOT NULL, started_at timestamptz, finished_at timestamptz, updated_at timestamptz NOT NULL);
             CREATE TABLE public.llm_model_health(model text PRIMARY KEY, relevant_failure_count integer NOT NULL DEFAULT 0, window_started_at timestamptz, cooldown_until timestamptz, last_failure_class text, last_failure_at timestamptz, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL);
             CREATE TABLE public.content_attempt_provider_admissions(id text PRIMARY KEY, attempt_event_id text NOT NULL, work_item_id text NOT NULL, attempt_no bigint NOT NULL, call_ordinal bigint NOT NULL, relation_role text NOT NULL, source_hash text NOT NULL, source_revision_json text NOT NULL DEFAULT '{}', admitted_at text NOT NULL, UNIQUE (attempt_event_id, call_ordinal));
             CREATE TABLE public.content_attempt_llm_calls(id text PRIMARY KEY, attempt_event_id text NOT NULL, provider_call_id text NOT NULL, model text NOT NULL, status text NOT NULL, duration_ms bigint, input_tokens bigint, output_tokens bigint, cost_microunits bigint, error_code text, error_summary text, created_at text NOT NULL, UNIQUE (attempt_event_id, provider_call_id));

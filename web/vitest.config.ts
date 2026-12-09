@@ -32,6 +32,7 @@ export default defineConfig((env) =>
 									"version-update-notice",
 									"repo-refresh-deferred",
 									"plan-task-column",
+									"job-queue-overview",
 								],
 								exclude: [],
 								skip: [],

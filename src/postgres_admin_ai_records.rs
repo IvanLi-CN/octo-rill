@@ -1796,7 +1796,7 @@ async fn load_activity_rows(
 fn composite_activity_status(polish: &str) -> &'static str {
     if matches!(polish, "failed" | "deferred_provider" | "blocked_config") {
         "exception"
-    } else if matches!(polish, "queued" | "running") {
+    } else if matches!(polish, "queued" | "awaiting_session" | "running") {
         "processing"
     } else if matches!(polish, "succeeded" | "not_applicable") {
         "completed"
