@@ -10,9 +10,30 @@ use chrono::{Duration, Timelike, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, QueryBuilder, Row};
+use std::sync::LazyLock;
 use tower_sessions::Session;
 
 const CALL_FIELDS: &str = "id,status,source,model,requested_by,parent_task_id,parent_task_type,max_tokens,attempt_count,scheduler_wait_ms,first_token_wait_ms,duration_ms,input_tokens,output_tokens,finish_reason,provider_request_id,provider_http_status,cached_input_tokens,total_tokens,failure_class,final_model,fallback_count,retry_scheduled_at,recovery_attempt_count,created_at,started_at,finished_at,updated_at";
+
+/// JSON projection for the list endpoint.
+///
+/// `to_jsonb(l)` reads every column, including the TOASTed prompt/response
+/// payloads that the admin list does not return. Build the object from the
+/// exposed fields instead so the list only touches its narrow columns.
+static CALL_FIELDS_JSON: LazyLock<String> = LazyLock::new(|| {
+    let mut sql = String::from("jsonb_build_object(");
+    for (index, field) in CALL_FIELDS.split(',').enumerate() {
+        if index > 0 {
+            sql.push(',');
+        }
+        sql.push('\'');
+        sql.push_str(field);
+        sql.push_str("',");
+        sql.push_str(field);
+    }
+    sql.push(')');
+    sql
+});
 
 fn failure(error: sqlx::Error, operation: &str) -> Response {
     tracing::warn!(%error, operation, "PostgreSQL LLM administration read failed");
@@ -135,23 +156,24 @@ pub(super) async fn calls(
             .build_query_scalar::<i64>()
             .fetch_one(&state.runtime.pool)
             .await?;
-        let mut rows = QueryBuilder::<Postgres>::new("SELECT to_jsonb(l) FROM public.llm_calls l");
+        let mut rows = QueryBuilder::<Postgres>::new("SELECT ");
+        rows.push(CALL_FIELDS_JSON.as_str())
+            .push(" FROM public.llm_calls l");
         filters(&mut rows, &query);
         rows.push(" ORDER BY ");
         if query.sort.as_deref() == Some("status_grouped") {
             rows.push("CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END,");
         }
-        rows.push("created_at::timestamptz DESC,created_at DESC,id DESC LIMIT ")
+        // `created_at` is canonical UTC RFC3339 text (migration 0031), so its
+        // text order is instant order and the btree indexes can serve it.
+        rows.push("created_at DESC,id DESC LIMIT ")
             .push_bind(size)
             .push(" OFFSET ")
             .push_bind(page.saturating_sub(1).saturating_mul(size));
         let items = rows
             .build_query_scalar::<Value>()
             .fetch_all(&state.runtime.pool)
-            .await?
-            .into_iter()
-            .map(|row| project(row, CALL_FIELDS))
-            .collect::<Vec<_>>();
+            .await?;
         Ok::<_, sqlx::Error>(json!({"items":items,"page":page,"page_size":size,"total":total}))
     }
     .await;
@@ -313,7 +335,22 @@ pub(super) async fn status(State(state): State<PostgresServerState>, session: Se
 
 #[cfg(test)]
 mod tests {
-    use super::free_session_slots;
+    use super::{CALL_FIELDS, CALL_FIELDS_JSON, free_session_slots};
+
+    #[test]
+    fn call_fields_json_projects_only_exposed_fields() {
+        let sql = CALL_FIELDS_JSON.as_str();
+        for field in CALL_FIELDS.split(',') {
+            assert!(
+                sql.contains(&format!("'{field}',{field}")),
+                "missing {field}"
+            );
+        }
+        assert!(!sql.contains("prompt_text"));
+        assert!(!sql.contains("response_text"));
+        assert!(!sql.contains("input_messages_json"));
+        assert!(!sql.contains("output_messages_json"));
+    }
 
     #[test]
     fn free_slots_sum_every_configured_model() {
