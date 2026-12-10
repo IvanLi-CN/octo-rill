@@ -694,6 +694,21 @@ pub async fn serve_postgres(config: AppConfig) -> Result<()> {
         .context("read PostgreSQL service listener address")?;
     info!(%addr, owner_id = %owner_id, "PostgreSQL service boundary listening");
 
+    // Production runs on Debian glibc. Content bursts can leave the main
+    // arena's high-water mark resident even with MALLOC_ARENA_MAX=2; return
+    // free pages to the OS on a slow cadence.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        let _malloc_trim = tokio::spawn(async move {
+            let mut ticker = interval(Duration::from_secs(60));
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let _ = tokio::task::spawn_blocking(|| unsafe { libc::malloc_trim(0) }).await;
+            }
+        });
+    }
+
     let heartbeat_pool = runtime.pool.clone();
     let heartbeat_owner = owner_id.clone();
     let heartbeat = tokio::spawn(async move {
