@@ -50,7 +50,8 @@ type ApiOptions = {
 		| "ready"
 		| "missing"
 		| "error"
-		| "insufficient";
+		| "insufficient"
+		| "incompatible";
 };
 
 type MockApiTracker = {
@@ -272,7 +273,7 @@ function makeFeedSmartPayload(
 
 function makeReleaseDetailSmartPayload(
 	cfg: ApiOptions,
-	status: "ready" | "missing" | "error" | "insufficient",
+	status: "ready" | "missing" | "error" | "insufficient" | "incompatible",
 ) {
 	if (status === "ready") {
 		return {
@@ -715,7 +716,7 @@ test("detail dialog defaults to smart when smart content is ready", async ({
 	).toBeVisible();
 });
 
-test("detail smart loading keeps original content visible", async ({
+test("detail smart loading replaces content with the polish placeholder", async ({
 	page,
 }) => {
 	const smartResolveGate = createPendingGate();
@@ -729,15 +730,73 @@ test("detail smart loading keeps original content visible", async ({
 	await expect(
 		dialog.getByRole("tab", { name: "润色中…", selected: true }),
 	).toBeVisible();
+	await expect(dialog.locator("[data-polish-pending]")).toBeVisible();
+	await expect(
+		dialog.getByText("正在重新润色，请稍候。", { exact: true }),
+	).toBeVisible();
+	// The original release notes must not stand in for the polish result.
+	await expect(dialog.getByText("fix A", { exact: true })).toHaveCount(0);
 	await expect(
 		dialog.getByRole("heading", { name: "Release 123" }),
-	).toBeVisible();
-	await expect(dialog.getByText("fix A", { exact: true })).toBeVisible();
+	).toHaveCount(0);
 	smartResolveGate.release();
 	await expect(dialog.getByRole("heading", { name: "润色 123" })).toBeVisible();
 	await expect(
 		dialog.getByText("润色 release 123 的主要版本变化。", { exact: true }),
 	).toBeVisible();
+});
+
+test("detail retry swaps the error panel for the polish placeholder", async ({
+	page,
+}) => {
+	const smartResolveGate = createPendingGate();
+	await installApiMocks(page, {
+		releaseDetailSmartInitialStatus: "error",
+		smartResolveGate: smartResolveGate.wait,
+	});
+
+	await page.goto("/?tab=briefs&release=123");
+	const dialog = page.getByRole("dialog", { name: "Release 详情" });
+	await expect(dialog.getByRole("alert")).toBeVisible();
+	await dialog.getByRole("button", { name: "重试润色" }).click();
+
+	// While the retry is in flight the error surface must be gone, and the
+	// original notes must not stand in for the pending polish result.
+	await expect(dialog.locator("[data-polish-pending]")).toBeVisible();
+	await expect(
+		dialog.getByText("正在重新润色，请稍候。", { exact: true }),
+	).toBeVisible();
+	await expect(dialog.getByRole("alert")).toHaveCount(0);
+	await expect(dialog.getByRole("button", { name: "重试润色" })).toHaveCount(0);
+	await expect(dialog.getByText("fix A", { exact: true })).toHaveCount(0);
+
+	// The original lane stays readable while the polish request is in flight.
+	await dialog.getByRole("tab", { name: "原文" }).click();
+	await expect(
+		dialog.getByRole("heading", { name: "Release 123" }),
+	).toBeVisible();
+	await expect(dialog.locator("[data-polish-pending]")).toHaveCount(0);
+
+	await dialog.getByRole("tab", { name: "润色" }).click();
+	smartResolveGate.release();
+	await expect(dialog.getByRole("heading", { name: "润色 123" })).toBeVisible();
+});
+
+test("detail keeps the format-incompatible panel inside the polish lane", async ({
+	page,
+}) => {
+	await installApiMocks(page, {
+		releaseDetailSmartInitialStatus: "incompatible",
+	});
+
+	await page.goto("/?tab=briefs&release=123");
+	const dialog = page.getByRole("dialog", { name: "Release 详情" });
+	await expect(
+		dialog.getByText("润色结果格式不兼容", { exact: true }),
+	).toBeVisible();
+	// The original notes must never stand in for an unparseable polish result.
+	await expect(dialog.getByText("fix A", { exact: true })).toHaveCount(0);
+	await expect(dialog.getByRole("button", { name: "重试润色" })).toBeVisible();
 });
 
 test("shared markdown compacts raw GitHub links and keeps long links wrapped", async ({
@@ -1421,6 +1480,7 @@ test("feed auto retry falls back to the existing error panel after one failed au
 	page,
 }) => {
 	const releaseId = makeReleaseFeedId(0);
+	const smartResolveGate = createPendingGate();
 	await installApiMocks(page, {
 		withReleaseFeed: true,
 		releaseFeedCount: 1,
@@ -1442,13 +1502,34 @@ test("feed auto retry falls back to the existing error panel after one failed au
 				error_detail: "AI returned 403 Forbidden: Chat upstream returned 403",
 			},
 		},
-		smartResolveDelayMs: 1200,
+		smartResolveGate: smartResolveGate.wait,
 	});
 
 	await page.goto("/?tab=releases");
-	await expect(page.getByText("润色结果准备中", { exact: true })).toBeVisible();
-	await expect(page.getByText("润色失败", { exact: true })).toBeVisible();
-	await expect(page.getByRole("button", { name: "重试润色" })).toBeVisible();
+	await expect(page.getByRole("tab", { name: "发布" })).toHaveAttribute(
+		"aria-selected",
+		"true",
+		{ timeout: 15_000 },
+	);
+	const card = page.locator(`[data-feed-item-key="release:${releaseId}"]`);
+	await expect(card).toBeVisible({ timeout: 15_000 });
+
+	// Hold the single automatic rescue open so the pending panel is observable.
+	await expect(card.locator("[data-polish-pending]")).toBeVisible();
+	await expect(
+		card.getByText("刚发现这条结果还没准备好，正在自动重试，请稍候。", {
+			exact: true,
+		}),
+	).toBeVisible();
+	await expect(card.getByText("润色失败", { exact: true })).toHaveCount(0);
+
+	// Once the rescue fails, it settles back onto the terminal panel.
+	smartResolveGate.release();
+	await expect(card.getByText("润色失败", { exact: true })).toBeVisible({
+		timeout: 15_000,
+	});
+	await expect(card.getByRole("button", { name: "重试润色" })).toBeVisible();
+	await expect(card.locator("[data-polish-pending]")).toHaveCount(0);
 });
 
 test("feed smart trigger failures coalesce and locate the card", async ({

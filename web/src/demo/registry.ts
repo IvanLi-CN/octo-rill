@@ -7,6 +7,7 @@ import type {
 	DemoAppShellState,
 	DemoAdminJobsDataCase,
 	DemoAdminJobsNetworkProfile,
+	DemoPolishRetryCase,
 	DemoLandingAuthAction,
 	DemoLandingBootState,
 	DemoLandingCase,
@@ -194,6 +195,15 @@ export const DEMO_SCENES: DemoScene[] = [
 		path: buildDashboardScopeHref(repoScope),
 		defaultPersona: "member",
 		personas: ["member", "admin", "guest"],
+	},
+	{
+		id: "dashboard-polish-retry",
+		title: "Dashboard · 润色重试",
+		description:
+			"润色失败后点击重试，内容区改为润色占位，直到请求结束都不回退原文。",
+		path: `${buildDashboardScopeHref(repoScope, "releases")}&d_polish=pending-forever`,
+		defaultPersona: "member",
+		personas: ["member", "admin"],
 	},
 	{
 		id: "dashboard-command-search",
@@ -384,6 +394,12 @@ export function normalizePersonaId(
 	return fallback;
 }
 
+export function normalizePolishRetryCase(
+	value: string | null | undefined,
+): DemoPolishRetryCase {
+	return value === "pending-forever" ? "pending-forever" : "off";
+}
+
 export function normalizeNetworkMode(
 	value: string | null | undefined,
 ): DemoNetworkMode {
@@ -525,6 +541,7 @@ export function readDemoShareState(url: URL, basepath: string): DemoShareState {
 			sceneId === "admin-jobs-running"
 				? normalizeAdminJobsNetworkProfile(url.searchParams.get("d_llm_net"))
 				: "normal",
+		polishRetryCase: normalizePolishRetryCase(url.searchParams.get("d_polish")),
 	};
 }
 
@@ -548,6 +565,7 @@ export function buildDefaultDemoShareState(
 		contentNetworkProfile: "normal",
 		llmDataCase: "loaded",
 		llmNetworkProfile: "normal",
+		polishRetryCase: "off",
 	};
 }
 

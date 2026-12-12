@@ -109,6 +109,33 @@ function currentModel() {
 	return model;
 }
 
+/**
+ * Demo-only knob: force the first release onto a retryable polish error whose
+ * resolve request never settles, so the pending placeholder stays observable.
+ */
+const DEMO_POLISH_RETRY_SMART = {
+	lang: "zh-CN",
+	status: "error",
+	title: null,
+	summary: null,
+	error_code: "upstream_rejected",
+	error_summary: "上游模型拒绝请求",
+	error_detail: "AI returned 403 Forbidden: Chat upstream returned 403",
+	auto_translate: false,
+} as const;
+
+/** Patches the first release in the list and reports whether it did. */
+function patchFirstReleasePolishError<
+	T extends { kind: string; smart?: unknown },
+>(items: T[]): boolean {
+	const index = items.findIndex((item) => item.kind === "release");
+	if (index < 0) {
+		return false;
+	}
+	items[index] = { ...items[index], smart: DEMO_POLISH_RETRY_SMART };
+	return true;
+}
+
 function webhookRepos(settings: WebhookPushSettingsResponse) {
 	return settings.owner_groups.flatMap((group) => group.repos);
 }
@@ -2328,23 +2355,45 @@ export const demoHandlers = [
 		const scopedItems = scopedRepo
 			? model.feed.items.filter((item) => item.repo_full_name === scopedRepo)
 			: model.feed.items;
-		return json({
-			...model.feed,
-			items: scopedItems.filter((item) =>
-				type === "releases"
-					? item.kind === "release"
-					: type === "stars"
-						? item.kind === "repo_star_received"
-						: type === "followers"
-							? item.kind === "follower_received"
-							: true,
-			),
-		});
+		const items = scopedItems.filter((item) =>
+			type === "releases"
+				? item.kind === "release"
+				: type === "stars"
+					? item.kind === "repo_star_received"
+					: type === "followers"
+						? item.kind === "follower_received"
+						: true,
+		);
+		if (currentSnapshot().shareState.polishRetryCase === "pending-forever") {
+			patchFirstReleasePolishError(items);
+		}
+		return json({ ...model.feed, items });
 	}),
 	http.get("/api/dashboard/feed", async ({ request }) => {
 		const network = await applyNetworkProfile(request);
 		if (network) return network;
-		return json(buildDemoReadableFeedResponse(currentModel()));
+		const response = buildDemoReadableFeedResponse(currentModel());
+		if (currentSnapshot().shareState.polishRetryCase === "pending-forever") {
+			let patched = false;
+			for (const section of response.sections) {
+				patched = patchFirstReleasePolishError(section.items ?? []) || patched;
+				patched =
+					patchFirstReleasePolishError(section.supplemental_items ?? []) ||
+					patched;
+				if (patched) break;
+			}
+		}
+		return json(response);
+	}),
+	http.post("/api/translate/results", async ({ request }) => {
+		const network = await applyNetworkProfile(request);
+		if (network) return network;
+		if (currentSnapshot().shareState.polishRetryCase !== "pending-forever") {
+			return json({ items: [] });
+		}
+		// The scene starts on a terminal error, so the only resolve is the manual
+		// retry: hold it open to keep the placeholder observable.
+		await new Promise<never>(() => {});
 	}),
 	http.get("/api/search", async ({ request }) => {
 		const network = await applyNetworkProfile(request);
@@ -2378,6 +2427,9 @@ export const demoHandlers = [
 					},
 					{ status: 404 },
 				);
+			}
+			if (currentSnapshot().shareState.polishRetryCase === "pending-forever") {
+				patchFirstReleasePolishError(items);
 			}
 			return json({ items, next_cursor: null });
 		},
@@ -2690,6 +2742,46 @@ export const demoHandlers = [
 		);
 		return json(buildTaskAcceptedResponse(taskId, "sync.notifications"));
 	}),
+	http.get(
+		"/api/repos/:owner/:repo/releases/tag/:tag/detail",
+		async ({ params, request }) => {
+			const network = await applyNetworkProfile(request);
+			if (network) return network;
+			const model = currentModel();
+			const tag = String(params.tag);
+			const item = model.feed.items.find(
+				(entry) =>
+					entry.kind === "release" &&
+					entry.repo_full_name === `${params.owner}/${params.repo}` &&
+					(entry.html_url ?? "").endsWith(`/releases/tag/${tag}`),
+			) as (FeedItem & { kind: "release" }) | undefined;
+			if (!item) {
+				return json(
+					{ error: { code: "not_found", message: "Release not found." } },
+					{ status: 404 },
+				);
+			}
+			const share = currentSnapshot().shareState;
+			const forced =
+				share.polishRetryCase === "pending-forever"
+					? DEMO_POLISH_RETRY_SMART
+					: null;
+			return json({
+				release_id: item.id,
+				repo_full_name: item.repo_full_name,
+				repo_visual: item.repo_visual,
+				tag_name: tag,
+				previous_tag_name: null,
+				name: item.title ?? null,
+				body: item.body ?? null,
+				html_url: item.html_url,
+				published_at: item.ts ?? null,
+				is_prerelease: 0,
+				is_draft: 0,
+				smart: forced ?? item.smart ?? null,
+			});
+		},
+	),
 	http.get(
 		"/api/repos/:owner/:repo/discussions/:number/detail",
 		async ({ params, request }) => {

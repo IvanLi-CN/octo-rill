@@ -22,8 +22,9 @@ Release 正文价值、变更依据、来源链接与机器材料边界由 [Rele
 - 润色工作流遵循：`正文有价值 -> 直接生成`，`正文无价值 -> 分析适合的 compare diff`，`仍无有效变更信息 -> 保留最简发布记录`。
 - 新增独立的 `release_smart` 调度/缓存语义，与现有 release 翻译缓存隔离。
 - 卡片内 lane selector 改为 icon-only，但保留 tooltip 与可访问标签。
-- 当 `翻译` / `润色` 正在生成时，卡片正文继续显示原文；加载反馈仅通过对应 option 的呼吸态表达，不再把正文区替换成空白加载面板。
-- Release detail 弹窗补齐 `原文 / 翻译 / 润色` 三态阅读模式，打开时默认选中 `润色`，并复用 `release_smart/feed_card` 缓存与请求链路。
+- 当 `翻译` / `润色` 正在生成且尚未进入错误态时，卡片正文继续显示原文；加载反馈仅通过对应 option 的呼吸态表达，不再把正文区替换成空白加载面板。
+- 错误态表面的出现与消失按表面各自规定：详情与公告详情在重试或自动补救发起时必须换成**润色占位**；feed 卡片手动 `重试润色` 保留错误块与 spinning 按钮，自动补救期间换成**润色占位**。
+- Release detail 弹窗补齐 `原文 / 润色` 二态阅读模式，打开时默认选中 `润色`，并复用 `release_smart/feed_card` 缓存与请求链路。
 - 为 UI 改动保留稳定的 Storybook 场景、视觉证据和回归测试。
 
 ### Non-goals
@@ -43,7 +44,7 @@ Release 正文价值、变更依据、来源链接与机器材料边界由 [Rele
 - compare diff 的按需精简 payload builder。
 - 翻译 / 润色 lane 的原文回退展示与 option 呼吸态。
 - 无正文的最简发布记录样式。
-- Release detail 弹窗的三态 segmented control、默认 `润色` 状态、smart 缺失按需生成与原文 fallback。
+- Release detail 弹窗的 `原文 / 润色` 二态 segmented control、默认 `润色` 状态、smart 缺失按需生成与润色占位 / 原文状态行。
 - 本地 SQLite 运行时稳定性修复，避免 smart/translation 后台任务把桌面预览拖进 `database is locked` 自锁状态。
 - Storybook 状态覆盖、Playwright 回归、spec visual evidence。
 
@@ -145,11 +146,14 @@ Release 正文价值、变更依据、来源链接与机器材料边界由 [Rele
 - queued batch recovery 只能接手**已经陈旧的遗留 batch**；刚创建、尚未进入执行阶段的 fresh batch 不能被第二个 scheduler tick 抢占重放。
 - 本地 SQLite 运行时必须允许 feed 首屏查询、心跳与可见区润色预加载并存；不能因为连接池过小而让润色预加载长时间饥饿，看起来像“没有自动生成”。
 - 翻译 / 润色 tab 缺数据：用户首次切入该 tab 时，`missing` lane 仍允许按需补算；但若 lane 已明确是 `error + auto_translate=false`，tab 切换只能展示当前终态，不能偷偷再发一次无效重试请求。
-- 若 smart lane 处于 `error` 且用户点击 `重试润色`，错误态 action 按钮必须立刻进入 spinning/loading，并在请求完成前保持 disabled，避免重复点击。
+- feed 卡片处于 `error` 且用户点击 `重试润色` 时，错误态 action 按钮必须立刻进入 spinning/loading，并在请求完成前保持 disabled，避免重复点击；详情与公告详情在该时刻已改为**润色占位**，不再保留该按钮。
 - 原文 tab 永远可立即阅读；若正文为空，仅显示无正文提示，不回退其它 lane 内容。
 - 润色 ready 内容必须说明实际变化及必要条件，不得退化为原文直译；可读段落与列表都不应被消费者误判为缺失。
-- Release detail 弹窗打开时默认选中 `润色`；当 smart ready 时显示润色标题和正文，当 smart missing 或可自动重试错误时触发 `/api/translate/results` 按需补算，并在生成期间继续显示原文。
-- Release detail 弹窗仍保留 `原文`、`翻译`、`润色` 三个明确入口；`GitHub` 与 `关闭` 动作保持在弹窗头部右侧，不被阅读模式切换遮挡。
+- Release detail 弹窗打开时默认选中 `润色`；当 smart ready 时显示润色标题和正文，当 smart missing 或可自动重试错误时触发 `/api/translate/results` 按需补算。
+- 详情与公告详情的 `润色` lane 内容区（标题与正文）按以下顺序结算，命中即止：`smartResolving` 为真时整块替换为**润色占位**（即使 read model 已落 `error` 或 `ready`）；本地请求抛错时按 `润色失败` 错误块呈现，不论 read model 当前为何值；`incompatible` 仅详情弹窗显示格式不兼容错误块；read model 为 `error` 且本地未在求值时显示 `润色失败` 错误块与“查看原文”入口；有可读润色内容时显示润色内容；`queued` / `running` / `deferred_provider` / `blocked_config`（本地已结束等待）与 `missing` 显示原文，前者附带排队 / 处理中状态行、后者不附；其余状态（`ready` 但无可读内容、`not_applicable` / `cancelled` / `superseded`）经 `shouldFallbackToOriginal` 回退到 `原文` lane。`smartResolving` 期间、本地请求失败与错误终态都不在润色 lane 内显示原文。
+- `disabled` 禁用润色入口；`insufficient` 与公告详情的 `incompatible` 沿用既有 `shouldFallbackToOriginal` 回退到 `原文` lane，不在润色 lane 内显示原文。
+- 润色占位文案：feed 卡片自动补救沿用“刚发现这条结果还没准备好，正在自动重试，请稍候”；详情与公告详情（自动补救与手动重试）统一为“正在重新润色，请稍候”。feed 卡片手动 `重试润色` 保留错误块与 spinning 按钮，不显示占位文案。
+- Release detail 弹窗仍保留 `原文`、`润色` 两个明确入口；`GitHub` 与 `关闭` 动作保持在弹窗头部右侧，不被阅读模式切换遮挡。
 
 ## 验收标准（Acceptance Criteria）
 
@@ -188,6 +192,22 @@ Release 正文价值、变更依据、来源链接与机器材料边界由 [Rele
 - Given 首屏同时出现多张待整理的 release 卡片
   When 页面完成 feed 请求并自动触发润色预加载
   Then 卡片会先进入呼吸态 / `润色中`，随后持续回填结果；运行时不能长期卡在“还没有润色版本变化摘要”但实际上没有继续生成。
+
+- Given 详情弹窗或公告详情的 `润色` lane 处于 `error`
+  When 用户点击 `重试润色`
+  Then 正文区立即换成润色占位，不显示原文，也不再显示 `润色失败` 错误块；请求结束前占位持续存在。
+
+- Given 详情弹窗或公告详情的润色请求已经发起
+  When 卡片级自动补救在此期间把同一条 lane 推到 `error`
+  Then 正文区仍然保持润色占位，不因服务端错误终态把错误块顶回来。
+
+- Given 详情弹窗或公告详情首次加载即以 `error + auto_translate=false` 返回
+  When 用户打开弹窗
+  Then 内容区显示 `润色失败` 错误块与“查看原文”入口，不在 `润色` lane 显示原文。
+
+- Given 详情弹窗或公告详情首次加载即以可重试 `error` 返回
+  When 自动补救随即发起
+  Then 内容区直接显示**润色占位**，不在错误块与原文之间来回切换。
 
 - Given 用户点击 `翻译` tab 且当前没有翻译结果
   When tab 切换完成
@@ -251,7 +271,7 @@ Release 正文价值、变更依据、来源链接与机器材料边界由 [Rele
 
 - Given Release detail 的 smart 结果缺失
   When 弹窗默认进入 `润色`
-  Then `润色` 选项显示生成中，正文继续展示原始 release notes，直到 smart 结果回填或进入终态。
+  Then `润色` 选项显示生成中，本地求值期间内容区显示润色占位；本地已结束等待时，服务端排队 / 处理中显示原文与状态行，`missing` 只显示原文不附状态行。
 
 ## 非功能性要求 / 质量门槛
 
@@ -335,8 +355,8 @@ None
 
 - source_type: `ui_demo`
   story_id_or_title: `ui_demo: ./demo/focus/repo/octo-demo/release-lab?demo=dashboard-repo-publish SmartUpstreamRetrying`
-  state: `smart-auto-retry-pending`
-  evidence_note: 验证 retryable `润色失败` 在本页自动补救期间改为居中的中性等待面，不再显示红色错误块、详情 disclosure 或手动重试按钮。
+  state: `smart-polish-pending`
+  evidence_note: 验证 retryable `润色失败` 在本页自动补救期间改为居中的润色占位（`润色结果准备中` + “刚发现这条结果还没准备好，正在自动重试，请稍候”），不再显示红色错误块、详情 disclosure 或手动重试按钮。该截图早于占位组件共享化，视觉与语义未变，`state` 标识随之收敛为 `smart-polish-pending`。
 
   ![润色自动补救等待态](./assets/release-smart-auto-retry-pending.png)
 
@@ -357,7 +377,7 @@ None
 - source_type: `ui_demo`
   story_id_or_title: `ui_demo: ./demo/focus/repo/octo-demo/release-lab?demo=dashboard-repo-publish ReleaseDetailSmartLoadingOriginalFallback`
   state: `release-detail-smart-loading-original-fallback`
-  evidence_note: 验证 Release 详情弹窗在 smart 缺失时显示 `润色中…`，正文继续保留原始 release notes。
+  evidence_note: 验证 Release 详情弹窗在服务端已排队 / 处理中、本地未在求值时显示 `润色中…`，正文保留原始 release notes 并附状态行；本地求值（含首次自动补救）期间按行为规格改显示**润色占位**，不再回退原文。
 
   ![Release 详情润色生成中保留原文](./assets/release-detail-smart-loading-original-fallback.png)
 

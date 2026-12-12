@@ -98,6 +98,7 @@ const runtimeState: DemoSnapshot = {
 		publicationState: "unpublished",
 		landingCase: "default",
 		landingAuthAction: "idle",
+		polishRetryCase: "off",
 		landingPasskeySupport: "supported",
 		landingBootState: "ready",
 		appShellState: "steady",

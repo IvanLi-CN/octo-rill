@@ -21,6 +21,10 @@ import {
 	DialogTitle,
 } from "@/components/ui/dialog";
 import type { DashboardReleaseTarget } from "@/dashboard/routeState";
+import {
+	POLISH_PENDING_MANUAL_DESCRIPTION,
+	PolishPendingPanel,
+} from "@/feed/PolishPendingPanel";
 import { formatIsoShortLocal } from "@/lib/datetime";
 import {
 	describeUnknownError,
@@ -670,7 +674,11 @@ export function ReleaseDetailCard(props: {
 							正在加载 release 详情…
 						</p>
 					) : activeDetail ? (
-						activeSmartError ? (
+						selectedLane === "smart" && smartResolving ? (
+							<PolishPendingPanel
+								description={POLISH_PENDING_MANUAL_DESCRIPTION}
+							/>
+						) : activeSmartError ? (
 							<ErrorStatePanel
 								title="润色失败"
 								summary={activeSmartError.summary}

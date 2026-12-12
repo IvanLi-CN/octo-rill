@@ -33,6 +33,10 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { FEED_LANE_OPTIONS } from "@/feed/laneOptions";
 import {
+	POLISH_PENDING_AUTO_DESCRIPTION,
+	PolishPendingPanel,
+} from "@/feed/PolishPendingPanel";
+import {
 	buildDashboardDiscussionHref,
 	buildDashboardScopeHref,
 	type DashboardScope,
@@ -173,28 +177,6 @@ function EmptyPanel(props: {
 					{actionLabel}
 				</Button>
 			) : null}
-		</div>
-	);
-}
-
-function AutoRetryPendingPanel(props: {
-	title: string;
-	description: string;
-	lane: "smart";
-}) {
-	const { title, description, lane } = props;
-	return (
-		<div
-			className="flex min-h-[180px] flex-col items-center justify-center rounded-2xl border border-border/55 bg-muted/20 px-6 py-10 text-center"
-			data-feed-auto-retry-pending={lane}
-		>
-			<div className="mb-4 flex size-11 items-center justify-center rounded-full border border-border/60 bg-background/85 shadow-sm">
-				<RefreshCcw className="size-4 animate-spin text-foreground/70" />
-			</div>
-			<p className="text-sm font-medium text-foreground">{title}</p>
-			<p className="mt-2 max-w-[24rem] text-sm leading-6 text-muted-foreground">
-				{description}
-			</p>
 		</div>
 	);
 }
@@ -381,11 +363,7 @@ function SmartLane(props: {
 	if (item.smart?.status === "error") {
 		if (isAutoRetrying) {
 			return (
-				<AutoRetryPendingPanel
-					title="润色结果准备中"
-					description="刚发现这条结果还没准备好，正在自动重试，请稍候。"
-					lane="smart"
-				/>
+				<PolishPendingPanel description={POLISH_PENDING_AUTO_DESCRIPTION} />
 			);
 		}
 		return (

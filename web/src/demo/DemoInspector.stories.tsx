@@ -30,6 +30,7 @@ const baseSnapshot = {
 		contentNetworkProfile: "normal" as const,
 		llmDataCase: "loaded" as const,
 		llmNetworkProfile: "normal" as const,
+		polishRetryCase: "off" as const,
 	},
 	model: buildDemoModel({
 		sceneId: "dashboard-repo-publish",
