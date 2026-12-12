@@ -53,6 +53,12 @@ const PRUNE_EVERY_TICKS: u32 = 60;
 const HISTORY_24H: &str = "24h";
 const HISTORY_7D: &str = "7d";
 
+/// A week at one sample a minute is 10080 points per consumer group; no chart
+/// can show that and no admin wants to download it. The 7d window is served at
+/// one point per five minutes, which keeps the shape and cuts the payload by
+/// five. The 24h window stays at the sampling cadence.
+const HISTORY_7D_BUCKET_SECONDS: i64 = 300;
+
 /// The sampling instant a row belongs to: the beginning of its minute.
 ///
 /// Two instances sampling the same minute therefore write the same key and
@@ -344,7 +350,7 @@ fn resolve_window(key: Option<&str>) -> Option<HistoryWindow> {
         HISTORY_7D => Some(HistoryWindow {
             key: HISTORY_7D,
             span: chrono::Duration::days(7),
-            bucket_seconds: SAMPLE_INTERVAL.as_secs() as i64,
+            bucket_seconds: HISTORY_7D_BUCKET_SECONDS,
         }),
         // Fail closed on an unknown window: it is a route contract, not a hint.
         _ => None,
@@ -364,18 +370,46 @@ struct QueueHistoryRow {
     oldest_wait_seconds: Option<i64>,
 }
 
+/// Read one window, at the window's own bucket size.
+///
+/// A 1-minute bucket is returned as stored. A coarser bucket collapses the
+/// samples that fall in it, taking the last sample of each: a segment's value
+/// over an interval is its level at the end of it, and the last sample is the
+/// one a reader would have seen. Insufficient readings stay unknown — an
+/// interval with no value is `NULL`, never 0.
 async fn load_history(
     pool: &PgPool,
     since: DateTime<Utc>,
+    bucket_seconds: i64,
 ) -> Result<Vec<QueueHistoryRow>, sqlx::Error> {
+    if bucket_seconds <= SAMPLE_INTERVAL.as_secs() as i64 {
+        return sqlx::query_as::<_, QueueHistoryRow>(
+            "SELECT bucket_start, consumer_group, awaiting_plan, queued, running,
+                    awaiting_session, blocked, failed_24h, oldest_wait_seconds
+             FROM public.queue_depth_samples
+             WHERE bucket_start >= $1
+             ORDER BY bucket_start ASC",
+        )
+        .bind(since)
+        .fetch_all(pool)
+        .await;
+    }
     sqlx::query_as::<_, QueueHistoryRow>(
-        "SELECT bucket_start, consumer_group, awaiting_plan, queued, running,
-                awaiting_session, blocked, failed_24h, oldest_wait_seconds
-         FROM public.queue_depth_samples
-         WHERE bucket_start >= $1
-         ORDER BY bucket_start ASC",
+        "SELECT DISTINCT ON (consumer_group, bucket)
+                bucket AS bucket_start, consumer_group, awaiting_plan, queued,
+                running, awaiting_session, blocked, failed_24h, oldest_wait_seconds
+         FROM (
+             SELECT *,
+                    to_timestamp(
+                        floor(extract(epoch FROM bucket_start) / $2) * $2
+                    ) AT TIME ZONE 'UTC' AS bucket
+             FROM public.queue_depth_samples
+             WHERE bucket_start >= $1
+         ) sampled
+         ORDER BY consumer_group, bucket, bucket_start DESC",
     )
     .bind(since)
+    .bind(bucket_seconds)
     .fetch_all(pool)
     .await
 }
@@ -400,7 +434,13 @@ pub(crate) async fn history(
             .into_response();
     };
     let now = Utc::now();
-    match load_history(&state.runtime.pool, now - window.span).await {
+    match load_history(
+        &state.runtime.pool,
+        now - window.span,
+        window.bucket_seconds,
+    )
+    .await
+    {
         Ok(rows) => Json(json!({
             "window": window.key,
             "bucket_seconds": window.bucket_seconds,
@@ -578,7 +618,17 @@ mod tests {
         let window = resolve_window(Some(HISTORY_7D)).expect("7d window");
         assert_eq!(window.key, HISTORY_7D);
         assert_eq!(window.span, chrono::Duration::days(7));
-        assert_eq!(resolve_window(None).expect("default").key, HISTORY_24H);
+        assert_eq!(
+            window.bucket_seconds, 300,
+            "a week at one sample a minute is 10080 points per group; 7d is served coarser"
+        );
+        let default = resolve_window(None).expect("default");
+        assert_eq!(default.key, HISTORY_24H);
+        assert_eq!(
+            default.bucket_seconds,
+            SAMPLE_INTERVAL.as_secs() as i64,
+            "the 24h window is served at the cadence the runtime writes"
+        );
         assert!(
             resolve_window(Some("30d")).is_none(),
             "unknown windows fail closed"

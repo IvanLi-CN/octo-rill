@@ -1401,7 +1401,7 @@ function latestFinishedAt(llmCalls: AdminLlmCallItem[], status: string) {
  * whole window, so the demo exercises the "not instrumented" path too.
  */
 /** One wave every six hours: the same phase whether the window is 24h or 7d. */
-const WAVE_PERIOD_MS = 6 * 60 * 60 * 1000;
+const WAVE_PERIOD_MS = 12 * 60 * 60 * 1000;
 
 function buildQueueHistory(
 	overview: AdminJobsOverviewResponse,
@@ -2080,7 +2080,9 @@ function buildAdminJobs(): DemoJobsModel {
 		overview,
 		queueHistory: {
 			"24h": buildQueueHistory(overview, "24h", 288, 5),
-			"7d": buildQueueHistory(overview, "7d", 168, 60),
+			// The server serves 7d at five-minute buckets; 12h waves keep their
+			// shape once 2016 points are drawn into a few hundred pixels.
+			"7d": buildQueueHistory(overview, "7d", 2016, 5),
 		},
 		realtimeTasks,
 		scheduledRuns,

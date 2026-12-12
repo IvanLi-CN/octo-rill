@@ -31,7 +31,7 @@ ALTER TABLE public.queue_depth_samples
 ALTER TABLE public.queue_depth_samples
     ADD PRIMARY KEY (bucket_start, consumer_group);
 
--- The history read scans one window newest-first; the retention sweep deletes
--- by `bucket_start` alone, which this index already serves as a prefix.
-CREATE INDEX IF NOT EXISTS idx_queue_depth_samples_pg_bucket_desc
-    ON public.queue_depth_samples (bucket_start DESC, consumer_group);
+-- No extra index: the primary key `(bucket_start, consumer_group)` already
+-- serves the window read (walked either direction), the down-sampled 7d read,
+-- and the `bucket_start < $1` retention delete as a prefix. A second btree on
+-- the same leading column would only cost a write on every upsert.

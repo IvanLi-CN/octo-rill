@@ -853,7 +853,8 @@ async function installAdminJobsMocks(
 			pathname === "/api/admin/jobs/queue-history"
 		) {
 			const window = url.searchParams.get("window") === "7d" ? "7d" : "24h";
-			const bucketSeconds = window === "7d" ? 60 : 60;
+			// The server serves 7d at one point per five minutes.
+			const bucketSeconds = window === "7d" ? 300 : 60;
 			return json(route, {
 				window,
 				bucket_seconds: bucketSeconds,
@@ -2496,9 +2497,15 @@ test("admin queue overview keeps each consumer group in a fixed grid cell", asyn
 	await expect(grid.locator("[data-queue-history-chart='true']")).toHaveCount(
 		3,
 	);
-	// Switching the window re-requests history instead of reusing the 24h series.
-	await page.getByRole("button", { name: "7 天" }).click();
+	// Switching the window re-requests history instead of reusing the 24h series,
+	// and the control reflects the selection it requested.
+	const weekButton = page.getByRole("button", { name: "7 天" });
+	const dayButton = page.getByRole("button", { name: "24 小时" });
+	await expect(dayButton).toHaveAttribute("aria-pressed", "true");
+	await weekButton.click();
 	await expect.poll(() => historyRequests.includes("7d")).toBe(true);
+	await expect(weekButton).toHaveAttribute("aria-pressed", "true");
+	await expect(dayButton).toHaveAttribute("aria-pressed", "false");
 });
 
 test("admin task interval drafts validate only when saved", async ({
