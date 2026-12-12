@@ -1454,6 +1454,7 @@ test("feed auto retry falls back to the existing error panel after one failed au
 	page,
 }) => {
 	const releaseId = makeReleaseFeedId(0);
+	const smartResolveGate = createPendingGate();
 	await installApiMocks(page, {
 		withReleaseFeed: true,
 		releaseFeedCount: 1,
@@ -1475,7 +1476,7 @@ test("feed auto retry falls back to the existing error panel after one failed au
 				error_detail: "AI returned 403 Forbidden: Chat upstream returned 403",
 			},
 		},
-		smartResolveDelayMs: 1200,
+		smartResolveGate: smartResolveGate.wait,
 	});
 
 	await page.goto("/?tab=releases");

@@ -37,6 +37,7 @@ export type DemoSceneId =
 	| "app-boot"
 	| "app-shell"
 	| "dashboard-repo-publish"
+	| "dashboard-polish-retry"
 	| "dashboard-command-search"
 	| "dashboard-command-building"
 	| "dashboard-command-paused"
@@ -192,7 +193,11 @@ export type DemoShareState = {
 	contentNetworkProfile: DemoAdminJobsNetworkProfile;
 	llmDataCase: DemoAdminJobsDataCase;
 	llmNetworkProfile: DemoAdminJobsNetworkProfile;
+	/** Forces the first release onto a retryable polish error whose resolve stays open. */
+	polishRetryCase: DemoPolishRetryCase;
 };
+
+export type DemoPolishRetryCase = "off" | "pending-forever";
 
 export type DemoShareStatePatch = Partial<DemoShareState>;
 

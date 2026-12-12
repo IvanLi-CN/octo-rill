@@ -2328,23 +2328,34 @@ export const demoHandlers = [
 		const scopedItems = scopedRepo
 			? model.feed.items.filter((item) => item.repo_full_name === scopedRepo)
 			: model.feed.items;
-		return json({
-			...model.feed,
-			items: scopedItems.filter((item) =>
-				type === "releases"
-					? item.kind === "release"
-					: type === "stars"
-						? item.kind === "repo_star_received"
-						: type === "followers"
-							? item.kind === "follower_received"
-							: true,
-			),
-		});
+		const items = scopedItems.filter((item) =>
+			type === "releases"
+				? item.kind === "release"
+				: type === "stars"
+					? item.kind === "repo_star_received"
+					: type === "followers"
+						? item.kind === "follower_received"
+						: true,
+		);
+		if (currentSnapshot().shareState.polishRetryCase === "pending-forever") {
+			patchFirstReleasePolishError(items);
+		}
+		return json({ ...model.feed, items });
 	}),
 	http.get("/api/dashboard/feed", async ({ request }) => {
 		const network = await applyNetworkProfile(request);
 		if (network) return network;
-		return json(buildDemoReadableFeedResponse(currentModel()));
+		const response = buildDemoReadableFeedResponse(currentModel());
+		if (currentSnapshot().shareState.polishRetryCase === "pending-forever") {
+			let patched = false;
+			for (const section of response.sections) {
+				patched =
+					patchFirstReleasePolishError(section.supplemental_items ?? []) ||
+					patched;
+				if (patched) break;
+			}
+		}
+		return json(response);
 	}),
 	http.get("/api/search", async ({ request }) => {
 		const network = await applyNetworkProfile(request);
@@ -2378,6 +2389,9 @@ export const demoHandlers = [
 					},
 					{ status: 404 },
 				);
+			}
+			if (currentSnapshot().shareState.polishRetryCase === "pending-forever") {
+				patchFirstReleasePolishError(items);
 			}
 			return json({ items, next_cursor: null });
 		},
@@ -2690,6 +2704,44 @@ export const demoHandlers = [
 		);
 		return json(buildTaskAcceptedResponse(taskId, "sync.notifications"));
 	}),
+	http.get(
+		"/api/repos/:owner/:repo/releases/tag/:tag/detail",
+		async ({ params, request }) => {
+			const network = await applyNetworkProfile(request);
+			if (network) return network;
+			const model = currentModel();
+			const item = model.feed.items.find(
+				(entry) =>
+					entry.kind === "release" &&
+					entry.repo_full_name === `${params.owner}/${params.repo}`,
+			) as (FeedItem & { kind: "release" }) | undefined;
+			if (!item) {
+				return json(
+					{ error: { code: "not_found", message: "Release not found." } },
+					{ status: 404 },
+				);
+			}
+			const share = currentSnapshot().shareState;
+			const forced =
+				share.polishRetryCase === "pending-forever"
+					? DEMO_POLISH_RETRY_SMART
+					: null;
+			return json({
+				release_id: item.id,
+				repo_full_name: item.repo_full_name,
+				repo_visual: item.repo_visual,
+				tag_name: String(params.tag),
+				previous_tag_name: null,
+				name: item.title ?? null,
+				body: item.body ?? null,
+				html_url: item.html_url,
+				published_at: item.ts ?? null,
+				is_prerelease: 0,
+				is_draft: 0,
+				smart: forced ?? item.smart ?? null,
+			});
+		},
+	),
 	http.get(
 		"/api/repos/:owner/:repo/discussions/:number/detail",
 		async ({ params, request }) => {
