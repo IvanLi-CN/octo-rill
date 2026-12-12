@@ -1,6 +1,6 @@
 # 管理员任务中心的队列深度历史
 
-本主题给任务中心顶部的队列深度补上时间维度：按消费组与队列来源每分钟记录一次队列采样，并把顶部视图改成固定的六格网格，每格保留当前分段条并新增历史填充折线。上游决定见 [ADR 0032](../../adr/0032-admin-job-queue-depth-history.md)。
+本主题给任务中心顶部的队列深度补上时间维度：按消费组与队列来源每分钟记录一次队列采样，并把顶部视图改成固定的六格网格，每格保留当前五段数字与图例，并新增历史填充折线。上游决定见 [ADR 0032](../../adr/0032-admin-job-queue-depth-history.md)。
 
 本主题不修改 [admin-job-consumer-groups](../admin-job-consumer-groups/SPEC.md) 定义的消费组、队列来源与 `GET /api/admin/jobs/overview` 契约；它只新增采样存储、历史读取接口与顶部呈现。
 
@@ -37,7 +37,7 @@
 
 - 迁移：`migrations_pg/0034_queue_depth_samples.sql`。
 - 后端：`src/postgres_queue_history.rs`（采样、保留期清理、历史读取）、`src/postgres_admin_jobs.rs`（队列视图字段对同 crate 可见）、`src/admin_job_groups.rs`（新增合计行声明）、`src/postgres_server.rs`（路由与采样循环装配）。
-- 前端：`web/src/admin/queueDepthModel.ts`（分段与折叠口径）、`web/src/admin/JobQueueOverview.tsx`（六格网格与折线）、`web/src/admin/JobManagement.tsx`（历史请求与窗口状态）、`web/src/api.ts`。
+- 前端：`web/src/admin/queueDepthModel.ts`（分段与折叠口径）、`web/src/admin/JobQueueOverview.tsx`（六格网格、共享游标与折线）、`web/src/admin/JobManagement.tsx`（历史请求与窗口状态）、`web/src/api.ts`。
 - 演示与证据：demo fixtures/transport、Storybook story、Playwright 用例。
 
 ### Out of scope
@@ -56,8 +56,10 @@
 - REQ-QH-005：采样与清理失败只记录日志并继续，不得影响任务领取、执行或 `overview` 的响应。
 - REQ-QH-006：`GET /api/admin/jobs/queue-history` 只接受 `window=24h|7d`，其他取值按未知窗口失败关闭（400），不得静默退回默认窗口。
 - REQ-QH-007：合计行是服务端写入的采样，而不是客户端对消费组求和；任一组 `failed_24h` 未知时合计的该字段为 `null`。
-- REQ-QH-008：任务中心顶部必须以固定网格呈现：第一格为合计，其余按 `admin_job_groups.rs` 的消费组声明顺序；每个格子保留当前五段数字与分段条。
+- REQ-QH-008：任务中心顶部必须以固定网格呈现：第一格为合计，其余按 `admin_job_groups.rs` 的消费组声明顺序；每个格子保留当前五段数字与图例；图例数字即分段的下钻入口。
 - REQ-QH-009：界面上必须同时呈现即时分段与历史曲线，并说明两者不同源、最多相差一个采样间隔。
+- REQ-QH-011：同一面板内的所有历史曲线必须共用一条纵向游标；光标位置按各图自身的采样点解析，不得用跨组的扁平索引定位。
+- REQ-QH-012：任一消费组不可读时，合计行的工作分段记为未知；一组都不可读时该时间片不写入任何行。
 - REQ-QH-010：切换 24 小时 / 7 天窗口只重新请求历史，不重新请求即时队列深度。
 
 ### SHOULD
@@ -104,7 +106,7 @@
 ## 观测呈现
 
 - 网格在中等及以上宽度为三列两行；窄屏单列，顺序不变（合计在最前）。
-- 每格自上而下：标题与徽标、即时五段数字、当前分段条、历史填充折线（每段一条，不堆叠）、来源明细（折叠）。
+- 每格自上而下：标题与徽标、即时五段数字与图例、历史填充折线（每段一条，不堆叠）。比例条已移除：历史图承担比例，图例承担数字与下钻。来源明细不在格内，见详情页。
 - 分段颜色与任务中心既有状态色一致；历史曲线使用同一颜色族。
 
 ## 验收

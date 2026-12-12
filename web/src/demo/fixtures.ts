@@ -1400,6 +1400,9 @@ function latestFinishedAt(llmCalls: AdminLlmCallItem[], status: string) {
  * the server stores. Groups whose segments are `null` keep them `null` for the
  * whole window, so the demo exercises the "not instrumented" path too.
  */
+/** One wave every six hours: the same phase whether the window is 24h or 7d. */
+const WAVE_PERIOD_MS = 6 * 60 * 60 * 1000;
+
 function buildQueueHistory(
 	overview: AdminJobsOverviewResponse,
 	window: "24h" | "7d",
@@ -1447,10 +1450,10 @@ function buildQueueHistory(
 					null,
 				),
 			};
-			// A slow trend, not per-sample noise: 288 points squeezed into a few
-			// hundred pixels would otherwise alias into a sawtooth.
+			// A slow trend, not per-sample noise; the phase follows absolute time
+			// so the 24h and 7d views agree about the same instant.
 			const wave = Math.sin(
-				(index / Math.max(1, points - 1)) * Math.PI * 3 +
+				((end.getTime() - Date.parse(bucket)) / WAVE_PERIOD_MS) * Math.PI * 2 +
 					queue.key.length * 0.7,
 			);
 			const queued = Math.max(
@@ -1468,7 +1471,8 @@ function buildQueueHistory(
 			totalAwaitingUntil =
 				live.awaiting_session === null
 					? totalAwaitingUntil
-					: (totalAwaitingUntil ?? 0) + live.awaiting_session;
+					: (totalAwaitingUntil ?? 0) +
+						Math.max(0, Math.round(live.awaiting_session + wave));
 			totalBlocked =
 				live.blocked === null
 					? totalBlocked
@@ -1482,7 +1486,10 @@ function buildQueueHistory(
 						: Math.max(0, Math.round(live.awaiting_plan + wave * 4)),
 				queued,
 				running,
-				awaiting_session: live.awaiting_session,
+				awaiting_session:
+					live.awaiting_session === null
+						? null
+						: Math.max(0, Math.round(live.awaiting_session + wave)),
 				blocked: live.blocked,
 				failed_24h: queue.failed_24h,
 				oldest_wait_seconds: queue.oldest_wait_seconds,

@@ -1,5 +1,5 @@
 import { RefreshCw } from "lucide-react";
-import { type ReactNode, useMemo, useState } from "react";
+import { type ReactNode, useState } from "react";
 import {
 	Area,
 	AreaChart,
@@ -20,11 +20,9 @@ import {
 	foldQueue,
 	type FoldedQueue,
 	formatWait,
-	nearestSampleIndex,
 	QUEUE_SEGMENTS,
 	QUEUE_TOTAL_KEY,
 	type QueueHistoryWindow,
-	sampleTimestamps,
 	type QueueSegmentState,
 	type SegmentSpec,
 } from "@/admin/queueDepthModel";
@@ -117,23 +115,29 @@ const QUEUE_HISTORY_SYNC_ID = "queue-history";
 
 export function HistoryChart({
 	samples,
-	timestamps,
 	emptyLabel,
 	cursor,
 	onCursorChange,
 	children,
 }: {
 	samples: AdminJobsQueueHistorySample[];
-	timestamps: number[];
 	emptyLabel: string;
 	cursor: HistoryCursor;
 	onCursorChange: (cursor: HistoryCursor) => void;
 	children?: ReactNode;
 }) {
 	const { points, segments } = buildHistoryPoints(samples);
-	const cursorIndex = cursor ? nearestSampleIndex(timestamps, cursor.at) : null;
-	const cursorX =
-		cursorIndex === null || cursorIndex < 0 ? null : points[cursorIndex]?.at;
+	// Resolve the cursor against this chart's own points. `history` holds every
+	// group's rows, so an index into it would address the wrong bucket here.
+	const cursorX = cursor
+		? points.reduce(
+				(best, point) =>
+					Math.abs(point.at - cursor.at) < Math.abs(best - cursor.at)
+						? point.at
+						: best,
+				points[0]?.at ?? cursor.at,
+			)
+		: null;
 	const readCursor = (state: { activeLabel?: string | number } | undefined) => {
 		if (state?.activeLabel === undefined) {
 			onCursorChange(null);
@@ -315,7 +319,6 @@ export function JobQueueOverview({
 	onDrilldown: (groupKey: string, state: QueueSegmentState) => void;
 }) {
 	const [cursor, setCursor] = useState<HistoryCursor>(null);
-	const timestamps = useMemo(() => sampleTimestamps(history ?? []), [history]);
 	const rows = (queues ?? []).map((queue) => ({
 		queue,
 		folded: foldQueue(queue),
@@ -468,7 +471,6 @@ export function JobQueueOverview({
 							/>
 							<HistoryChart
 								samples={samplesFor(QUEUE_TOTAL_KEY)}
-								timestamps={timestamps}
 								emptyLabel={emptyLabel}
 								cursor={cursor}
 								onCursorChange={setCursor}
@@ -502,7 +504,6 @@ export function JobQueueOverview({
 								/>
 								<HistoryChart
 									samples={samplesFor(queue.key)}
-									timestamps={timestamps}
 									emptyLabel={emptyLabel}
 									cursor={cursor}
 									onCursorChange={setCursor}

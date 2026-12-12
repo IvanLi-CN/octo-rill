@@ -24,6 +24,8 @@ type MockFailureRule = MockRequestRule & {
 };
 
 const CURRENT_USER_ID = "2f4k7m9p3x6c8v2a";
+/** Anchor for fixtures the queue detail page must see inside its 24h bound. */
+const RECENT_TASK_AT = new Date(Date.now() - 60 * 60 * 1000).toISOString();
 const RECENT_EVENT_USER_ID = "4h6p9s3t5z8e2x4c";
 const LONG_ADMIN_LOGIN = "storybook-admin-with-a-very-long-login-name";
 
@@ -259,10 +261,12 @@ async function installAdminJobsMocks(
 			parent_task_id: null,
 			cancel_requested: false,
 			error_message: null,
-			created_at: "2026-02-26T03:10:00Z",
+			// Inside the queue detail page's 24h bound, so that page's task
+			// table is exercised instead of only its empty state.
+			created_at: RECENT_TASK_AT,
 			started_at: null,
 			finished_at: null,
-			updated_at: "2026-02-26T03:10:00Z",
+			updated_at: RECENT_TASK_AT,
 		},
 	];
 
@@ -2396,7 +2400,8 @@ test("hovering any queue history chart drives one cursor across every chart", as
 }) => {
 	await installAdminJobsMocks(page, { emitStreamEvents: false });
 	await page.goto("/admin/jobs", { waitUntil: "domcontentloaded" });
-	const surfaces = page.locator("[data-queue-history-chart] .recharts-surface");
+	const charts = page.locator("[data-queue-history-chart]");
+	const surfaces = charts.locator(".recharts-surface");
 	await expect
 		.poll(() => surfaces.count(), { timeout: 15_000 })
 		.toBeGreaterThan(1);
@@ -2407,17 +2412,23 @@ test("hovering any queue history chart drives one cursor across every chart", as
 
 	const label = page.locator("[data-queue-cursor-label]");
 	await expect(label).toBeVisible();
-	// The hovered instant is painted by every chart, not only the hovered one.
-	const shownTooltips = page.locator(
-		".recharts-tooltip-wrapper[style*='visibility: visible']",
+	// Every chart paints the same instant, and carries the same tooltip label.
+	// Asserting the labels is what separates one shared cursor from six
+	// independent ones that each react to the pointer.
+	const tooltipLabels = page.locator(
+		".recharts-tooltip-wrapper[style*='visibility: visible'] .recharts-tooltip-label",
 	);
 	await expect
-		.poll(() => shownTooltips.count(), { timeout: 5_000 })
+		.poll(() => tooltipLabels.count(), { timeout: 5_000 })
 		.toBe(chartCount);
+	const distinct = new Set(await tooltipLabels.allInnerTexts());
+	expect(distinct.size).toBe(1);
 
 	await page.mouse.move(2, 2);
 	await expect(label).toHaveCount(0);
-	await expect(shownTooltips).toHaveCount(0);
+	await expect(
+		page.locator(".recharts-tooltip-wrapper[style*='visibility: visible']"),
+	).toHaveCount(0);
 });
 
 test("a queue group opens its own detail page with sources and history", async ({
@@ -2444,8 +2455,10 @@ test("a queue group opens its own detail page with sources and history", async (
 	// the same 24h bound as the counters, so a stale fixture shows the empty
 	// state instead of a table.
 	await expect(detail.getByRole("heading", { name: "任务记录" })).toBeVisible();
+	await expect(detail.getByText("失败原因")).toBeVisible();
+	await expect(detail.getByText("task-polish-")).toBeVisible();
 	await expect(
-		detail.getByText("该消费组近 24 小时没有任务记录。"),
+		detail.getByText(/第 1\/1 页 · 共 1 条（24 小时内）/),
 	).toBeVisible();
 
 	await page.getByRole("button", { name: "返回任务中心" }).click();
