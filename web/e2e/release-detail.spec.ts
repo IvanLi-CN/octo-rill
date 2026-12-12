@@ -1480,9 +1480,30 @@ test("feed auto retry falls back to the existing error panel after one failed au
 	});
 
 	await page.goto("/?tab=releases");
-	await expect(page.getByText("润色结果准备中", { exact: true })).toBeVisible();
-	await expect(page.getByText("润色失败", { exact: true })).toBeVisible();
-	await expect(page.getByRole("button", { name: "重试润色" })).toBeVisible();
+	await expect(page.getByRole("tab", { name: "发布" })).toHaveAttribute(
+		"aria-selected",
+		"true",
+		{ timeout: 15_000 },
+	);
+	const card = page.locator(`[data-feed-item-key="release:${releaseId}"]`);
+	await expect(card).toBeVisible({ timeout: 15_000 });
+
+	// Hold the single automatic rescue open so the pending panel is observable.
+	await expect(card.locator("[data-polish-pending]")).toBeVisible();
+	await expect(
+		card.getByText("刚发现这条结果还没准备好，正在自动重试，请稍候。", {
+			exact: true,
+		}),
+	).toBeVisible();
+	await expect(card.getByText("润色失败", { exact: true })).toHaveCount(0);
+
+	// Once the rescue fails, it settles back onto the terminal panel.
+	smartResolveGate.release();
+	await expect(card.getByText("润色失败", { exact: true })).toBeVisible({
+		timeout: 15_000,
+	});
+	await expect(card.getByRole("button", { name: "重试润色" })).toBeVisible();
+	await expect(card.locator("[data-polish-pending]")).toHaveCount(0);
 });
 
 test("feed smart trigger failures coalesce and locate the card", async ({

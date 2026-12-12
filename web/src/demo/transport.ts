@@ -109,6 +109,33 @@ function currentModel() {
 	return model;
 }
 
+/**
+ * Demo-only knob: force the first release onto a retryable polish error whose
+ * resolve request never settles, so the pending placeholder stays observable.
+ */
+const DEMO_POLISH_RETRY_SMART = {
+	lang: "zh-CN",
+	status: "error",
+	title: null,
+	summary: null,
+	error_code: "upstream_rejected",
+	error_summary: "上游模型拒绝请求",
+	error_detail: "AI returned 403 Forbidden: Chat upstream returned 403",
+	auto_translate: false,
+} as const;
+
+/** Patches the first release in the list and reports whether it did. */
+function patchFirstReleasePolishError<
+	T extends { kind: string; smart?: unknown },
+>(items: T[]): boolean {
+	const index = items.findIndex((item) => item.kind === "release");
+	if (index < 0) {
+		return false;
+	}
+	items[index] = { ...items[index], smart: DEMO_POLISH_RETRY_SMART };
+	return true;
+}
+
 function webhookRepos(settings: WebhookPushSettingsResponse) {
 	return settings.owner_groups.flatMap((group) => group.repos);
 }
@@ -2349,6 +2376,7 @@ export const demoHandlers = [
 		if (currentSnapshot().shareState.polishRetryCase === "pending-forever") {
 			let patched = false;
 			for (const section of response.sections) {
+				patched = patchFirstReleasePolishError(section.items ?? []) || patched;
 				patched =
 					patchFirstReleasePolishError(section.supplemental_items ?? []) ||
 					patched;
@@ -2356,6 +2384,16 @@ export const demoHandlers = [
 			}
 		}
 		return json(response);
+	}),
+	http.post("/api/translate/results", async ({ request }) => {
+		const network = await applyNetworkProfile(request);
+		if (network) return network;
+		if (currentSnapshot().shareState.polishRetryCase !== "pending-forever") {
+			return json({ items: [] });
+		}
+		// The scene starts on a terminal error, so the only resolve is the manual
+		// retry: hold it open to keep the placeholder observable.
+		await new Promise<never>(() => {});
 	}),
 	http.get("/api/search", async ({ request }) => {
 		const network = await applyNetworkProfile(request);
