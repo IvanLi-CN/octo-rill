@@ -50,7 +50,8 @@ type ApiOptions = {
 		| "ready"
 		| "missing"
 		| "error"
-		| "insufficient";
+		| "insufficient"
+		| "incompatible";
 };
 
 type MockApiTracker = {
@@ -272,7 +273,7 @@ function makeFeedSmartPayload(
 
 function makeReleaseDetailSmartPayload(
 	cfg: ApiOptions,
-	status: "ready" | "missing" | "error" | "insufficient",
+	status: "ready" | "missing" | "error" | "insufficient" | "incompatible",
 ) {
 	if (status === "ready") {
 		return {
@@ -769,8 +770,33 @@ test("detail retry swaps the error panel for the polish placeholder", async ({
 	await expect(dialog.getByRole("button", { name: "重试润色" })).toHaveCount(0);
 	await expect(dialog.getByText("fix A", { exact: true })).toHaveCount(0);
 
+	// The original lane stays readable while the polish request is in flight.
+	await dialog.getByRole("tab", { name: "原文" }).click();
+	await expect(
+		dialog.getByRole("heading", { name: "Release 123" }),
+	).toBeVisible();
+	await expect(dialog.locator("[data-polish-pending]")).toHaveCount(0);
+
+	await dialog.getByRole("tab", { name: "润色" }).click();
 	smartResolveGate.release();
 	await expect(dialog.getByRole("heading", { name: "润色 123" })).toBeVisible();
+});
+
+test("detail keeps the format-incompatible panel inside the polish lane", async ({
+	page,
+}) => {
+	await installApiMocks(page, {
+		releaseDetailSmartInitialStatus: "incompatible",
+	});
+
+	await page.goto("/?tab=briefs&release=123");
+	const dialog = page.getByRole("dialog", { name: "Release 详情" });
+	await expect(
+		dialog.getByText("润色结果格式不兼容", { exact: true }),
+	).toBeVisible();
+	// The original notes must never stand in for an unparseable polish result.
+	await expect(dialog.getByText("fix A", { exact: true })).toHaveCount(0);
+	await expect(dialog.getByRole("button", { name: "重试润色" })).toBeVisible();
 });
 
 test("shared markdown compacts raw GitHub links and keeps long links wrapped", async ({

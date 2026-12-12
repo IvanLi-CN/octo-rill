@@ -470,7 +470,7 @@ export function AnnouncementDetailPage(props: {
 				) : loading ? (
 					<p className="text-sm text-muted-foreground">正在加载公告详情…</p>
 				) : detail ? (
-					smartResolving ? (
+					selectedLane === "smart" && smartResolving ? (
 						<PolishPendingPanel
 							description={POLISH_PENDING_MANUAL_DESCRIPTION}
 						/>

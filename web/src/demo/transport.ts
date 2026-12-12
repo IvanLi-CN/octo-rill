@@ -2748,10 +2748,12 @@ export const demoHandlers = [
 			const network = await applyNetworkProfile(request);
 			if (network) return network;
 			const model = currentModel();
+			const tag = String(params.tag);
 			const item = model.feed.items.find(
 				(entry) =>
 					entry.kind === "release" &&
-					entry.repo_full_name === `${params.owner}/${params.repo}`,
+					entry.repo_full_name === `${params.owner}/${params.repo}` &&
+					(entry.html_url ?? "").endsWith(`/releases/tag/${tag}`),
 			) as (FeedItem & { kind: "release" }) | undefined;
 			if (!item) {
 				return json(
@@ -2768,7 +2770,7 @@ export const demoHandlers = [
 				release_id: item.id,
 				repo_full_name: item.repo_full_name,
 				repo_visual: item.repo_visual,
-				tag_name: String(params.tag),
+				tag_name: tag,
 				previous_tag_name: null,
 				name: item.title ?? null,
 				body: item.body ?? null,
