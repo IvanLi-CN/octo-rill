@@ -20,6 +20,10 @@ import { RepoIdentity } from "@/components/repo/RepoIdentity";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import type { DashboardDetailLane } from "@/dashboard/routeState";
+import {
+	POLISH_PENDING_MANUAL_DESCRIPTION,
+	PolishPendingPanel,
+} from "@/feed/PolishPendingPanel";
 import { formatIsoShortLocal } from "@/lib/datetime";
 import {
 	describeUnknownError,
@@ -466,7 +470,11 @@ export function AnnouncementDetailPage(props: {
 				) : loading ? (
 					<p className="text-sm text-muted-foreground">正在加载公告详情…</p>
 				) : detail ? (
-					activeSmartError ? (
+					smartResolving ? (
+						<PolishPendingPanel
+							description={POLISH_PENDING_MANUAL_DESCRIPTION}
+						/>
+					) : activeSmartError ? (
 						<ErrorStatePanel
 							title="润色失败"
 							summary={activeSmartError.summary}

@@ -21,6 +21,10 @@ import {
 	DialogTitle,
 } from "@/components/ui/dialog";
 import type { DashboardReleaseTarget } from "@/dashboard/routeState";
+import {
+	POLISH_PENDING_MANUAL_DESCRIPTION,
+	PolishPendingPanel,
+} from "@/feed/PolishPendingPanel";
 import { formatIsoShortLocal } from "@/lib/datetime";
 import {
 	describeUnknownError,
@@ -670,7 +674,11 @@ export function ReleaseDetailCard(props: {
 							正在加载 release 详情…
 						</p>
 					) : activeDetail ? (
-						activeSmartError ? (
+						smartResolving ? (
+							<PolishPendingPanel
+								description={POLISH_PENDING_MANUAL_DESCRIPTION}
+							/>
+						) : activeSmartError ? (
 							<ErrorStatePanel
 								title="润色失败"
 								summary={activeSmartError.summary}
@@ -740,23 +748,7 @@ export function ReleaseDetailCard(props: {
 									labelClassName="font-mono text-base font-medium tracking-tight text-foreground/80"
 									visualClassName="size-8"
 								/>
-								{selectedLane === "smart" &&
-								activeDetail.smart?.status === "incompatible" ? (
-									<ErrorStatePanel
-										title="润色结果格式不兼容"
-										summary="这条润色结果无法按当前阅读结构解析，请重新生成。"
-										actionLabel="重试润色"
-										onAction={() =>
-											onResolveSmart({
-												selectLane: true,
-												retryOnError: true,
-											})
-										}
-										disabled={smartResolving}
-										loading={smartResolving}
-										size="compact"
-									/>
-								) : display.reading ? (
+								{display.reading ? (
 									<ReleaseReadingPanel reading={display.reading} />
 								) : display.body ? (
 									<div className="bg-muted/10 rounded-lg border p-4">

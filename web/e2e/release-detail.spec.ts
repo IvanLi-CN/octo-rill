@@ -715,7 +715,7 @@ test("detail dialog defaults to smart when smart content is ready", async ({
 	).toBeVisible();
 });
 
-test("detail smart loading keeps original content visible", async ({
+test("detail smart loading replaces content with the polish placeholder", async ({
 	page,
 }) => {
 	const smartResolveGate = createPendingGate();
@@ -729,10 +729,15 @@ test("detail smart loading keeps original content visible", async ({
 	await expect(
 		dialog.getByRole("tab", { name: "润色中…", selected: true }),
 	).toBeVisible();
+	await expect(dialog.locator("[data-polish-pending]")).toBeVisible();
+	await expect(
+		dialog.getByText("正在重新润色，请稍候。", { exact: true }),
+	).toBeVisible();
+	// The original release notes must not stand in for the polish result.
+	await expect(dialog.getByText("fix A", { exact: true })).toHaveCount(0);
 	await expect(
 		dialog.getByRole("heading", { name: "Release 123" }),
-	).toBeVisible();
-	await expect(dialog.getByText("fix A", { exact: true })).toBeVisible();
+	).toHaveCount(0);
 	smartResolveGate.release();
 	await expect(dialog.getByRole("heading", { name: "润色 123" })).toBeVisible();
 	await expect(
