@@ -2,7 +2,7 @@ import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, fn, userEvent, within } from "storybook/test";
 
 import { JobQueueOverview } from "@/admin/JobQueueOverview";
-import type { AdminJobsQueueView } from "@/api";
+import type { AdminJobsQueueHistorySample, AdminJobsQueueView } from "@/api";
 
 const queues: AdminJobsQueueView[] = [
 	{
@@ -174,6 +174,54 @@ const awaitingProducerQueues: AdminJobsQueueView[] = [
 	},
 ];
 
+const HISTORY_KEYS = [
+	"total",
+	"star",
+	"release",
+	"brief",
+	"polish",
+	"ops",
+] as const;
+
+/**
+ * Twelve minutes of samples, one per consumer group plus the aggregate row.
+ *
+ * The series move for different reasons on purpose: `brief` keeps a steady
+ * awaiting-plan backlog, `polish` grows through the outage window, and `ops`
+ * never reports `awaiting_session`, so its line must be absent rather than flat.
+ */
+const history: AdminJobsQueueHistorySample[] = Array.from(
+	{ length: 12 },
+	(_, index) =>
+		HISTORY_KEYS.map((key, keyIndex): AdminJobsQueueHistorySample => {
+			const wave = index + keyIndex;
+			const awaitingSession =
+				key === "polish"
+					? 1 + (index % 3)
+					: key === "total"
+						? 1 + (index % 3)
+						: null;
+			return {
+				bucket_start: new Date(
+					Date.UTC(2026, 2, 1, 8, index * 5),
+				).toISOString(),
+				consumer_group: key,
+				awaiting_plan: key === "brief" ? 12 - (index % 4) : null,
+				queued: key === "total" ? 20 + (wave % 7) : 2 + (wave % 5),
+				running: key === "total" ? 6 : keyIndex % 3,
+				awaiting_session: awaitingSession,
+				blocked:
+					key === "polish"
+						? 4 + (index % 2)
+						: key === "total"
+							? 4 + (index % 2)
+							: null,
+				failed_24h: keyIndex,
+				oldest_wait_seconds: 60 * (index + 1),
+			};
+		}),
+).flat();
+
 const meta = {
 	title: "Admin/Job Queue Overview",
 	component: JobQueueOverview,
@@ -189,6 +237,13 @@ const meta = {
 	},
 	args: {
 		queues,
+		history,
+		historyWindow: "24h",
+		historyLoading: false,
+		historyError: null,
+		historyGeneratedAt: "2026-03-01T08:55:00Z",
+		onWindowChange: fn(),
+		onRefresh: fn(),
 		loading: false,
 		onDrilldown: fn(),
 	},
@@ -219,11 +274,15 @@ export const Default: Story = {
 			"polish",
 			"awaiting_session",
 		);
+		// The window switch re-requests history instead of re-fetching the live
+		// overview: they are different sources.
+		await userEvent.click(canvas.getByRole("button", { name: "7 天" }));
+		await expect(args.onWindowChange).toHaveBeenCalledWith("7d");
 	},
 };
 
 export const AwaitingProducerStates: Story = {
-	args: { queues: awaitingProducerQueues },
+	args: { queues: awaitingProducerQueues, history: [] },
 	tags: ["job-queue-overview"],
 	play: async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
@@ -236,9 +295,24 @@ export const AwaitingProducerStates: Story = {
 };
 
 export const Loading: Story = {
-	args: { queues: null, loading: true },
+	args: {
+		queues: null,
+		history: null,
+		historyLoading: true,
+		historyGeneratedAt: null,
+		loading: true,
+	},
 };
 
 export const Empty: Story = {
-	args: { queues: [], loading: false },
+	args: { queues: [], history: [], loading: false },
+};
+
+/** The history request failed while the live overview succeeded. */
+export const HistoryUnavailable: Story = {
+	args: {
+		history: null,
+		historyError: "历史不可用",
+		historyGeneratedAt: null,
+	},
 };

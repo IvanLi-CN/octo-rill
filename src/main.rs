@@ -57,6 +57,7 @@ mod postgres_database_migrations;
 mod postgres_jobs;
 mod postgres_llm_sessions;
 mod postgres_public_metrics;
+mod postgres_queue_history;
 mod postgres_reactions;
 mod postgres_release_freshness;
 mod postgres_repo_governance;

@@ -1,6 +1,7 @@
 import type { AdminUserItem } from "@/admin/UserManagement";
 import type {
 	AdminJobsOverviewResponse,
+	AdminJobsQueueHistoryResponse,
 	AdminLlmCallDetailResponse,
 	AdminLlmCallItem,
 	AdminLlmActivityResponse,
@@ -124,6 +125,8 @@ export type DemoEventFrame = {
 
 export type DemoJobsModel = {
 	overview: AdminJobsOverviewResponse;
+	/** Queue sampling history, keyed by the requested window. */
+	queueHistory: Record<"24h" | "7d", AdminJobsQueueHistoryResponse>;
 	realtimeTasks: AdminRealtimeTaskItem[];
 	scheduledRuns: AdminRealtimeTaskItem[];
 	subscriptionRuns: AdminSubscriptionRunItem[];

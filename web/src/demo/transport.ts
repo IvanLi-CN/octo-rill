@@ -3254,6 +3254,13 @@ export const demoHandlers = [
 		if (network) return network;
 		return json(currentModel().adminJobs.overview);
 	}),
+	http.get("/api/admin/jobs/queue-history", async ({ request }) => {
+		const url = new URL(request.url);
+		const network = await applyNetworkProfile(request);
+		if (network) return network;
+		const window = url.searchParams.get("window") === "7d" ? "7d" : "24h";
+		return json(currentModel().adminJobs.queueHistory[window]);
+	}),
 	http.get("/api/admin/jobs/plan-tasks", async ({ request }) => {
 		const network = await applyNetworkProfile(request);
 		if (network) return network;

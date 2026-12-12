@@ -844,6 +844,32 @@ async function installAdminJobsMocks(
 			});
 		}
 
+		if (
+			req.method() === "GET" &&
+			pathname === "/api/admin/jobs/queue-history"
+		) {
+			const window = url.searchParams.get("window") === "7d" ? "7d" : "24h";
+			const bucketSeconds = window === "7d" ? 60 : 60;
+			return json(route, {
+				window,
+				bucket_seconds: bucketSeconds,
+				generated_at: "2026-03-01T00:05:00Z",
+				samples: Array.from({ length: 3 }, (_, index) =>
+					["total", "star", "polish"].map((consumerGroup) => ({
+						bucket_start: `2026-03-01T00:0${index}:00Z`,
+						consumer_group: consumerGroup,
+						awaiting_plan: null,
+						queued: consumerGroup === "polish" ? 1 : 2,
+						running: consumerGroup === "star" ? 1 : 0,
+						awaiting_session: null,
+						blocked: null,
+						failed_24h: consumerGroup === "polish" ? 1 : 0,
+						oldest_wait_seconds: 30,
+					})),
+				).flat(),
+			});
+		}
+
 		if (req.method() === "GET" && pathname === "/api/admin/jobs/realtime") {
 			const status = url.searchParams.get("status") ?? "all";
 			const taskType = url.searchParams.get("task_type") ?? "";
@@ -851,7 +877,7 @@ async function installAdminJobsMocks(
 			const taskGroup = url.searchParams.get("task_group") ?? "all";
 			const consumerGroup = url.searchParams.get("consumer_group") ?? "";
 			options.realtimeRequests?.push(url);
-			const filtered = tasks.filter((task) => {
+			let filtered = tasks.filter((task) => {
 				if (status !== "all" && task.status !== status) return false;
 				if (
 					consumerGroup &&
@@ -880,6 +906,14 @@ async function installAdminJobsMocks(
 				}
 				return true;
 			});
+			// Mirror the server's optional lower time bound.
+			const createdSince = url.searchParams.get("created_since");
+			if (createdSince) {
+				const since = Date.parse(createdSince);
+				filtered = filtered.filter(
+					(task) => Date.parse(task.created_at) >= since,
+				);
+			}
 			// Paginate like the server: a client-side filter over one page is the
 			// bug this suite guards, so the mock must not hand back every row.
 			const pageNumber = Math.max(
@@ -2053,7 +2087,9 @@ test("admin can manage jobs center", async ({ page }) => {
 		page.getByRole("button", { name: "润色 待派发 1" }),
 	).toBeVisible();
 	// A source the server cannot read is named, never summed as zero.
-	await expect(page.getByText("1 个来源不可用")).toBeVisible();
+	// The badge is per cell: the live fixture marks one polish source
+	// unavailable, which also makes the aggregate cell report one.
+	await expect(page.getByText("1 个来源不可用").first()).toBeVisible();
 	await expect(realtimeTab).toHaveAttribute("aria-selected", "true");
 	await expect(
 		page.getByRole("combobox", { name: "实时异步任务状态筛选" }),
@@ -2353,6 +2389,103 @@ test("admin can manage jobs center", async ({ page }) => {
 	expect(groupRequest?.searchParams.get("task_group")).toBeNull();
 	await page.getByRole("button", { name: "清除消费组筛选" }).click();
 	await expect(page.getByText("消费组：润色")).toHaveCount(0);
+});
+
+test("hovering any queue history chart drives one cursor across every chart", async ({
+	page,
+}) => {
+	await installAdminJobsMocks(page, { emitStreamEvents: false });
+	await page.goto("/admin/jobs", { waitUntil: "domcontentloaded" });
+	const surfaces = page.locator("[data-queue-history-chart] .recharts-surface");
+	await expect
+		.poll(() => surfaces.count(), { timeout: 15_000 })
+		.toBeGreaterThan(1);
+	const chartCount = await surfaces.count();
+	const box = await surfaces.first().boundingBox();
+	if (!box) throw new Error("first history chart has no layout box");
+	await page.mouse.move(box.x + box.width * 0.7, box.y + box.height * 0.5);
+
+	const label = page.locator("[data-queue-cursor-label]");
+	await expect(label).toBeVisible();
+	// The hovered instant is painted by every chart, not only the hovered one.
+	const shownTooltips = page.locator(
+		".recharts-tooltip-wrapper[style*='visibility: visible']",
+	);
+	await expect
+		.poll(() => shownTooltips.count(), { timeout: 5_000 })
+		.toBe(chartCount);
+
+	await page.mouse.move(2, 2);
+	await expect(label).toHaveCount(0);
+	await expect(shownTooltips).toHaveCount(0);
+});
+
+test("a queue group opens its own detail page with sources and history", async ({
+	page,
+}) => {
+	await installAdminJobsMocks(page, { emitStreamEvents: false });
+	await page.goto("/admin/jobs", { waitUntil: "domcontentloaded" });
+	const link = page.locator(
+		"[data-queue-detail-link='/admin/jobs/queues/polish']",
+	);
+	await expect(link).toBeVisible();
+	await link.click();
+
+	await expect(page).toHaveURL(/\/admin\/jobs\/queues\/polish$/);
+	const detail = page.getByTestId("queue-detail-page");
+	await expect(detail).toBeVisible();
+	// Every source of the group is listed, unreported segments stay named.
+	await expect(detail.getByText("job_tasks", { exact: false })).toBeVisible();
+	await expect(detail.getByText("未接入").first()).toBeVisible();
+	const detailChart = detail.locator("[data-queue-detail-chart='true']");
+	await expect(detailChart).toBeVisible();
+	await expect(detailChart.locator(".recharts-surface")).toBeVisible();
+	// The group's own task records sit below the history chart. The list carries
+	// the same 24h bound as the counters, so a stale fixture shows the empty
+	// state instead of a table.
+	await expect(detail.getByRole("heading", { name: "任务记录" })).toBeVisible();
+	await expect(
+		detail.getByText("该消费组近 24 小时没有任务记录。"),
+	).toBeVisible();
+
+	await page.getByRole("button", { name: "返回任务中心" }).click();
+	await expect(page).toHaveURL(/\/admin\/jobs$/);
+});
+
+test("admin queue overview keeps each consumer group in a fixed grid cell", async ({
+	page,
+}) => {
+	await installAdminJobsMocks(page, { emitStreamEvents: false });
+	const historyRequests: string[] = [];
+	page.on("request", (request) => {
+		const requestUrl = new URL(request.url());
+		if (requestUrl.pathname === "/api/admin/jobs/queue-history") {
+			historyRequests.push(requestUrl.searchParams.get("window") ?? "");
+		}
+	});
+	await page.goto("/admin/jobs", { waitUntil: "domcontentloaded" });
+	await expect
+		.poll(() => historyRequests.length, { timeout: 15_000 })
+		.toBeGreaterThan(0);
+
+	const grid = page.locator("[data-queue-overview-grid='true']");
+	await expect(grid).toBeVisible();
+	// The aggregate cell comes first and the groups follow in declaration order,
+	// so an operator can point at the same cell on every visit.
+	const cellKeys = await grid
+		.locator("[data-queue-overview-cell]")
+		.evaluateAll((cells) =>
+			cells.map((cell) => cell.getAttribute("data-queue-overview-cell")),
+		);
+	expect(cellKeys).toEqual(["total", "star", "polish"]);
+	// The history curve is drawn per cell; the fixture supplies samples for
+	// total, star and polish, so every cell has one.
+	await expect(grid.locator("[data-queue-history-chart='true']")).toHaveCount(
+		3,
+	);
+	// Switching the window re-requests history instead of reusing the 24h series.
+	await page.getByRole("button", { name: "7 天" }).click();
+	await expect.poll(() => historyRequests.includes("7d")).toBe(true);
 });
 
 test("admin task interval drafts validate only when saved", async ({
@@ -2796,6 +2929,10 @@ test("collection activity handoff keeps the selected map and list state", async 
 		page.getByRole("row").filter({ hasText: selectedRecord.title }),
 	).toBeVisible();
 	await page.evaluate(() => window.scrollTo(0, 180));
+	// Playwright scrolls a target into view before clicking it. Bring the cell
+	// into view first so the assertion below measures the detail sheet's effect
+	// instead of the click's own scroll.
+	await activityCell.scrollIntoViewIfNeeded();
 	const scrollBeforeDetail = await page.evaluate(() => window.scrollY);
 	const listRequestsBeforeDetail = listRequests.length;
 	const activityRequestsBeforeDetail = activityRequests.length;

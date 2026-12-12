@@ -41,6 +41,7 @@ import {
 	type AdminLlmActivityResponse,
 	type AdminLlmSchedulerStatusResponse,
 	type AdminJobsOverviewResponse,
+	type AdminJobsQueueHistoryResponse,
 	type AdminJobsStreamEvent,
 	type AdminBusinessOutcome,
 	type AdminRealtimeTaskDetailResponse,
@@ -61,6 +62,7 @@ import {
 	apiGetAdminLlmCalls,
 	apiGetAdminLlmSchedulerStatus,
 	apiGetAdminJobsOverview,
+	apiGetAdminJobsQueueHistory,
 	apiGetAdminRealtimeTaskDetail,
 	apiGetAdminPlanTasks,
 	apiGetAdminRealtimeTasks,
@@ -79,10 +81,11 @@ import {
 	parsePlanTaskResult,
 } from "./planTaskRenderers";
 import { Badge } from "@/components/ui/badge";
-import {
-	JobQueueOverview,
-	type QueueSegmentState,
-} from "@/admin/JobQueueOverview";
+import { JobQueueOverview } from "@/admin/JobQueueOverview";
+import type {
+	QueueHistoryWindow,
+	QueueSegmentState,
+} from "@/admin/queueDepthModel";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -2160,6 +2163,16 @@ export function JobManagement({
 		null,
 	);
 	const [overviewLoading, setOverviewLoading] = useState(false);
+	// Queue history is its own fetch: the window is a user choice and the
+	// series is much larger than the live overview.
+	const [queueHistory, setQueueHistory] =
+		useState<AdminJobsQueueHistoryResponse | null>(null);
+	const [queueHistoryWindow, setQueueHistoryWindow] =
+		useState<QueueHistoryWindow>("24h");
+	const [queueHistoryLoading, setQueueHistoryLoading] = useState(false);
+	const [queueHistoryError, setQueueHistoryError] = useState<string | null>(
+		null,
+	);
 
 	const [statusFilter, setStatusFilter] = useState<RealtimeStatusFilter>("all");
 	const [consumerGroupFilter, setConsumerGroupFilter] = useState<string>("");
@@ -2351,6 +2364,7 @@ export function JobManagement({
 	const [streamStatus, setStreamStatus] = useState<StreamStatus>("connecting");
 
 	const overviewLoadedOnceRef = useRef(false);
+	const queueHistoryRequestIdRef = useRef(0);
 	const overviewInitialRequestInFlightRef = useRef(false);
 	const overviewRequestIdRef = useRef(0);
 	const tasksLoadedOnceRef = useRef(false);
@@ -2729,6 +2743,29 @@ export function JobManagement({
 			window.removeEventListener("popstate", onPopState);
 		};
 	}, [isRouteControlled]);
+
+	const loadQueueHistory = useCallback(async (window: QueueHistoryWindow) => {
+		queueHistoryRequestIdRef.current += 1;
+		const requestId = queueHistoryRequestIdRef.current;
+		setQueueHistoryLoading(true);
+		setQueueHistoryError(null);
+		try {
+			const res = await apiGetAdminJobsQueueHistory(window);
+			if (requestId !== queueHistoryRequestIdRef.current) {
+				return;
+			}
+			setQueueHistory(res);
+		} catch (err) {
+			if (requestId !== queueHistoryRequestIdRef.current) {
+				return;
+			}
+			setQueueHistoryError(normalizeErrorMessage(err));
+		} finally {
+			if (requestId === queueHistoryRequestIdRef.current) {
+				setQueueHistoryLoading(false);
+			}
+		}
+	}, []);
 
 	const loadOverview = useCallback(async (options?: LoadOptions) => {
 		if (
@@ -3783,6 +3820,10 @@ export function JobManagement({
 	}, [loadOverview]);
 
 	useEffect(() => {
+		void loadQueueHistory(queueHistoryWindow);
+	}, [loadQueueHistory, queueHistoryWindow]);
+
+	useEffect(() => {
 		setListError(null);
 		const options = tasksLoadedOnceRef.current
 			? { background: true }
@@ -4293,6 +4334,16 @@ export function JobManagement({
 		<div className="space-y-4">
 			<JobQueueOverview
 				queues={overview?.queues ?? null}
+				history={queueHistory?.samples ?? null}
+				historyWindow={queueHistoryWindow}
+				historyLoading={queueHistoryLoading}
+				historyError={queueHistoryError}
+				historyGeneratedAt={queueHistory?.generated_at ?? null}
+				onWindowChange={setQueueHistoryWindow}
+				onRefresh={() => {
+					void loadOverview({ background: true });
+					void loadQueueHistory(queueHistoryWindow);
+				}}
 				loading={overviewLoading}
 				onDrilldown={onQueueDrilldown}
 			/>

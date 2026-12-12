@@ -809,6 +809,26 @@ export type AdminJobsOverviewResponse = {
 	generated_at: string;
 	queues: AdminJobsQueueView[];
 };
+/** One consumer group's recorded queue depth at one sampling instant. */
+export type AdminJobsQueueHistorySample = {
+	bucket_start: string;
+	consumer_group: string;
+	/** `null` when no source in that group reports the segment yet. */
+	awaiting_plan: number | null;
+	queued: number;
+	running: number;
+	awaiting_session: number | null;
+	blocked: number | null;
+	/** `null` when the group's 24h failure aggregate failed at sampling time. */
+	failed_24h: number | null;
+	oldest_wait_seconds: number | null;
+};
+export type AdminJobsQueueHistoryResponse = {
+	window: "24h" | "7d";
+	bucket_seconds: number;
+	generated_at: string;
+	samples: AdminJobsQueueHistorySample[];
+};
 export type AdminDashboardBusinessCounts = {
 	ok: number;
 	partial: number;
@@ -1577,6 +1597,13 @@ export async function apiPutReactionToken(
 }
 export async function apiGetAdminJobsOverview(): Promise<AdminJobsOverviewResponse> {
 	return apiGet<AdminJobsOverviewResponse>("/api/admin/jobs/overview");
+}
+export async function apiGetAdminJobsQueueHistory(
+	window: "24h" | "7d",
+): Promise<AdminJobsQueueHistoryResponse> {
+	return apiGet<AdminJobsQueueHistoryResponse>(
+		`/api/admin/jobs/queue-history?window=${window}`,
+	);
 }
 export type AdminPlanTaskTriggerParam = {
 	name: string;
