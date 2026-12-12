@@ -2432,6 +2432,32 @@ test("hovering any queue history chart drives one cursor across every chart", as
 	).toHaveCount(0);
 });
 
+test("switching a job tab does not reload the queue depth above it", async ({
+	page,
+}) => {
+	await installAdminJobsMocks(page, { emitStreamEvents: false });
+	const overviewRequests: string[] = [];
+	page.on("request", (request) => {
+		const url = new URL(request.url());
+		if (url.pathname === "/api/admin/jobs/overview")
+			overviewRequests.push(url.search);
+	});
+	await page.goto("/admin/jobs", { waitUntil: "domcontentloaded" });
+	await expect
+		.poll(() => overviewRequests.length, { timeout: 15_000 })
+		.toBeGreaterThan(0);
+	const before = overviewRequests.length;
+
+	await page.getByRole("tab", { name: "订阅同步" }).click();
+	await expect(page).toHaveURL(/\/admin\/jobs\/subscriptions$/);
+	await expect(page.locator("[data-queue-overview-grid='true']")).toBeVisible();
+	await page.waitForTimeout(500);
+	expect(
+		overviewRequests.length,
+		"the queue depth describes the whole job center, not the selected tab",
+	).toBe(before);
+});
+
 test("a queue group opens its own detail page with sources and history", async ({
 	page,
 }) => {

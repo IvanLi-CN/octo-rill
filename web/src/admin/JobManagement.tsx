@@ -40,8 +40,6 @@ import {
 	type AdminLlmCallStreamEvent,
 	type AdminLlmActivityResponse,
 	type AdminLlmSchedulerStatusResponse,
-	type AdminJobsOverviewResponse,
-	type AdminJobsQueueHistoryResponse,
 	type AdminJobsStreamEvent,
 	type AdminBusinessOutcome,
 	type AdminRealtimeTaskDetailResponse,
@@ -61,8 +59,6 @@ import {
 	apiGetAdminLlmActivity,
 	apiGetAdminLlmCalls,
 	apiGetAdminLlmSchedulerStatus,
-	apiGetAdminJobsOverview,
-	apiGetAdminJobsQueueHistory,
 	apiGetAdminRealtimeTaskDetail,
 	apiGetAdminPlanTasks,
 	apiGetAdminRealtimeTasks,
@@ -80,12 +76,8 @@ import {
 	PLAN_TASK_RUN_RENDERERS,
 	parsePlanTaskResult,
 } from "./planTaskRenderers";
+import { consumerGroupLabel } from "@/admin/queueDepthModel";
 import { Badge } from "@/components/ui/badge";
-import { JobQueueOverview } from "@/admin/JobQueueOverview";
-import type {
-	QueueHistoryWindow,
-	QueueSegmentState,
-} from "@/admin/queueDepthModel";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -1453,6 +1445,12 @@ function normalizePathname(pathname: string) {
 type JobManagementProps = {
 	currentUserId: LocalUserId;
 	routeState?: AdminJobsRouteState;
+	/**
+	 * Called after a write that can change queue depth, so the panel above the
+	 * tabs refreshes itself. The panel owns its own fetching; this component
+	 * never reads or renders queue depth.
+	 */
+	onQueueDataStale?: () => void;
 	onNavigateRoute?: (
 		nextRoute: AdminJobsRouteState,
 		options?: {
@@ -2127,6 +2125,7 @@ export function JobManagement({
 	currentUserId,
 	routeState: controlledRouteState,
 	onNavigateRoute,
+	onQueueDataStale,
 	taskIntervalSettingsDialogDefaultOpen = false,
 	subscriptionSyncSettingsDialogDefaultOpen = false,
 	starSyncSettingsDialogDefaultOpen = false,
@@ -2159,21 +2158,6 @@ export function JobManagement({
 		routeLlmCallFilters.startedTo !== "" ||
 		routeLlmCallFilters.finishedFrom !== "" ||
 		routeLlmCallFilters.finishedBefore !== "";
-	const [overview, setOverview] = useState<AdminJobsOverviewResponse | null>(
-		null,
-	);
-	const [overviewLoading, setOverviewLoading] = useState(false);
-	// Queue history is its own fetch: the window is a user choice and the
-	// series is much larger than the live overview.
-	const [queueHistory, setQueueHistory] =
-		useState<AdminJobsQueueHistoryResponse | null>(null);
-	const [queueHistoryWindow, setQueueHistoryWindow] =
-		useState<QueueHistoryWindow>("24h");
-	const [queueHistoryLoading, setQueueHistoryLoading] = useState(false);
-	const [queueHistoryError, setQueueHistoryError] = useState<string | null>(
-		null,
-	);
-
 	const [statusFilter, setStatusFilter] = useState<RealtimeStatusFilter>("all");
 	const [consumerGroupFilter, setConsumerGroupFilter] = useState<string>("");
 	const [tasks, setTasks] = useState<AdminRealtimeTaskItem[]>([]);
@@ -2363,10 +2347,6 @@ export function JobManagement({
 	const [error, setError] = useState<string | null>(null);
 	const [streamStatus, setStreamStatus] = useState<StreamStatus>("connecting");
 
-	const overviewLoadedOnceRef = useRef(false);
-	const queueHistoryRequestIdRef = useRef(0);
-	const overviewInitialRequestInFlightRef = useRef(false);
-	const overviewRequestIdRef = useRef(0);
 	const tasksLoadedOnceRef = useRef(false);
 	const tasksInitialRequestInFlightRef = useRef(false);
 	const tasksRequestIdRef = useRef(0);
@@ -2555,7 +2535,6 @@ export function JobManagement({
 		hasError: listError !== null,
 	});
 	const isRefreshingData =
-		overviewLoading ||
 		tasksLoadPhase !== "idle" ||
 		scheduledRunsLoadPhase !== "idle" ||
 		userSyncRunsLoadPhase !== "idle" ||
@@ -2743,61 +2722,6 @@ export function JobManagement({
 			window.removeEventListener("popstate", onPopState);
 		};
 	}, [isRouteControlled]);
-
-	const loadQueueHistory = useCallback(async (window: QueueHistoryWindow) => {
-		queueHistoryRequestIdRef.current += 1;
-		const requestId = queueHistoryRequestIdRef.current;
-		setQueueHistoryLoading(true);
-		setQueueHistoryError(null);
-		try {
-			const res = await apiGetAdminJobsQueueHistory(window);
-			if (requestId !== queueHistoryRequestIdRef.current) {
-				return;
-			}
-			setQueueHistory(res);
-		} catch (err) {
-			if (requestId !== queueHistoryRequestIdRef.current) {
-				return;
-			}
-			setQueueHistoryError(normalizeErrorMessage(err));
-		} finally {
-			if (requestId === queueHistoryRequestIdRef.current) {
-				setQueueHistoryLoading(false);
-			}
-		}
-	}, []);
-
-	const loadOverview = useCallback(async (options?: LoadOptions) => {
-		if (
-			options?.background &&
-			!overviewLoadedOnceRef.current &&
-			overviewInitialRequestInFlightRef.current
-		) {
-			return;
-		}
-		const requestId = overviewRequestIdRef.current + 1;
-		overviewRequestIdRef.current = requestId;
-		overviewInitialRequestInFlightRef.current = !overviewLoadedOnceRef.current;
-		setOverviewLoading(true);
-		try {
-			const res = await apiGetAdminJobsOverview();
-			if (requestId !== overviewRequestIdRef.current) {
-				return;
-			}
-			setOverview(res);
-			overviewLoadedOnceRef.current = true;
-		} catch (err) {
-			if (requestId !== overviewRequestIdRef.current) {
-				return;
-			}
-			throw err;
-		} finally {
-			if (requestId === overviewRequestIdRef.current) {
-				setOverviewLoading(false);
-				overviewInitialRequestInFlightRef.current = false;
-			}
-		}
-	}, []);
 
 	const loadRealtimeTasks = useCallback(
 		async (options?: LoadOptions) => {
@@ -3151,7 +3075,7 @@ export function JobManagement({
 			await Promise.all([
 				loadScheduledRuns({ background: true }),
 				loadSubscriptionRuns({ background: true }),
-				loadOverview({ background: true }),
+				onQueueDataStale?.(),
 			]);
 		} catch (err) {
 			setSyncRuntimeConfigError(normalizeErrorMessage(err));
@@ -3159,7 +3083,7 @@ export function JobManagement({
 			setSyncRuntimeConfigSaving(false);
 		}
 	}, [
-		loadOverview,
+		onQueueDataStale,
 		loadScheduledRuns,
 		loadSubscriptionRuns,
 		dailyBriefScheduleLocalTimeInput,
@@ -3205,7 +3129,7 @@ export function JobManagement({
 			setSubscriptionSyncSettingsDialogOpen(false);
 			await Promise.all([
 				loadSubscriptionRuns({ background: true }),
-				loadOverview({ background: true }),
+				onQueueDataStale?.(),
 			]);
 		} catch (err) {
 			setSyncRuntimeConfigError(normalizeErrorMessage(err));
@@ -3213,7 +3137,7 @@ export function JobManagement({
 			setSyncRuntimeConfigSaving(false);
 		}
 	}, [
-		loadOverview,
+		onQueueDataStale,
 		loadSubscriptionRuns,
 		repoReleaseWorkerConcurrencyInput,
 		dashboardReleaseFreshnessProfileInput,
@@ -3262,7 +3186,7 @@ export function JobManagement({
 			setStarSyncSettingsDialogOpen(false);
 			await Promise.all([
 				loadUserSyncRuns({ background: true }),
-				loadOverview({ background: true }),
+				onQueueDataStale?.(),
 			]);
 		} catch (err) {
 			setSyncRuntimeConfigError(normalizeErrorMessage(err));
@@ -3270,7 +3194,7 @@ export function JobManagement({
 			setSyncRuntimeConfigSaving(false);
 		}
 	}, [
-		loadOverview,
+		onQueueDataStale,
 		loadUserSyncRuns,
 		starSyncDeltaIntervalInput,
 		starSyncFullSweepIntervalInput,
@@ -3599,7 +3523,7 @@ export function JobManagement({
 			setListError(null);
 			try {
 				await Promise.all([
-					loadOverview({ background: true }),
+					onQueueDataStale?.(),
 					loadRealtimeTasks(options),
 					loadScheduledRuns(options),
 					loadUserSyncRuns(options),
@@ -3614,7 +3538,7 @@ export function JobManagement({
 			}
 		},
 		[
-			loadOverview,
+			onQueueDataStale,
 			loadRealtimeTasks,
 			loadScheduledRuns,
 			loadUserSyncRuns,
@@ -3722,7 +3646,7 @@ export function JobManagement({
 
 			if (needFullRefresh) {
 				await Promise.all([
-					loadOverview({ background: true }),
+					onQueueDataStale?.(),
 					loadRealtimeTasks({ background: true }),
 					loadScheduledRuns({ background: true }),
 					loadUserSyncRuns({ background: true }),
@@ -3772,7 +3696,7 @@ export function JobManagement({
 			}
 		}
 	}, [
-		loadOverview,
+		onQueueDataStale,
 		loadRealtimeTasks,
 		loadScheduledRuns,
 		loadUserSyncRuns,
@@ -3811,17 +3735,6 @@ export function JobManagement({
 		},
 		[drainStreamRefreshQueue],
 	);
-
-	useEffect(() => {
-		setListError(null);
-		void loadOverview().catch((err) => {
-			setListError(normalizeErrorMessage(err));
-		});
-	}, [loadOverview]);
-
-	useEffect(() => {
-		void loadQueueHistory(queueHistoryWindow);
-	}, [loadQueueHistory, queueHistoryWindow]);
 
 	useEffect(() => {
 		setListError(null);
@@ -4283,38 +4196,6 @@ export function JobManagement({
 		[loadAll],
 	);
 
-	const onQueueDrilldown = useCallback(
-		(groupKey: string, segment: QueueSegmentState) => {
-			// Provider and configuration blocks live in the content work items, not
-			// in the job list: that segment opens the content tab with its own
-			// polish-status filter instead of an empty task filter.
-			if (segment === "blocked" && groupKey === "polish") {
-				navigateAdminJobsRoute({
-					primaryTab: "ai_records",
-					taskDrawerRoute: null,
-					drawerFromTab: null,
-					aiRecordFilters: {
-						...DEFAULT_AI_RECORD_ROUTE_FILTERS,
-						polishStatus: ["blocked_config", "deferred_provider"],
-					},
-				});
-				return;
-			}
-			// Every segment stays navigable: the waiting state is a real task
-			// status, a block outside the content ledger shows as failed work,
-			// and the planning backlog has no task row yet, so it opens the
-			// group's list unfiltered.
-			const status =
-				segment === "blocked"
-					? "failed"
-					: segment === "awaiting_plan"
-						? "all"
-						: segment;
-			updateRealtimeRouteFilters({ status, consumerGroup: groupKey });
-		},
-		[updateRealtimeRouteFilters],
-	);
-
 	const streamLabel =
 		streamStatus === "connected"
 			? "SSE 已连接"
@@ -4332,22 +4213,6 @@ export function JobManagement({
 
 	return (
 		<div className="space-y-4">
-			<JobQueueOverview
-				queues={overview?.queues ?? null}
-				history={queueHistory?.samples ?? null}
-				historyWindow={queueHistoryWindow}
-				historyLoading={queueHistoryLoading}
-				historyError={queueHistoryError}
-				historyGeneratedAt={queueHistory?.generated_at ?? null}
-				onWindowChange={setQueueHistoryWindow}
-				onRefresh={() => {
-					void loadOverview({ background: true });
-					void loadQueueHistory(queueHistoryWindow);
-				}}
-				loading={overviewLoading}
-				onDrilldown={onQueueDrilldown}
-			/>
-
 			<Tabs
 				value={tab}
 				onValueChange={(nextValue) =>
@@ -4457,9 +4322,7 @@ export function JobManagement({
 											className="gap-1 border-sky-300 bg-sky-100/80 text-sky-900 dark:border-sky-500/60 dark:bg-sky-500/20 dark:text-sky-100"
 										>
 											消费组：
-											{overview?.queues?.find(
-												(queue) => queue.key === consumerGroupFilter,
-											)?.label ?? consumerGroupFilter}
+											{consumerGroupLabel(consumerGroupFilter)}
 											<button
 												type="button"
 												aria-label="清除消费组筛选"

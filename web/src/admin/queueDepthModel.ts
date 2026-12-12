@@ -68,6 +68,24 @@ export type FoldedQueue = {
 /** The aggregate row's key in queue samples and in the overview grid. */
 export const QUEUE_TOTAL_KEY = "total";
 
+/**
+ * Labels for the consumer groups the overview has already reported.
+ *
+ * Labels are server-owned; the list below the panel shows the group a
+ * drill-down selected and must not refetch the overview just to name it.
+ */
+const consumerGroupLabels = new Map<string, string>();
+
+export function rememberConsumerGroupLabels(queues: AdminJobsQueueView[]) {
+	for (const queue of queues) {
+		consumerGroupLabels.set(queue.key, queue.label);
+	}
+}
+
+export function consumerGroupLabel(key: string): string {
+	return consumerGroupLabels.get(key) ?? key;
+}
+
 /** One consumer group's own page: its sources, counters and history. */
 export function buildQueueDetailPath(groupKey: string): string {
 	return `/admin/jobs/queues/${encodeURIComponent(groupKey)}`;
