@@ -904,10 +904,17 @@ function filterTasks(
 	const taskType = searchParams.get("task_type");
 	const taskGroup = searchParams.get("task_group");
 	const consumerGroup = searchParams.get("consumer_group");
+	const createdSince = searchParams.get("created_since");
 	const page = Number(searchParams.get("page") ?? "1");
 	const pageSize = Number(searchParams.get("page_size") ?? "20");
 
 	let filtered = items;
+	if (createdSince) {
+		// Mirror the server bound: the queue detail page labels its list with
+		// the same 24h edge its counters use.
+		const since = Date.parse(createdSince);
+		filtered = filtered.filter((item) => Date.parse(item.created_at) >= since);
+	}
 	if (status !== "all") {
 		filtered = filtered.filter((item) => item.status === status);
 	}
@@ -3345,6 +3352,13 @@ export const demoHandlers = [
 		const network = await applyNetworkProfile(request);
 		if (network) return network;
 		return json(currentModel().adminJobs.overview);
+	}),
+	http.get("/api/admin/jobs/queue-history", async ({ request }) => {
+		const url = new URL(request.url);
+		const network = await applyNetworkProfile(request);
+		if (network) return network;
+		const window = url.searchParams.get("window") === "7d" ? "7d" : "24h";
+		return json(currentModel().adminJobs.queueHistory[window]);
 	}),
 	http.get("/api/admin/jobs/plan-tasks", async ({ request }) => {
 		const network = await applyNetworkProfile(request);

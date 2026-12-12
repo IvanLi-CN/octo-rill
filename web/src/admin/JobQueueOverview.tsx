@@ -1,5 +1,33 @@
-import type { AdminJobsQueueSource, AdminJobsQueueView } from "@/api";
+import { RefreshCw } from "lucide-react";
+import { type ReactNode, useState } from "react";
+import {
+	Area,
+	AreaChart,
+	CartesianGrid,
+	ReferenceLine,
+	ResponsiveContainer,
+	Tooltip,
+	XAxis,
+	YAxis,
+} from "recharts";
+
+import type { AdminJobsQueueHistorySample, AdminJobsQueueView } from "@/api";
+import {
+	buildHistoryPoints,
+	buildQueueDetailPath,
+	EMPTY_APPLICABLE,
+	EMPTY_TOTALS,
+	foldQueue,
+	type FoldedQueue,
+	formatWait,
+	QUEUE_SEGMENTS,
+	QUEUE_TOTAL_KEY,
+	type QueueHistoryWindow,
+	type QueueSegmentState,
+	type SegmentSpec,
+} from "@/admin/queueDepthModel";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import {
 	Card,
 	CardContent,
@@ -7,218 +35,300 @@ import {
 	CardHeader,
 	CardTitle,
 } from "@/components/ui/card";
+import { InternalLink } from "@/lib/internalNavigation";
 import { cn } from "@/lib/utils";
 
-export type QueueSegmentState =
-	| "awaiting_plan"
-	| "queued"
-	| "running"
-	| "awaiting_session"
-	| "blocked";
-
-type SegmentSpec = {
-	state: QueueSegmentState;
-	label: string;
-	barClass: string;
-	dotClass: string;
-};
-
-export const QUEUE_SEGMENTS: SegmentSpec[] = [
-	{
-		state: "awaiting_plan",
-		label: "待编排",
-		barClass: "bg-muted-foreground/40",
-		dotClass: "bg-muted-foreground/60",
-	},
-	{
-		state: "queued",
-		label: "待派发",
-		barClass: "bg-amber-500",
-		dotClass: "bg-amber-500",
-	},
-	{
-		state: "running",
-		label: "执行中",
-		barClass: "bg-sky-500",
-		dotClass: "bg-sky-500",
-	},
-	{
-		state: "awaiting_session",
-		label: "等待会话",
-		barClass: "bg-violet-500",
-		dotClass: "bg-violet-500",
-	},
-	{
-		state: "blocked",
-		label: "阻塞",
-		barClass: "bg-red-500",
-		dotClass: "bg-red-500",
-	},
-];
-
-type RowTotals = Record<QueueSegmentState, number>;
-
-type Applicable = Record<QueueSegmentState, boolean>;
-
-type FoldedQueue = {
-	totals: RowTotals;
-	applicable: Applicable;
-	unavailableSources: number;
-};
-
-const EMPTY_TOTALS: RowTotals = {
-	awaiting_plan: 0,
-	queued: 0,
-	running: 0,
-	awaiting_session: 0,
-	blocked: 0,
-};
-
-const EMPTY_APPLICABLE: Applicable = {
-	awaiting_plan: false,
-	queued: false,
-	running: false,
-	awaiting_session: false,
-	blocked: false,
-};
-
 /**
- * Sum a group's sources into one row.
- *
- * Sources are displayed separately underneath the bar; a segment only claims to
- * be "applicable" when some healthy source actually reports it. A source the
- * server marked unavailable is counted, never summed as zero.
+ * The legend carries the current numbers and the drill-down. It replaced the
+ * proportional bars: the history chart already shows how the segments compare,
+ * so a second proportional rendering only cost vertical space.
  */
-function foldQueue(queue: AdminJobsQueueView): FoldedQueue {
-	const totals = { ...EMPTY_TOTALS };
-	const applicable = { ...EMPTY_APPLICABLE };
-	let unavailableSources = 0;
-	for (const source of queue.sources) {
-		if (source.state !== "ok") {
-			unavailableSources += 1;
-			continue;
-		}
-		totals.queued += source.queued;
-		totals.running += source.running;
-		applicable.queued = applicable.queued || source.queued > 0;
-		applicable.running = applicable.running || source.running > 0;
-		if (source.awaiting_plan !== null) {
-			totals.awaiting_plan += source.awaiting_plan;
-			applicable.awaiting_plan = true;
-		}
-		if (source.awaiting_session !== null) {
-			totals.awaiting_session += source.awaiting_session;
-			applicable.awaiting_session = true;
-		}
-		if (source.blocked !== null) {
-			totals.blocked += source.blocked;
-			applicable.blocked = true;
-		}
-	}
-	return { totals, applicable, unavailableSources };
-}
-
-function formatWait(seconds: number | null): string {
-	if (seconds === null) {
-		return "—";
-	}
-	if (seconds < 60) {
-		return `${seconds} 秒`;
-	}
-	const minutes = Math.floor(seconds / 60);
-	if (minutes < 60) {
-		return `${minutes} 分`;
-	}
-	const hours = Math.floor(minutes / 60);
-	const rest = minutes % 60;
-	return rest === 0 ? `${hours} 小时` : `${hours} 小时 ${rest} 分`;
-}
-
-function sourceDetail(source: AdminJobsQueueSource): string {
-	return [
-		source.awaiting_plan !== null ? `待编排 ${source.awaiting_plan}` : null,
-		`待派发 ${source.queued}`,
-		`执行中 ${source.running}`,
-		source.awaiting_session !== null
-			? `等待会话 ${source.awaiting_session}`
-			: null,
-		source.blocked !== null ? `阻塞 ${source.blocked}` : null,
-	]
-		.filter((part): part is string => part !== null)
-		.join(" · ");
-}
-
-function SegmentBar({
+function SegmentLegend({
 	queue,
 	folded,
 	onDrilldown,
 }: {
-	queue: AdminJobsQueueView;
+	queue: AdminJobsQueueView | null;
 	folded: FoldedQueue;
 	onDrilldown: (groupKey: string, state: QueueSegmentState) => void;
 }) {
-	const parts = QUEUE_SEGMENTS.filter(
-		(segment) =>
-			folded.applicable[segment.state] && folded.totals[segment.state] > 0,
+	return (
+		<div className="flex flex-wrap gap-x-3 gap-y-1">
+			{QUEUE_SEGMENTS.filter((segment) => folded.applicable[segment.state]).map(
+				(segment) => {
+					const value = folded.totals[segment.state];
+					const content = (
+						<>
+							<span className={cn("size-2 rounded-full", segment.dotClass)} />
+							{segment.label} {value}
+						</>
+					);
+					return queue === null ? (
+						<span
+							key={segment.state}
+							className="text-muted-foreground inline-flex items-center gap-1 text-[11px]"
+						>
+							{content}
+						</span>
+					) : (
+						<button
+							key={segment.state}
+							type="button"
+							title={`${segment.label} ${value}`}
+							aria-label={`${queue.label} ${segment.label} ${value}`}
+							onClick={() => onDrilldown(queue.key, segment.state)}
+							className="text-muted-foreground inline-flex items-center gap-1 rounded text-[11px] transition-colors hover:text-foreground hover:underline focus-visible:underline focus-visible:outline-none"
+						>
+							{content}
+						</button>
+					);
+				},
+			)}
+			{QUEUE_SEGMENTS.filter(
+				(segment) =>
+					!folded.applicable[segment.state] &&
+					segment.state !== "queued" &&
+					segment.state !== "running",
+			).map((segment) => (
+				<span
+					key={`missing-${segment.state}`}
+					className="text-muted-foreground text-[11px]"
+				>
+					{segment.label} 未接入
+				</span>
+			))}
+		</div>
 	);
-	if (parts.length === 0) {
+}
+
+type HistoryCursor = { at: number; label: string } | null;
+
+/**
+ * How far a tooltip may sit from the pointer before it is pushed back inside
+ * the chart. Cards are narrow, so the default overflow flip would leave a
+ * tooltip pointing at nothing.
+ */
+const CURSOR_TOOLTIP_OFFSET = 16;
+
+/** Every card shares one hovered instant, so the charts are compared column by column. */
+const QUEUE_HISTORY_SYNC_ID = "queue-history";
+
+export function HistoryChart({
+	samples,
+	emptyLabel,
+	cursor,
+	onCursorChange,
+	children,
+}: {
+	samples: AdminJobsQueueHistorySample[];
+	emptyLabel: string;
+	cursor: HistoryCursor;
+	onCursorChange: (cursor: HistoryCursor) => void;
+	children?: ReactNode;
+}) {
+	const { points, segments } = buildHistoryPoints(samples);
+	// Resolve the cursor against this chart's own points. `history` holds every
+	// group's rows, so an index into it would address the wrong bucket here.
+	const cursorX = cursor
+		? points.reduce(
+				(best, point) =>
+					Math.abs(point.at - cursor.at) < Math.abs(best - cursor.at)
+						? point.at
+						: best,
+				points[0]?.at ?? cursor.at,
+			)
+		: null;
+	const readCursor = (state: { activeLabel?: string | number } | undefined) => {
+		if (state?.activeLabel === undefined) {
+			onCursorChange(null);
+			return;
+		}
+		const at = Number(state.activeLabel);
+		if (!Number.isFinite(at)) {
+			onCursorChange(null);
+			return;
+		}
+		onCursorChange({ at, label: new Date(at).toLocaleString() });
+	};
+	if (points.length === 0) {
 		return (
 			<div
-				className="bg-muted h-2.5 w-full rounded-full"
-				title={
-					folded.unavailableSources === queue.sources.length
-						? "来源不可用"
-						: folded.unavailableSources > 0
-							? "可读来源当前无待办"
-							: "该消费组当前无待办"
-				}
-			/>
+				className="bg-muted/40 text-muted-foreground flex h-[7.5rem] items-center justify-center rounded-md text-xs"
+				data-queue-history-empty="true"
+			>
+				{emptyLabel}
+			</div>
 		);
 	}
-	const total = parts.reduce(
-		(sum, segment) => sum + folded.totals[segment.state],
-		0,
-	);
 	return (
-		<div className="bg-muted flex h-2.5 w-full overflow-hidden rounded-full">
-			{parts.map((segment) => {
-				const value = folded.totals[segment.state];
-				return (
-					<button
-						key={segment.state}
-						type="button"
-						title={`${segment.label} ${value}`}
-						aria-label={`${queue.label} ${segment.label} ${value}`}
-						onClick={() => onDrilldown(queue.key, segment.state)}
-						className={cn(
-							"h-full min-w-2 transition-opacity hover:opacity-80",
-							segment.barClass,
-						)}
-						style={{ width: `${(value / total) * 100}%` }}
+		<div className="h-[7.5rem] w-full" data-queue-history-chart="true">
+			<ResponsiveContainer width="100%" height="100%">
+				<AreaChart
+					data={points}
+					margin={{ top: 4, right: 4, bottom: 0, left: 0 }}
+					syncId={QUEUE_HISTORY_SYNC_ID}
+					syncMethod="index"
+					onMouseMove={readCursor}
+					onMouseLeave={() => onCursorChange(null)}
+				>
+					<defs>
+						{segments.map((segment) => (
+							<linearGradient
+								key={`fill-${segment.state}`}
+								id={`queue-history-${segment.state}`}
+								x1="0"
+								y1="0"
+								x2="0"
+								y2="1"
+							>
+								<stop
+									offset="5%"
+									stopColor={segment.stroke}
+									stopOpacity={0.28}
+								/>
+								<stop offset="95%" stopColor={segment.stroke} stopOpacity={0} />
+							</linearGradient>
+						))}
+					</defs>
+					<CartesianGrid
+						stroke="var(--border)"
+						strokeDasharray="3 3"
+						vertical={false}
 					/>
-				);
-			})}
+					<XAxis
+						dataKey="at"
+						type="number"
+						scale="time"
+						domain={["dataMin", "dataMax"]}
+						interval="preserveStartEnd"
+						tickFormatter={(value: number) =>
+							new Date(value).toLocaleTimeString(undefined, {
+								hour: "2-digit",
+								minute: "2-digit",
+							})
+						}
+						tickLine={false}
+						axisLine={false}
+						minTickGap={24}
+						tick={{ fill: "var(--muted-foreground)", fontSize: 10 }}
+					/>
+					<YAxis
+						tickLine={false}
+						axisLine={false}
+						allowDecimals={false}
+						width={28}
+						tick={{ fill: "var(--muted-foreground)", fontSize: 10 }}
+					/>
+					<ReferenceLine
+						x={cursorX ?? undefined}
+						stroke="var(--foreground)"
+						strokeOpacity={0.45}
+						strokeWidth={1}
+					/>
+					<Tooltip
+						labelFormatter={() =>
+							cursorX === null || cursorX === undefined
+								? ""
+								: new Date(cursorX).toLocaleString()
+						}
+						offset={CURSOR_TOOLTIP_OFFSET}
+						allowEscapeViewBox={{ x: false, y: false }}
+						contentStyle={{
+							fontSize: 12,
+							background: "var(--popover)",
+							border: "1px solid var(--border)",
+							color: "var(--popover-foreground)",
+						}}
+					/>
+					{segments.map((segment: SegmentSpec) => (
+						<Area
+							key={segment.state}
+							type="monotone"
+							dataKey={segment.state}
+							name={segment.label}
+							stroke={segment.stroke}
+							fill={`url(#queue-history-${segment.state})`}
+							strokeWidth={2}
+							connectNulls={false}
+							isAnimationActive={false}
+						/>
+					))}
+				</AreaChart>
+			</ResponsiveContainer>
+			{children}
+		</div>
+	);
+}
+
+function CellHeader({
+	title,
+	badge,
+	href,
+}: {
+	title: string;
+	badge: string | null;
+	href?: string;
+}) {
+	return (
+		<div className="flex min-w-0 items-center gap-2">
+			{href ? (
+				<InternalLink
+					href={href}
+					to={href}
+					className="truncate text-sm font-medium hover:underline"
+					data-queue-detail-link={href}
+				>
+					{title}
+				</InternalLink>
+			) : (
+				<span className="truncate text-sm font-medium">{title}</span>
+			)}
+			{badge ? (
+				<Badge
+					variant="outline"
+					className="border-amber-300 bg-amber-100/80 text-amber-900 dark:border-amber-500/60 dark:bg-amber-500/20 dark:text-amber-100"
+				>
+					{badge}
+				</Badge>
+			) : null}
 		</div>
 	);
 }
 
 export function JobQueueOverview({
 	queues,
+	history,
+	historyWindow,
+	historyLoading,
+	historyError,
+	historyGeneratedAt,
+	onWindowChange,
+	onRefresh,
 	loading,
 	onDrilldown,
 }: {
 	queues: AdminJobsQueueView[] | null;
+	history: AdminJobsQueueHistorySample[] | null;
+	historyWindow: QueueHistoryWindow;
+	historyLoading: boolean;
+	historyError: string | null;
+	historyGeneratedAt: string | null;
+	onWindowChange: (window: QueueHistoryWindow) => void;
+	onRefresh: () => void;
 	loading: boolean;
 	onDrilldown: (groupKey: string, state: QueueSegmentState) => void;
 }) {
+	const [cursor, setCursor] = useState<HistoryCursor>(null);
 	const rows = (queues ?? []).map((queue) => ({
 		queue,
 		folded: foldQueue(queue),
 	}));
+
 	const totals = { ...EMPTY_TOTALS };
 	const applicable = { ...EMPTY_APPLICABLE };
 	let failed24h: number | null = 0;
 	let oldestWait: number | null = null;
+	let unavailableSources = 0;
 	for (const row of rows) {
 		// A group whose aggregate failed reports null: the total is then
 		// incomplete, never a sum that silently drops it.
@@ -233,6 +343,7 @@ export function JobQueueOverview({
 					? row.queue.oldest_wait_seconds
 					: Math.max(oldestWait, row.queue.oldest_wait_seconds);
 		}
+		unavailableSources += row.folded.unavailableSources;
 		for (const segment of QUEUE_SEGMENTS) {
 			totals[segment.state] += row.folded.totals[segment.state];
 			applicable[segment.state] =
@@ -240,19 +351,77 @@ export function JobQueueOverview({
 		}
 	}
 
-	return (
-		<Card
-			className="border-0 bg-transparent shadow-none sm:border sm:bg-card sm:shadow-sm"
-			data-testid="job-queue-overview"
-		>
-			<CardHeader className="px-0 pb-3 sm:px-6 sm:pb-4">
-				<CardTitle>队列深度</CardTitle>
-				<CardDescription>
-					按消费组与队列来源统计；点分段可下钻到已筛选的任务列表。
-				</CardDescription>
-			</CardHeader>
-			<CardContent className="space-y-3 px-4 pb-4 pt-0 sm:px-6">
-				{rows.length === 0 ? (
+	const samplesFor = (key: string) =>
+		(history ?? []).filter((sample) => sample.consumer_group === key);
+	const emptyLabel = historyLoading
+		? "加载历史…"
+		: historyError
+			? "历史不可用"
+			: "暂无采样";
+
+	const header = (
+		<CardHeader className="px-0 pb-3 sm:px-6 sm:pb-4">
+			<div className="flex flex-wrap items-start justify-between gap-2">
+				<div className="space-y-1">
+					<CardTitle>队列深度</CardTitle>
+					<CardDescription>
+						按消费组与队列来源统计。分段是打开页面时的即时值；曲线是队列采样历史，每分钟一次，两者不同源，最多相差一个采样间隔。
+					</CardDescription>
+				</div>
+				<div className="flex items-center gap-2">
+					<div className="bg-muted inline-flex rounded-md p-0.5">
+						{(
+							[
+								["24h", "24 小时"],
+								["7d", "7 天"],
+							] as const
+						).map(([value, label]) => (
+							<button
+								key={value}
+								type="button"
+								aria-pressed={historyWindow === value}
+								onClick={() => onWindowChange(value)}
+								className={cn(
+									"rounded px-2 py-0.5 text-[11px] transition-colors",
+									historyWindow === value
+										? "bg-background text-foreground shadow-sm"
+										: "text-muted-foreground hover:text-foreground",
+								)}
+							>
+								{label}
+							</button>
+						))}
+					</div>
+					<Button
+						type="button"
+						variant="ghost"
+						size="sm"
+						className="h-7 px-2"
+						onClick={onRefresh}
+						aria-label="重新读取队列深度与历史"
+						title={
+							historyGeneratedAt
+								? `历史生成于 ${new Date(historyGeneratedAt).toLocaleString()}`
+								: "重新读取队列深度与历史"
+						}
+					>
+						<RefreshCw
+							className={cn("size-3.5", historyLoading && "animate-spin")}
+						/>
+					</Button>
+				</div>
+			</div>
+		</CardHeader>
+	);
+
+	if (rows.length === 0) {
+		return (
+			<Card
+				className="border-0 bg-transparent shadow-none sm:border sm:bg-card sm:shadow-sm"
+				data-testid="job-queue-overview"
+			>
+				{header}
+				<CardContent className="px-4 pb-4 pt-0 sm:px-6">
 					<p className="text-muted-foreground text-sm">
 						{queues === null
 							? loading
@@ -260,98 +429,97 @@ export function JobQueueOverview({
 								: "队列数据不可用。"
 							: "暂无队列数据。"}
 					</p>
-				) : null}
-				{rows.length > 0 ? (
-					<div className="flex flex-wrap items-baseline justify-between gap-2 border-b pb-2">
-						<span className="text-sm font-medium">合计</span>
-						<div className="flex flex-wrap gap-x-3 gap-y-1">
-							{QUEUE_SEGMENTS.filter(
-								(segment) => applicable[segment.state],
-							).map((segment) => (
-								<span
-									key={`total-${segment.state}`}
-									className="text-muted-foreground inline-flex items-center gap-1 text-xs"
-								>
-									<span
-										className={cn("size-2 rounded-full", segment.dotClass)}
-									/>
-									{segment.label} {totals[segment.state]}
+				</CardContent>
+			</Card>
+		);
+	}
+
+	return (
+		<Card
+			className="border-0 bg-transparent shadow-none sm:border sm:bg-card sm:shadow-sm"
+			data-testid="job-queue-overview"
+		>
+			{header}
+			<CardContent className="px-4 pb-4 pt-0 sm:px-6">
+				<div className="relative">
+					<div
+						className="grid grid-cols-1 gap-3 md:grid-cols-3"
+						data-queue-overview-grid="true"
+					>
+						<div
+							className="min-w-0 space-y-1.5 rounded-lg border p-3"
+							data-queue-overview-cell={QUEUE_TOTAL_KEY}
+						>
+							<div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1">
+								<CellHeader
+									title="合计"
+									badge={
+										unavailableSources > 0
+											? `${unavailableSources} 个来源不可用`
+											: null
+									}
+								/>
+								<span className="text-muted-foreground text-[11px]">
+									近 24h 失败 {failed24h ?? "—"} · 最老等待{" "}
+									{formatWait(oldestWait)}
 								</span>
-							))}
-							<span className="text-muted-foreground text-xs">
-								近 24h 失败 {failed24h ?? "—"} · 最老等待{" "}
-								{formatWait(oldestWait)}
-							</span>
-						</div>
-					</div>
-				) : null}
-				{rows.map(({ queue, folded }) => (
-					<div key={queue.key} className="space-y-1.5">
-						<div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-							<div className="flex min-w-0 items-center gap-2">
-								<span className="truncate text-sm font-medium">
-									{queue.label}
-								</span>
-								{folded.unavailableSources > 0 ? (
-									<Badge
-										variant="outline"
-										className="border-amber-300 bg-amber-100/80 text-amber-900 dark:border-amber-500/60 dark:bg-amber-500/20 dark:text-amber-100"
-									>
-										{folded.unavailableSources} 个来源不可用
-									</Badge>
-								) : null}
 							</div>
-							<span className="text-muted-foreground text-xs">
-								近 24h 失败 {queue.failed_24h ?? "—"} · 最老等待{" "}
-								{formatWait(queue.oldest_wait_seconds)}
-							</span>
+							<SegmentLegend
+								queue={null}
+								folded={{ totals, applicable, unavailableSources }}
+								onDrilldown={onDrilldown}
+							/>
+							<HistoryChart
+								samples={samplesFor(QUEUE_TOTAL_KEY)}
+								emptyLabel={emptyLabel}
+								cursor={cursor}
+								onCursorChange={setCursor}
+							/>
 						</div>
-						<SegmentBar
-							queue={queue}
-							folded={folded}
-							onDrilldown={onDrilldown}
-						/>
-						<div className="flex flex-wrap gap-x-3 gap-y-1">
-							{QUEUE_SEGMENTS.filter(
-								(segment) => folded.applicable[segment.state],
-							).map((segment) => (
-								<span
-									key={segment.state}
-									className="text-muted-foreground inline-flex items-center gap-1 text-[11px]"
-								>
-									<span
-										className={cn("size-2 rounded-full", segment.dotClass)}
+						{rows.map(({ queue, folded }) => (
+							<div
+								key={queue.key}
+								className="min-w-0 space-y-1.5 rounded-lg border p-3"
+								data-queue-overview-cell={queue.key}
+							>
+								<div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1">
+									<CellHeader
+										title={queue.label}
+										badge={
+											folded.unavailableSources > 0
+												? `${folded.unavailableSources} 个来源不可用`
+												: null
+										}
+										href={buildQueueDetailPath(queue.key)}
 									/>
-									{segment.label} {folded.totals[segment.state]}
-								</span>
-							))}
-							{QUEUE_SEGMENTS.filter(
-								(segment) =>
-									!folded.applicable[segment.state] &&
-									segment.state !== "queued" &&
-									segment.state !== "running",
-							).map((segment) => (
-								<span
-									key={`missing-${segment.state}`}
-									className="text-muted-foreground text-[11px]"
-								>
-									{segment.label} 未接入
-								</span>
-							))}
-							{queue.sources.map((source) => (
-								<span
-									key={`${queue.key}-${source.source}`}
-									className="text-muted-foreground text-[11px]"
-								>
-									{source.source}
-									{source.state === "ok"
-										? ` ${sourceDetail(source)}`
-										: " 不可用"}
-								</span>
-							))}
-						</div>
+									<span className="text-muted-foreground text-[11px]">
+										近 24h 失败 {queue.failed_24h ?? "—"} · 最老等待{" "}
+										{formatWait(queue.oldest_wait_seconds)}
+									</span>
+								</div>
+								<SegmentLegend
+									queue={queue}
+									folded={folded}
+									onDrilldown={onDrilldown}
+								/>
+								<HistoryChart
+									samples={samplesFor(queue.key)}
+									emptyLabel={emptyLabel}
+									cursor={cursor}
+									onCursorChange={setCursor}
+								/>
+							</div>
+						))}
 					</div>
-				))}
+				</div>
+				{cursor ? (
+					<p
+						className="text-muted-foreground mt-2 text-[11px]"
+						data-queue-cursor-label="true"
+					>
+						{cursor.label} · 纵向游标跨全部图表
+					</p>
+				) : null}
 			</CardContent>
 		</Card>
 	);

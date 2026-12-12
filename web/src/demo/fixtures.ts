@@ -1,5 +1,8 @@
 import type { AdminUserItem } from "@/admin/UserManagement";
 import type {
+	AdminJobsOverviewResponse,
+	AdminJobsQueueHistoryResponse,
+	AdminJobsQueueHistorySample,
 	AdminLlmCallDetailResponse,
 	AdminLlmCallItem,
 	AdminLlmActivityResponse,
@@ -1390,6 +1393,132 @@ function latestFinishedAt(llmCalls: AdminLlmCallItem[], status: string) {
 	);
 }
 
+/**
+ * Synthesize a sampled queue history from the live overview.
+ *
+ * Every group gets a line shaped like its live numbers, plus the aggregate row
+ * the server stores. Groups whose segments are `null` keep them `null` for the
+ * whole window, so the demo exercises the "not instrumented" path too.
+ */
+/** One wave every six hours: the same phase whether the window is 24h or 7d. */
+const WAVE_PERIOD_MS = 12 * 60 * 60 * 1000;
+
+function buildQueueHistory(
+	overview: AdminJobsOverviewResponse,
+	window: "24h" | "7d",
+	points: number,
+	stepMinutes: number,
+): AdminJobsQueueHistoryResponse {
+	const end = new Date(NOW);
+	end.setUTCSeconds(0, 0);
+	const bucketMs = stepMinutes * 60_000;
+	const samples: AdminJobsQueueHistorySample[] = [];
+	for (let index = points - 1; index >= 0; index -= 1) {
+		const bucket = new Date(end.getTime() - index * bucketMs).toISOString();
+		let totalQueued = 0;
+		let totalRunning = 0;
+		let totalAwaitingUntil: number | null = null;
+		let totalBlocked: number | null = null;
+		let totalPlan: number | null = null;
+		for (const queue of overview.queues) {
+			const live = {
+				awaiting_plan: queue.sources.reduce<number | null>(
+					(sum, source) =>
+						source.awaiting_plan === null
+							? sum
+							: (sum ?? 0) + source.awaiting_plan,
+					null,
+				),
+				queued: queue.sources.reduce(
+					(sum, source) => sum + (source.state === "ok" ? source.queued : 0),
+					0,
+				),
+				running: queue.sources.reduce(
+					(sum, source) => sum + (source.state === "ok" ? source.running : 0),
+					0,
+				),
+				awaiting_session: queue.sources.reduce<number | null>(
+					(sum, source) =>
+						source.awaiting_session === null
+							? sum
+							: (sum ?? 0) + source.awaiting_session,
+					null,
+				),
+				blocked: queue.sources.reduce<number | null>(
+					(sum, source) =>
+						source.blocked === null ? sum : (sum ?? 0) + source.blocked,
+					null,
+				),
+			};
+			// A slow trend, not per-sample noise; the phase follows absolute time
+			// so the 24h and 7d views agree about the same instant.
+			const wave = Math.sin(
+				((end.getTime() - Date.parse(bucket)) / WAVE_PERIOD_MS) * Math.PI * 2 +
+					queue.key.length * 0.7,
+			);
+			const queued = Math.max(
+				0,
+				Math.round(live.queued + wave * Math.max(2, live.queued * 0.6)),
+			);
+			const running = Math.max(0, Math.round(live.running + wave));
+			totalQueued += queued;
+			totalRunning += running;
+			totalPlan =
+				live.awaiting_plan === null
+					? totalPlan
+					: (totalPlan ?? 0) +
+						Math.max(0, Math.round(live.awaiting_plan + wave * 4));
+			totalAwaitingUntil =
+				live.awaiting_session === null
+					? totalAwaitingUntil
+					: (totalAwaitingUntil ?? 0) +
+						Math.max(0, Math.round(live.awaiting_session + wave));
+			totalBlocked =
+				live.blocked === null
+					? totalBlocked
+					: (totalBlocked ?? 0) + Math.max(0, Math.round(live.blocked + wave));
+			samples.push({
+				bucket_start: bucket,
+				consumer_group: queue.key,
+				awaiting_plan:
+					live.awaiting_plan === null
+						? null
+						: Math.max(0, Math.round(live.awaiting_plan + wave * 4)),
+				queued,
+				running,
+				awaiting_session:
+					live.awaiting_session === null
+						? null
+						: Math.max(0, Math.round(live.awaiting_session + wave)),
+				blocked: live.blocked,
+				failed_24h: queue.failed_24h,
+				oldest_wait_seconds: queue.oldest_wait_seconds,
+			});
+		}
+		samples.push({
+			bucket_start: bucket,
+			consumer_group: "total",
+			awaiting_plan: totalPlan,
+			queued: totalQueued,
+			running: totalRunning,
+			awaiting_session: totalAwaitingUntil,
+			blocked: totalBlocked,
+			failed_24h: overview.failed_24h,
+			oldest_wait_seconds: 60,
+		});
+	}
+	// Oldest first, like the endpoint's `ORDER BY bucket_start ASC`.
+	samples.sort((left, right) =>
+		left.bucket_start.localeCompare(right.bucket_start),
+	);
+	return {
+		window,
+		bucket_seconds: stepMinutes * 60,
+		generated_at: NOW,
+		samples,
+	};
+}
+
 function buildAdminJobs(): DemoJobsModel {
 	const demoNow = new Date(NOW);
 	const activityWindowEnd = new Date(demoNow);
@@ -1808,145 +1937,152 @@ function buildAdminJobs(): DemoJobsModel {
 		},
 	};
 
+	const overview: AdminJobsOverviewResponse = {
+		queued: 1,
+		running: 2,
+		failed_24h: 1,
+		succeeded_24h: 19,
+		generated_at: "2026-07-08T09:58:00+08:00",
+		queues: [
+			{
+				key: "star",
+				label: "星标与账号采集",
+				oldest_wait_seconds: 12,
+				failed_24h: 0,
+				sources: [
+					{
+						source: "job_tasks",
+						state: "ok",
+						awaiting_plan: null,
+						queued: 0,
+						running: 1,
+						awaiting_session: 0,
+						blocked: null,
+					},
+					{
+						source: "star_sync_epochs",
+						state: "ok",
+						awaiting_plan: null,
+						queued: 1,
+						running: 0,
+						awaiting_session: null,
+						blocked: null,
+					},
+				],
+			},
+			{
+				key: "release",
+				label: "Release 同步与仓库刷新",
+				oldest_wait_seconds: 48,
+				failed_24h: 0,
+				sources: [
+					{
+						source: "job_tasks",
+						state: "ok",
+						awaiting_plan: null,
+						queued: 0,
+						running: 0,
+						awaiting_session: 0,
+						blocked: null,
+					},
+					{
+						source: "repo_release_work_items",
+						state: "ok",
+						awaiting_plan: null,
+						queued: 2,
+						running: 0,
+						awaiting_session: null,
+						blocked: null,
+					},
+					{
+						source: "repo_release_backoff",
+						state: "ok",
+						awaiting_plan: null,
+						queued: 1,
+						running: 0,
+						awaiting_session: null,
+						blocked: null,
+					},
+				],
+			},
+			{
+				key: "brief",
+				label: "日报",
+				oldest_wait_seconds: 120,
+				failed_24h: 0,
+				sources: [
+					{
+						source: "job_tasks",
+						state: "ok",
+						awaiting_plan: null,
+						queued: 0,
+						running: 1,
+						awaiting_session: 0,
+						blocked: null,
+					},
+					{
+						source: "briefs_backlog",
+						state: "ok",
+						awaiting_plan: 2,
+						queued: 0,
+						running: 0,
+						awaiting_session: null,
+						blocked: null,
+					},
+				],
+			},
+			{
+				key: "polish",
+				label: "润色",
+				oldest_wait_seconds: 96,
+				failed_24h: 1,
+				sources: [
+					{
+						source: "job_tasks",
+						state: "ok",
+						awaiting_plan: null,
+						queued: 0,
+						running: 0,
+						awaiting_session: 0,
+						blocked: null,
+					},
+					{
+						source: "content_work_items",
+						state: "ok",
+						awaiting_plan: null,
+						queued: 3,
+						running: 0,
+						awaiting_session: null,
+						blocked: 1,
+					},
+				],
+			},
+			{
+				key: "ops",
+				label: "运维",
+				oldest_wait_seconds: null,
+				failed_24h: 0,
+				sources: [
+					{
+						source: "job_tasks",
+						state: "ok",
+						awaiting_plan: null,
+						queued: 0,
+						running: 0,
+						awaiting_session: 0,
+						blocked: null,
+					},
+				],
+			},
+		],
+	};
 	return {
-		overview: {
-			queued: 1,
-			running: 2,
-			failed_24h: 1,
-			succeeded_24h: 19,
-			generated_at: "2026-07-08T09:58:00+08:00",
-			queues: [
-				{
-					key: "star",
-					label: "星标与账号采集",
-					oldest_wait_seconds: 12,
-					failed_24h: 0,
-					sources: [
-						{
-							source: "job_tasks",
-							state: "ok",
-							awaiting_plan: null,
-							queued: 0,
-							running: 1,
-							awaiting_session: 0,
-							blocked: null,
-						},
-						{
-							source: "star_sync_epochs",
-							state: "ok",
-							awaiting_plan: null,
-							queued: 1,
-							running: 0,
-							awaiting_session: null,
-							blocked: null,
-						},
-					],
-				},
-				{
-					key: "release",
-					label: "Release 同步与仓库刷新",
-					oldest_wait_seconds: 48,
-					failed_24h: 0,
-					sources: [
-						{
-							source: "job_tasks",
-							state: "ok",
-							awaiting_plan: null,
-							queued: 0,
-							running: 0,
-							awaiting_session: 0,
-							blocked: null,
-						},
-						{
-							source: "repo_release_work_items",
-							state: "ok",
-							awaiting_plan: null,
-							queued: 2,
-							running: 0,
-							awaiting_session: null,
-							blocked: null,
-						},
-						{
-							source: "repo_release_backoff",
-							state: "ok",
-							awaiting_plan: null,
-							queued: 1,
-							running: 0,
-							awaiting_session: null,
-							blocked: null,
-						},
-					],
-				},
-				{
-					key: "brief",
-					label: "日报",
-					oldest_wait_seconds: 120,
-					failed_24h: 0,
-					sources: [
-						{
-							source: "job_tasks",
-							state: "ok",
-							awaiting_plan: null,
-							queued: 0,
-							running: 1,
-							awaiting_session: 0,
-							blocked: null,
-						},
-						{
-							source: "briefs_backlog",
-							state: "ok",
-							awaiting_plan: 2,
-							queued: 0,
-							running: 0,
-							awaiting_session: null,
-							blocked: null,
-						},
-					],
-				},
-				{
-					key: "polish",
-					label: "润色",
-					oldest_wait_seconds: 96,
-					failed_24h: 1,
-					sources: [
-						{
-							source: "job_tasks",
-							state: "ok",
-							awaiting_plan: null,
-							queued: 0,
-							running: 0,
-							awaiting_session: 0,
-							blocked: null,
-						},
-						{
-							source: "content_work_items",
-							state: "ok",
-							awaiting_plan: null,
-							queued: 3,
-							running: 0,
-							awaiting_session: null,
-							blocked: 1,
-						},
-					],
-				},
-				{
-					key: "ops",
-					label: "运维",
-					oldest_wait_seconds: null,
-					failed_24h: 0,
-					sources: [
-						{
-							source: "job_tasks",
-							state: "ok",
-							awaiting_plan: null,
-							queued: 0,
-							running: 0,
-							awaiting_session: 0,
-							blocked: null,
-						},
-					],
-				},
-			],
+		overview,
+		queueHistory: {
+			"24h": buildQueueHistory(overview, "24h", 288, 5),
+			// The server serves 7d at five-minute buckets; 12h waves keep their
+			// shape once 2016 points are drawn into a few hundred pixels.
+			"7d": buildQueueHistory(overview, "7d", 2016, 5),
 		},
 		realtimeTasks,
 		scheduledRuns,

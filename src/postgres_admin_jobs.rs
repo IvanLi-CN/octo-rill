@@ -171,18 +171,18 @@ pub(super) async fn overview(
 
 /// One queue-depth source for a single consumer group.
 #[derive(Debug, Serialize)]
-struct AdminJobQueueSource {
-    source: &'static str,
+pub(crate) struct AdminJobQueueSource {
+    pub(crate) source: &'static str,
     /// `ok` or `unavailable`. An unavailable source's counts are meaningless:
     /// readers must not treat them as "no work".
-    state: &'static str,
+    pub(crate) state: &'static str,
     /// Set once a task factory can report eligible-but-unplanned work.
-    awaiting_plan: Option<i64>,
-    queued: i64,
-    running: i64,
+    pub(crate) awaiting_plan: Option<i64>,
+    pub(crate) queued: i64,
+    pub(crate) running: i64,
     /// Set once the runtime produces that state.
-    awaiting_session: Option<i64>,
-    blocked: Option<i64>,
+    pub(crate) awaiting_session: Option<i64>,
+    pub(crate) blocked: Option<i64>,
 }
 
 impl AdminJobQueueSource {
@@ -208,12 +208,12 @@ impl AdminJobQueueSource {
 
 /// Queue depth for one consumer group, in the shape the job center renders.
 #[derive(Debug, Serialize)]
-struct AdminJobQueueView {
-    key: &'static str,
-    label: &'static str,
-    oldest_wait_seconds: Option<i64>,
-    failed_24h: Option<i64>,
-    sources: Vec<AdminJobQueueSource>,
+pub(crate) struct AdminJobQueueView {
+    pub(crate) key: &'static str,
+    pub(crate) label: &'static str,
+    pub(crate) oldest_wait_seconds: Option<i64>,
+    pub(crate) failed_24h: Option<i64>,
+    pub(crate) sources: Vec<AdminJobQueueSource>,
 }
 
 /// Job-task depth per consumer group.
@@ -248,7 +248,7 @@ const CONTENT_WORK_STATUS_SQL: &str = "SELECT status, COUNT(*)::bigint FROM publ
 ///
 /// Each source keeps its own availability: a failing side query must not turn
 /// the whole view into zeros.
-async fn collect_queue_view(
+pub(crate) async fn collect_queue_view(
     pool: &PgPool,
     state: &PostgresServerState,
     since: DateTime<Utc>,
@@ -698,6 +698,10 @@ pub(super) struct RealtimeTasksQuery {
     task_group: Option<String>,
     /// Consumer group key, from the queue view's drill-down.
     consumer_group: Option<String>,
+    /// Lower bound on `created_at`, in RFC 3339. The queue detail page sets it
+    /// to the same 24h edge its counters use, so its list and its
+    /// "近 24h 失败" number describe one interval.
+    created_since: Option<DateTime<Utc>>,
     page: Option<i64>,
     page_size: Option<i64>,
 }
@@ -709,6 +713,7 @@ struct TaskFilters {
     exclude_task_type: String,
     task_group: String,
     consumer_group: String,
+    created_since: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, FromRow)]
@@ -816,6 +821,7 @@ pub(super) async fn realtime_tasks(
         exclude_task_type: query.exclude_task_type.unwrap_or_default(),
         task_group: query.task_group.unwrap_or_else(|| "all".to_owned()),
         consumer_group: query.consumer_group.unwrap_or_default(),
+        created_since: query.created_since,
     };
     match load_realtime_tasks(&state.runtime.pool, &filters, page_size, offset).await {
         Ok((items, total)) => Json(json!({
@@ -884,6 +890,9 @@ fn push_task_filters(query: &mut QueryBuilder<'_, Postgres>, filters: &TaskFilte
     }
     if let Some(task_types) = task_group_task_types(&filters.task_group) {
         push_in_list(query, " AND task_type IN ", task_types.into_iter());
+    }
+    if let Some(since) = filters.created_since {
+        query.push(" AND created_at >= ").push_bind(since);
     }
     if !filters.consumer_group.is_empty() && filters.consumer_group != "all" {
         // An unknown group resolves to an empty list: fail closed rather than

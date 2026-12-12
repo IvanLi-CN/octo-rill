@@ -140,7 +140,7 @@ mod tests {
 
     #[test]
     fn postgres_migrator_has_an_independent_baseline() {
-        assert_eq!(MIGRATOR.iter().count(), 33);
+        assert_eq!(MIGRATOR.iter().count(), 34);
         assert_eq!(MIGRATOR.iter().next().expect("baseline").version, 1);
         let content_claim = MIGRATOR
             .iter()
@@ -166,6 +166,16 @@ mod tests {
             release_sort
                 .sql
                 .contains("COALESCE(published_at, created_at, updated_at)")
+        );
+        let queue_samples = MIGRATOR
+            .iter()
+            .find(|migration| migration.version == 34)
+            .expect("queue depth samples migration");
+        assert!(queue_samples.sql.contains("queue_depth_samples"));
+        assert!(
+            queue_samples
+                .sql
+                .contains("PRIMARY KEY (bucket_start, consumer_group)")
         );
         let admin_sort = MIGRATOR
             .iter()
