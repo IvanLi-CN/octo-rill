@@ -745,6 +745,34 @@ test("detail smart loading replaces content with the polish placeholder", async 
 	).toBeVisible();
 });
 
+test("detail retry swaps the error panel for the polish placeholder", async ({
+	page,
+}) => {
+	const smartResolveGate = createPendingGate();
+	await installApiMocks(page, {
+		releaseDetailSmartInitialStatus: "error",
+		smartResolveGate: smartResolveGate.wait,
+	});
+
+	await page.goto("/?tab=briefs&release=123");
+	const dialog = page.getByRole("dialog", { name: "Release 详情" });
+	await expect(dialog.getByRole("alert")).toBeVisible();
+	await dialog.getByRole("button", { name: "重试润色" }).click();
+
+	// While the retry is in flight the error surface must be gone, and the
+	// original notes must not stand in for the pending polish result.
+	await expect(dialog.locator("[data-polish-pending]")).toBeVisible();
+	await expect(
+		dialog.getByText("正在重新润色，请稍候。", { exact: true }),
+	).toBeVisible();
+	await expect(dialog.getByRole("alert")).toHaveCount(0);
+	await expect(dialog.getByRole("button", { name: "重试润色" })).toHaveCount(0);
+	await expect(dialog.getByText("fix A", { exact: true })).toHaveCount(0);
+
+	smartResolveGate.release();
+	await expect(dialog.getByRole("heading", { name: "润色 123" })).toBeVisible();
+});
+
 test("shared markdown compacts raw GitHub links and keeps long links wrapped", async ({
 	page,
 }) => {
