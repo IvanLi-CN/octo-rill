@@ -2021,9 +2021,11 @@ function buildAdminJobs(): DemoJobsModel {
 						blocked: null,
 					},
 					{
+						// One unreadable source keeps the "来源不可用" badge and the
+						// per-source failure rendering in the demo data.
 						source: "briefs_backlog",
-						state: "ok",
-						awaiting_plan: 2,
+						state: "unavailable",
+						awaiting_plan: null,
 						queued: 0,
 						running: 0,
 						awaiting_session: null,

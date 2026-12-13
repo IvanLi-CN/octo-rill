@@ -2978,7 +2978,8 @@ test("collection activity handoff keeps the selected map and list state", async 
 	// Playwright scrolls a target into view before clicking it. Bring the cell
 	// into view first so the assertion below measures the detail sheet's effect
 	// instead of the click's own scroll.
-	await activityCell.scrollIntoViewIfNeeded();
+	await activityCell.evaluate((el) => el.scrollIntoView({ block: "center" }));
+	await page.waitForTimeout(150);
 	const scrollBeforeDetail = await page.evaluate(() => window.scrollY);
 	const listRequestsBeforeDetail = listRequests.length;
 	const activityRequestsBeforeDetail = activityRequests.length;

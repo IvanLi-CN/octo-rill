@@ -285,12 +285,27 @@ export const AwaitingProducerStates: Story = {
 	args: { queues: awaitingProducerQueues, history: [] },
 	tags: ["job-queue-overview"],
 	play: async ({ canvasElement }) => {
-		const canvas = within(canvasElement);
 		// Sources without a producer report null: those states must read as
-		// 未接入, never as a zero.
-		expect(canvas.getAllByText("待编排 未接入")).toHaveLength(2);
-		expect(canvas.getAllByText("等待会话 未接入")).toHaveLength(2);
-		await expect(canvas.getByText("1 个来源不可用")).toBeVisible();
+		// 未接入, never as a zero. The total cell aggregates the same sources, so
+		// it reports them too rather than claiming a number it cannot know.
+		for (const key of ["total", "polish", "release"]) {
+			const cell = canvasElement.querySelector(
+				`[data-queue-overview-cell="${key}"]`,
+			);
+			expect(cell).not.toBeNull();
+			const scoped = within(cell as HTMLElement);
+			expect(scoped.getByText("待编排 未接入")).toBeVisible();
+			expect(scoped.getByText("等待会话 未接入")).toBeVisible();
+		}
+		// The total reports the release group's failed source; polish has none.
+		for (const key of ["total", "release"]) {
+			const cell = canvasElement.querySelector(
+				`[data-queue-overview-cell="${key}"]`,
+			);
+			expect(
+				within(cell as HTMLElement).getByText("1 个来源不可用"),
+			).toBeVisible();
+		}
 	},
 };
 
