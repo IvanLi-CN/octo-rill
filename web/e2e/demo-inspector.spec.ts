@@ -1172,6 +1172,9 @@ test("settings scene share url preserves existing route query", async ({
 test("webhook demo inspector exposes every management state", async ({
 	page,
 }) => {
+	// Twelve scenarios, each one a select plus a route round-trip; the default 30s
+	// budget expires on a slow runner.
+	test.slow();
 	await page.goto(
 		"/settings?section=my-releases&demo=settings-my-releases&d_persona=member",
 	);
