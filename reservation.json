@@ -1,17 +1,17 @@
 {
   "artifact_digest": null,
-  "attempts": 0,
+  "attempts": 1,
   "created_at": "2026-12-13T15:43:40Z",
   "deploy_receipt": null,
-  "merge_sha": null,
+  "merge_sha": "23e44f2eaac06126df78afce42b0b4522dcba4ce",
   "owner": "IvanLi-CN",
   "policy_version": 1,
   "release_url": null,
   "reservation_id": "v2.98.1",
   "schema_version": 1,
   "source_sha": "093dec19e6dd062fc4257b1312eb80c3e76adbc8",
-  "state": "claimed",
+  "state": "bound",
   "target": "patch",
-  "updated_at": "2026-12-13T15:43:40Z",
+  "updated_at": "2026-12-13T15:54:19Z",
   "version": "2.98.1"
 }
