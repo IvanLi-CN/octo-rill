@@ -112,14 +112,39 @@
 
 ## 验收
 
-- VER-QH-SAMPLE：采样循环每分钟写入一行每消费组；同一分钟重复采样后行数不增加，数值取最后一次。
-- VER-QH-UNAVAILABLE：某来源不可用时该组当分钟无采样；其余组与合计行照常写入。
-- VER-QH-NULLS：未接入分段的采样值为 `null`，前端图例显示“未接入”，曲线不出现该段。
-- VER-QH-PRUNE：保留期之外的行被删除，保留期之内的行不受影响。
-- VER-QH-WINDOW：`window=7d` 返回更长的窗口且 `bucket_seconds` 为 300；`24h` 为 60；`window=30d` 返回 400。
-- VER-QH-FOLD：同一 `7d` 窗口内同一消费组同一 5 分钟区间的多条样本折叠为一条，取最后一条；未知分段折叠后仍为 `null`。
-- VER-QH-GRID：顶部渲染合计 + 全部消费组，顺序与声明一致；每格含当前分段与历史曲线。
-- VER-QH-SOURCES：切换窗口后只发出历史请求，不发出 `overview` 请求。
+每条验收标注证据级别：**unit** 为纯函数测试，**db** 为在一次性 PostgreSQL 上验证 SQL 语义，**e2e** 为浏览器驱动真实界面，**code** 为没有自动化用例、只由实现结构保证。本仓库没有管理端 HTTP 测试脚手架；接口的状态码映射是 handler 里一个 `else` 分支，因此 `unit` 条目不再另设 HTTP 用例，映射本身按 `code` 记账。
+
+- VER-QH-CADENCE（unit）：间隔与保留期是常量，不读取任何设置；样本归属于其所在分钟（`bucket_start` 截断秒与纳秒），所以两个实例在同一分钟写入同一主键。
+- VER-QH-SAMPLE（db）：采样循环每分钟写入一行每消费组；同一分钟重复采样后行数不增加，数值取最后一次。
+- VER-QH-UNAVAILABLE（unit）：某来源不可用时该组当分钟无采样；其余组与合计行照常写入。
+- VER-QH-NULLS（unit + e2e）：未接入分段的采样值为 `null`，前端图例显示“未接入”，曲线不出现该段；采样里出现 `null` 时该点留空，不落为 0。
+- VER-QH-PRUNE（db）：保留期之外的行被删除，保留期之内的行不受影响。
+- VER-QH-WINDOW（unit）：`24h` 解析为 60 秒桶、`7d` 为 300 秒桶，且响应体自带 `window` 与 `bucket_seconds`；未知窗口（`30d`、`1h`、空串、大小写不符）一律解析为 `None`，不退回默认窗口。
+- VER-QH-WINDOW-STATUS（code）：上述 `None` 在 handler 里唯一对应 400 `unknown_window`。
+- VER-QH-FOLD（db）：同一 `7d` 窗口内同一消费组同一 5 分钟区间的多条样本折叠为一条，取最后一条；未知分段折叠后仍为 `null`。
+- VER-QH-TOTAL-UNKNOWN（unit）：任一消费组不可读时，合计行的工作分段记为未知；一组都不可读时该时间片不写入任何行，而不是写入零值合计。
+- VER-QH-ISOLATION（code）：采样与清理失败只记日志并继续（`queue depth sample write failed; continuing` / `prune failed; continuing`），且采样跑在自己的 tokio 任务里，不参与任务领取与 `overview` 响应路径。
+- VER-QH-DUAL-SOURCE（e2e）：面板同时呈现即时分段与历史曲线，并明写“分段是打开页面时的即时值；曲线是队列采样历史……两者不同源，最多相差一个采样间隔”。
+- VER-QH-CURSOR（unit + e2e）：光标位置按各图自身的采样点解析（某组缺一分钟不会让他组的曲线错位）；悬停任一张图时全部图表共用一条纵向游标。
+- VER-QH-GRID（e2e）：顶部渲染合计 + 全部消费组，顺序与声明一致；每格含当前分段与历史曲线。
+- VER-QH-SOURCES（e2e）：切换窗口后只发出历史请求，不发出 `overview` 请求。
+
+### 需求与验收对应
+
+| 需求 | 验收 |
+| - | - |
+| REQ-QH-001 采样与保留期是概念属性 | VER-QH-CADENCE |
+| REQ-QH-002 按 `(bucket_start, consumer_group)` 幂等写入 | VER-QH-CADENCE、VER-QH-SAMPLE |
+| REQ-QH-003 来源失败则该组不写、合计行照写 | VER-QH-UNAVAILABLE |
+| REQ-QH-004 未报告分段保持 `null`，读取端不得当 0 | VER-QH-NULLS |
+| REQ-QH-005 采样与清理失败只记日志 | VER-QH-ISOLATION |
+| REQ-QH-006 只接受 `24h`/`7d`，其他失败关闭 | VER-QH-WINDOW、VER-QH-WINDOW-STATUS |
+| REQ-QH-007 合计行由服务端写入 | VER-QH-TOTAL-UNKNOWN、VER-QH-FOLD |
+| REQ-QH-008 固定网格与声明顺序，图例即下钻入口 | VER-QH-GRID |
+| REQ-QH-009 同时呈现即时与历史并说明不同源 | VER-QH-DUAL-SOURCE |
+| REQ-QH-010 切窗口只重取历史 | VER-QH-SOURCES |
+| REQ-QH-011 共用一条纵向游标，按各图采样点解析 | VER-QH-CURSOR |
+| REQ-QH-012 任一组不可读则合计工作分段未知；一组不可读则不写行 | VER-QH-TOTAL-UNKNOWN |
 
 ## Related ADRs
 

@@ -18,6 +18,7 @@
 		"test:storybook": "vitest --project=storybook --run",
 		"test:repo-identity-overflow": "vitest --project=storybook --run -t 'Mobile repo identity'",
 		"test:day-groups": "bun run scripts/test-day-groups.ts",
+		"test:queue-depth-model": "bun run scripts/test-queue-depth-model.ts",
 		"test:embedded-version": "bun run scripts/test-embedded-version.ts",
 		"test:pwa-build-contract": "bun ./scripts/test-pwa-build-contract.mjs"
 	},
