@@ -1,8 +1,15 @@
-import { createFileRoute, Outlet, useRouter } from "@tanstack/react-router";
+import {
+	createFileRoute,
+	Outlet,
+	useRouter,
+	useRouterState,
+} from "@tanstack/react-router";
 
 import { JobQueuePanel } from "@/admin/JobQueuePanel";
 import {
 	type AdminJobsRouteState,
+	ADMIN_JOBS_BASE_PATH,
+	ADMIN_JOBS_AI_RECORDS_PATH,
 	buildAdminJobsRouteUrl,
 } from "@/admin/jobsRouteState";
 
@@ -19,13 +26,25 @@ export const Route = createFileRoute("/admin/jobs")({
  */
 function AdminJobsLayout() {
 	const router = useRouter();
+	const pathname = useRouterState({
+		select: (state) => state.location.pathname,
+	});
+	// Depth describes the job center's own queues. The AI record browser and the
+	// per-group detail pages are read-only views reached from it, so they keep
+	// their own header instead of repeating the whole overview.
+	const showsQueueDepth =
+		!pathname.startsWith(ADMIN_JOBS_AI_RECORDS_PATH) &&
+		!pathname.startsWith(`${ADMIN_JOBS_BASE_PATH}/queues`);
+
 	return (
 		<div className="space-y-4">
-			<JobQueuePanel
-				navigate={(next: AdminJobsRouteState) => {
-					void router.navigate({ href: buildAdminJobsRouteUrl(next) });
-				}}
-			/>
+			{showsQueueDepth ? (
+				<JobQueuePanel
+					navigate={(next: AdminJobsRouteState) => {
+						void router.navigate({ href: buildAdminJobsRouteUrl(next) });
+					}}
+				/>
+			) : null}
 			<Outlet />
 		</div>
 	);
