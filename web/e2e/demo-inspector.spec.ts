@@ -863,6 +863,9 @@ test("demo admin jobs status filters stay inside the mock runtime", async ({
 test("admin jobs inspector replays independent content and llm surface state", async ({
 	page,
 }) => {
+	// Two surface switches, a route round-trip and a full reload: past the default
+	// 30s budget on a slow runner.
+	test.slow();
 	await page.goto(
 		"/admin/jobs/ai-records?demo=admin-jobs-running&d_persona=admin",
 	);
