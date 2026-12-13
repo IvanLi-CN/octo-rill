@@ -1,17 +1,17 @@
 {
-  "artifact_digest": null,
-  "attempts": 0,
+  "artifact_digest": "sha256:8d5bd1963e49f71b8af5c937c80126d14bb0cb6055843cfd4899fd7ae51c7bd7",
+  "attempts": 1,
   "created_at": "2026-12-13T04:54:10Z",
   "deploy_receipt": null,
-  "merge_sha": null,
+  "merge_sha": "1b93e0bbed3fc39714f4a294fa137fad27da3ed4",
   "owner": "IvanLi-CN",
   "policy_version": 1,
-  "release_url": null,
+  "release_url": "https://github.com/IvanLi-CN/octo-rill/releases/tag/v2.98.0",
   "reservation_id": "v2.98.0",
   "schema_version": 1,
   "source_sha": "d83984ef5a3634b6cd9da684dba9b9d3025b642d",
-  "state": "claimed",
+  "state": "released",
   "target": "minor",
-  "updated_at": "2026-12-13T04:54:10Z",
+  "updated_at": "2026-12-13T09:05:25Z",
   "version": "2.98.0"
 }
