@@ -357,6 +357,23 @@ fn resolve_window(key: Option<&str>) -> Option<HistoryWindow> {
     }
 }
 
+/// The response body for one window.
+///
+/// `bucket_seconds` is what the rows were folded at, so a reader can label the
+/// axis without inferring the step from timestamps it has not seen yet.
+fn history_payload(
+    window: HistoryWindow,
+    generated_at: DateTime<Utc>,
+    samples: &[QueueHistoryRow],
+) -> serde_json::Value {
+    json!({
+        "window": window.key,
+        "bucket_seconds": window.bucket_seconds,
+        "generated_at": generated_at.to_rfc3339(),
+        "samples": samples,
+    })
+}
+
 #[derive(Debug, Serialize, sqlx::FromRow)]
 struct QueueHistoryRow {
     bucket_start: DateTime<Utc>,
@@ -441,13 +458,7 @@ pub(crate) async fn history(
     )
     .await
     {
-        Ok(rows) => Json(json!({
-            "window": window.key,
-            "bucket_seconds": window.bucket_seconds,
-            "generated_at": now.to_rfc3339(),
-            "samples": rows,
-        }))
-        .into_response(),
+        Ok(rows) => Json(history_payload(window, now, &rows)).into_response(),
         Err(error) => {
             warn!(%error, "PostgreSQL queue history read failed");
             (
@@ -633,5 +644,60 @@ mod tests {
             resolve_window(Some("30d")).is_none(),
             "unknown windows fail closed"
         );
+    }
+
+    #[test]
+    fn an_unknown_window_is_never_mapped_to_a_neighbour() {
+        // The handler turns `None` into 400. Anything that resolved here would be
+        // silently served at some other window instead.
+        for key in [Some("30d"), Some("1h"), Some(""), Some("24H"), Some("7D")] {
+            assert!(
+                resolve_window(key).is_none(),
+                "{key:?} must not resolve to a window"
+            );
+        }
+        assert_eq!(
+            resolve_window(Some("24h")).map(|window| window.bucket_seconds),
+            Some(60)
+        );
+        assert_eq!(
+            resolve_window(Some("7d")).map(|window| window.bucket_seconds),
+            Some(300)
+        );
+    }
+
+    #[test]
+    fn the_response_names_the_window_and_the_bucket_its_rows_were_folded_at() {
+        let generated_at = DateTime::parse_from_rfc3339("2026-12-13T09:00:00Z")
+            .expect("timestamp")
+            .with_timezone(&Utc);
+        let window = resolve_window(Some(HISTORY_7D)).expect("7d window");
+        let samples = [QueueHistoryRow {
+            bucket_start: generated_at,
+            consumer_group: "polish".to_string(),
+            awaiting_plan: None,
+            queued: 4,
+            running: 1,
+            awaiting_session: None,
+            blocked: Some(2),
+            failed_24h: Some(0),
+            oldest_wait_seconds: Some(30),
+        }];
+
+        let payload = history_payload(window, generated_at, &samples);
+
+        assert_eq!(payload["window"], json!(HISTORY_7D));
+        assert_eq!(
+            payload["bucket_seconds"],
+            json!(300),
+            "the client labels the axis from this, not from timestamp deltas"
+        );
+        assert_eq!(payload["samples"][0]["consumer_group"], json!("polish"));
+        assert_eq!(
+            payload["samples"][0]["awaiting_plan"],
+            json!(null),
+            "an uninstrumented segment stays null all the way to the response"
+        );
+        assert_eq!(payload["samples"][0]["blocked"], json!(2));
     }
 }

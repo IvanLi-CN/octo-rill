@@ -130,6 +130,17 @@ jobs:
             echo "No web/ package; skipping"
           fi
 
+      - name: Front-end queue depth model test (optional)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f web/package.json ]]; then
+            cd web
+            bun run test:queue-depth-model
+          else
+            echo "No web/ package; skipping"
+          fi
+
       - name: Front-end Storybook build (optional)
         shell: bash
         run: |

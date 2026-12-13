@@ -2510,6 +2510,11 @@ test("admin queue overview keeps each consumer group in a fixed grid cell", asyn
 
 	const grid = page.locator("[data-queue-overview-grid='true']");
 	await expect(grid).toBeVisible();
+	// The panel has to say the segments and the curves are not the same reading,
+	// or a segment that lags the curve reads as a contradiction.
+	await expect(
+		page.getByText("分段是打开页面时的即时值", { exact: false }),
+	).toBeVisible();
 	// The aggregate cell comes first and the groups follow in declaration order,
 	// so an operator can point at the same cell on every visit.
 	const cellKeys = await grid
