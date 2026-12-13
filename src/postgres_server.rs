@@ -269,6 +269,9 @@ pub async fn serve_postgres(config: AppConfig) -> Result<()> {
     } else {
         None
     };
+    // Queue depth history is observation only: the loop logs its own failures
+    // and never touches task state.
+    let queue_sampler = crate::postgres_queue_history::spawn(runtime.pool.clone(), state.clone());
     let app = Router::new()
         .route("/health", get(health))
         .route("/version", get(version))
@@ -361,6 +364,10 @@ pub async fn serve_postgres(config: AppConfig) -> Result<()> {
         .route(
             "/api/admin/jobs/overview",
             get(crate::postgres_admin_jobs::overview),
+        )
+        .route(
+            "/api/admin/jobs/queue-history",
+            get(crate::postgres_queue_history::history),
         )
         .route(
             "/api/admin/dashboard",
@@ -763,6 +770,7 @@ pub async fn serve_postgres(config: AppConfig) -> Result<()> {
     public_metrics_worker.abort();
     heartbeat.abort();
     session_cleanup.abort();
+    queue_sampler.abort();
     match worker.await {
         Ok(Ok(())) | Ok(Err(_)) => {}
         Err(error) => warn!(%error, "PostgreSQL worker task panicked"),

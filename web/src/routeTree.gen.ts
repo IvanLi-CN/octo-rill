@@ -40,6 +40,7 @@ import { Route as AdminJobsSubscriptionsRouteImport } from './routes/admin/jobs/
 import { Route as AdminJobsScheduledRouteImport } from './routes/admin/jobs/scheduled'
 import { Route as AdminJobsLlmRouteImport } from './routes/admin/jobs/llm'
 import { Route as OwnerRepoReleasesRouteImport } from './routes/$owner/$repo/releases'
+import { Route as AdminJobsQueuesRouteRouteImport } from './routes/admin/jobs/queues/route'
 import { Route as AdminJobsAiRecordsRouteRouteImport } from './routes/admin/jobs/ai-records/route'
 import { Route as FocusOrgOrgIndexRouteImport } from './routes/focus/org/$org/index'
 import { Route as AdminJobsAiRecordsIndexRouteImport } from './routes/admin/jobs/ai-records/index'
@@ -52,6 +53,7 @@ import { Route as OwnerRepoDiscussionsNumberRouteImport } from './routes/$owner/
 import { Route as AdminJobsTasksTaskIdRouteRouteImport } from './routes/admin/jobs/tasks/$taskId/route'
 import { Route as FocusRepoOwnerRepoIndexRouteImport } from './routes/focus/repo/$owner/$repo/index'
 import { Route as AdminJobsTasksTaskIdIndexRouteImport } from './routes/admin/jobs/tasks/$taskId/index'
+import { Route as AdminJobsQueuesGroupKeyIndexRouteImport } from './routes/admin/jobs/queues/$groupKey/index'
 import { Route as FocusRepoOwnerRepoReleasesRouteImport } from './routes/focus/repo/$owner/$repo/releases'
 import { Route as AdminJobsAiRecordsKindRecordIdRouteImport } from './routes/admin/jobs/ai-records/$kind/$recordId'
 import { Route as OwnerRepoReleasesTagTagRouteImport } from './routes/$owner/$repo/releases/tag/$tag'
@@ -245,6 +247,11 @@ const OwnerRepoReleasesRoute = OwnerRepoReleasesRouteImport.update({
 } as any).lazy(() =>
   import('./routes/$owner/$repo/releases.lazy').then((d) => d.Route),
 )
+const AdminJobsQueuesRouteRoute = AdminJobsQueuesRouteRouteImport.update({
+  id: '/queues',
+  path: '/queues',
+  getParentRoute: () => AdminJobsRouteRoute,
+} as any)
 const AdminJobsAiRecordsRouteRoute = AdminJobsAiRecordsRouteRouteImport.update({
   id: '/ai-records',
   path: '/ai-records',
@@ -331,6 +338,16 @@ const AdminJobsTasksTaskIdIndexRoute =
   } as any).lazy(() =>
     import('./routes/admin/jobs/tasks/$taskId/index.lazy').then((d) => d.Route),
   )
+const AdminJobsQueuesGroupKeyIndexRoute =
+  AdminJobsQueuesGroupKeyIndexRouteImport.update({
+    id: '/$groupKey/',
+    path: '/$groupKey/',
+    getParentRoute: () => AdminJobsQueuesRouteRoute,
+  } as any).lazy(() =>
+    import('./routes/admin/jobs/queues/$groupKey/index.lazy').then(
+      (d) => d.Route,
+    ),
+  )
 const FocusRepoOwnerRepoReleasesRoute =
   FocusRepoOwnerRepoReleasesRouteImport.update({
     id: '/releases',
@@ -399,6 +416,7 @@ export interface FileRoutesByFullPath {
   '/focus/repos': typeof FocusReposRouteWithChildren
   '/admin/': typeof AdminIndexRoute
   '/admin/jobs/ai-records': typeof AdminJobsAiRecordsRouteRouteWithChildren
+  '/admin/jobs/queues': typeof AdminJobsQueuesRouteRouteWithChildren
   '/$owner/$repo/releases': typeof OwnerRepoReleasesRouteWithChildren
   '/admin/jobs/llm': typeof AdminJobsLlmRoute
   '/admin/jobs/scheduled': typeof AdminJobsScheduledRoute
@@ -424,6 +442,7 @@ export interface FileRoutesByFullPath {
   '/$owner/$repo/releases/tag/$tag': typeof OwnerRepoReleasesTagTagRoute
   '/admin/jobs/ai-records/$kind/$recordId': typeof AdminJobsAiRecordsKindRecordIdRoute
   '/focus/repo/$owner/$repo/releases': typeof FocusRepoOwnerRepoReleasesRoute
+  '/admin/jobs/queues/$groupKey/': typeof AdminJobsQueuesGroupKeyIndexRoute
   '/admin/jobs/tasks/$taskId/': typeof AdminJobsTasksTaskIdIndexRoute
   '/focus/repo/$owner/$repo/': typeof FocusRepoOwnerRepoIndexRoute
   '/admin/jobs/tasks/$taskId/llm/$callId': typeof AdminJobsTasksTaskIdLlmCallIdRoute
@@ -443,6 +462,7 @@ export interface FileRoutesByTo {
   '/admin/users': typeof AdminUsersRoute
   '/bind/github': typeof BindGithubRoute
   '/admin': typeof AdminIndexRoute
+  '/admin/jobs/queues': typeof AdminJobsQueuesRouteRouteWithChildren
   '/admin/jobs/llm': typeof AdminJobsLlmRoute
   '/admin/jobs/scheduled': typeof AdminJobsScheduledRoute
   '/admin/jobs/subscriptions': typeof AdminJobsSubscriptionsRouteWithChildren
@@ -464,6 +484,7 @@ export interface FileRoutesByTo {
   '/$owner/$repo/releases/tag/$tag': typeof OwnerRepoReleasesTagTagRoute
   '/admin/jobs/ai-records/$kind/$recordId': typeof AdminJobsAiRecordsKindRecordIdRoute
   '/focus/repo/$owner/$repo/releases': typeof FocusRepoOwnerRepoReleasesRoute
+  '/admin/jobs/queues/$groupKey': typeof AdminJobsQueuesGroupKeyIndexRoute
   '/admin/jobs/tasks/$taskId': typeof AdminJobsTasksTaskIdIndexRoute
   '/focus/repo/$owner/$repo': typeof FocusRepoOwnerRepoIndexRoute
   '/admin/jobs/tasks/$taskId/llm/$callId': typeof AdminJobsTasksTaskIdLlmCallIdRoute
@@ -490,6 +511,7 @@ export interface FileRoutesById {
   '/focus/repos': typeof FocusReposRouteWithChildren
   '/admin/': typeof AdminIndexRoute
   '/admin/jobs/ai-records': typeof AdminJobsAiRecordsRouteRouteWithChildren
+  '/admin/jobs/queues': typeof AdminJobsQueuesRouteRouteWithChildren
   '/$owner/$repo/releases': typeof OwnerRepoReleasesRouteWithChildren
   '/admin/jobs/llm': typeof AdminJobsLlmRoute
   '/admin/jobs/scheduled': typeof AdminJobsScheduledRoute
@@ -515,6 +537,7 @@ export interface FileRoutesById {
   '/$owner/$repo/releases/tag/$tag': typeof OwnerRepoReleasesTagTagRoute
   '/admin/jobs/ai-records/$kind/$recordId': typeof AdminJobsAiRecordsKindRecordIdRoute
   '/focus/repo/$owner/$repo/releases': typeof FocusRepoOwnerRepoReleasesRoute
+  '/admin/jobs/queues/$groupKey/': typeof AdminJobsQueuesGroupKeyIndexRoute
   '/admin/jobs/tasks/$taskId/': typeof AdminJobsTasksTaskIdIndexRoute
   '/focus/repo/$owner/$repo/': typeof FocusRepoOwnerRepoIndexRoute
   '/admin/jobs/tasks/$taskId/llm/$callId': typeof AdminJobsTasksTaskIdLlmCallIdRoute
@@ -542,6 +565,7 @@ export interface FileRouteTypes {
     | '/focus/repos'
     | '/admin/'
     | '/admin/jobs/ai-records'
+    | '/admin/jobs/queues'
     | '/$owner/$repo/releases'
     | '/admin/jobs/llm'
     | '/admin/jobs/scheduled'
@@ -567,6 +591,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/releases/tag/$tag'
     | '/admin/jobs/ai-records/$kind/$recordId'
     | '/focus/repo/$owner/$repo/releases'
+    | '/admin/jobs/queues/$groupKey/'
     | '/admin/jobs/tasks/$taskId/'
     | '/focus/repo/$owner/$repo/'
     | '/admin/jobs/tasks/$taskId/llm/$callId'
@@ -586,6 +611,7 @@ export interface FileRouteTypes {
     | '/admin/users'
     | '/bind/github'
     | '/admin'
+    | '/admin/jobs/queues'
     | '/admin/jobs/llm'
     | '/admin/jobs/scheduled'
     | '/admin/jobs/subscriptions'
@@ -607,6 +633,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/releases/tag/$tag'
     | '/admin/jobs/ai-records/$kind/$recordId'
     | '/focus/repo/$owner/$repo/releases'
+    | '/admin/jobs/queues/$groupKey'
     | '/admin/jobs/tasks/$taskId'
     | '/focus/repo/$owner/$repo'
     | '/admin/jobs/tasks/$taskId/llm/$callId'
@@ -632,6 +659,7 @@ export interface FileRouteTypes {
     | '/focus/repos'
     | '/admin/'
     | '/admin/jobs/ai-records'
+    | '/admin/jobs/queues'
     | '/$owner/$repo/releases'
     | '/admin/jobs/llm'
     | '/admin/jobs/scheduled'
@@ -657,6 +685,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/releases/tag/$tag'
     | '/admin/jobs/ai-records/$kind/$recordId'
     | '/focus/repo/$owner/$repo/releases'
+    | '/admin/jobs/queues/$groupKey/'
     | '/admin/jobs/tasks/$taskId/'
     | '/focus/repo/$owner/$repo/'
     | '/admin/jobs/tasks/$taskId/llm/$callId'
@@ -903,6 +932,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OwnerRepoReleasesRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/admin/jobs/queues': {
+      id: '/admin/jobs/queues'
+      path: '/queues'
+      fullPath: '/admin/jobs/queues'
+      preLoaderRoute: typeof AdminJobsQueuesRouteRouteImport
+      parentRoute: typeof AdminJobsRouteRoute
+    }
     '/admin/jobs/ai-records': {
       id: '/admin/jobs/ai-records'
       path: '/ai-records'
@@ -987,6 +1023,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AdminJobsTasksTaskIdIndexRouteImport
       parentRoute: typeof AdminJobsTasksTaskIdRouteRoute
     }
+    '/admin/jobs/queues/$groupKey/': {
+      id: '/admin/jobs/queues/$groupKey/'
+      path: '/$groupKey'
+      fullPath: '/admin/jobs/queues/$groupKey/'
+      preLoaderRoute: typeof AdminJobsQueuesGroupKeyIndexRouteImport
+      parentRoute: typeof AdminJobsQueuesRouteRoute
+    }
     '/focus/repo/$owner/$repo/releases': {
       id: '/focus/repo/$owner/$repo/releases'
       path: '/releases'
@@ -1041,6 +1084,17 @@ const AdminJobsAiRecordsRouteRouteWithChildren =
     AdminJobsAiRecordsRouteRouteChildren,
   )
 
+interface AdminJobsQueuesRouteRouteChildren {
+  AdminJobsQueuesGroupKeyIndexRoute: typeof AdminJobsQueuesGroupKeyIndexRoute
+}
+
+const AdminJobsQueuesRouteRouteChildren: AdminJobsQueuesRouteRouteChildren = {
+  AdminJobsQueuesGroupKeyIndexRoute: AdminJobsQueuesGroupKeyIndexRoute,
+}
+
+const AdminJobsQueuesRouteRouteWithChildren =
+  AdminJobsQueuesRouteRoute._addFileChildren(AdminJobsQueuesRouteRouteChildren)
+
 interface AdminJobsSubscriptionsRouteChildren {
   AdminJobsSubscriptionsTaskIdRoute: typeof AdminJobsSubscriptionsTaskIdRoute
 }
@@ -1073,6 +1127,7 @@ const AdminJobsTasksTaskIdRouteRouteWithChildren =
 
 interface AdminJobsRouteRouteChildren {
   AdminJobsAiRecordsRouteRoute: typeof AdminJobsAiRecordsRouteRouteWithChildren
+  AdminJobsQueuesRouteRoute: typeof AdminJobsQueuesRouteRouteWithChildren
   AdminJobsLlmRoute: typeof AdminJobsLlmRoute
   AdminJobsScheduledRoute: typeof AdminJobsScheduledRoute
   AdminJobsSubscriptionsRoute: typeof AdminJobsSubscriptionsRouteWithChildren
@@ -1083,6 +1138,7 @@ interface AdminJobsRouteRouteChildren {
 
 const AdminJobsRouteRouteChildren: AdminJobsRouteRouteChildren = {
   AdminJobsAiRecordsRouteRoute: AdminJobsAiRecordsRouteRouteWithChildren,
+  AdminJobsQueuesRouteRoute: AdminJobsQueuesRouteRouteWithChildren,
   AdminJobsLlmRoute: AdminJobsLlmRoute,
   AdminJobsScheduledRoute: AdminJobsScheduledRoute,
   AdminJobsSubscriptionsRoute: AdminJobsSubscriptionsRouteWithChildren,

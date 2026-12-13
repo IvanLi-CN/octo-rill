@@ -388,6 +388,18 @@ pub(crate) const ADMIN_JOB_CONSUMER_GROUPS: &[AdminJobConsumerGroup] = &[
     },
 ];
 
+/// The aggregate row the job center and the queue history both show beside the
+/// per-group ones: every consumer group folded together.
+///
+/// It lives in the declaration because the history stores it per sample; a
+/// client that summed the groups itself would drop any group whose sources
+/// failed to answer and silently report a smaller total.
+pub(crate) const ADMIN_JOB_CONSUMER_TOTAL: AdminJobConsumerGroup = AdminJobConsumerGroup {
+    key: "total",
+    label: "合计",
+    task_types: &[],
+};
+
 /// What the worker has to spawn: one claim loop per group, with its allow-list.
 ///
 /// Keeping the plan in the declaration's file means a new group cannot be
