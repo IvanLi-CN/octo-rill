@@ -37,7 +37,7 @@
 
 - 迁移：`migrations_pg/0034_queue_depth_samples.sql`。
 - 后端：`src/postgres_queue_history.rs`（采样、保留期清理、历史读取）、`src/postgres_admin_jobs.rs`（队列视图字段对同 crate 可见）、`src/admin_job_groups.rs`（新增合计行声明）、`src/postgres_server.rs`（路由与采样循环装配）。
-- 前端：`web/src/admin/queueDepthModel.ts`（分段与折叠口径）、`web/src/admin/JobQueueOverview.tsx`（六格网格、共享游标与折线）、`web/src/admin/JobManagement.tsx`（历史请求与窗口状态）、`web/src/api.ts`。
+- 前端：`web/src/admin/queueDepthModel.ts`（分段与折叠口径）、`web/src/admin/JobQueueOverview.tsx`（六格网格、共享游标与折线）、`web/src/admin/JobQueuePanel.tsx`（历史请求、窗口状态与共享游标）、`web/src/api.ts`。
 - 演示与证据：demo fixtures/transport、Storybook story、Playwright 用例。
 
 ### Out of scope
@@ -58,7 +58,7 @@
 - REQ-QH-007：合计行是服务端写入的采样，而不是客户端对消费组求和；任一组 `failed_24h` 未知时合计的该字段为 `null`。
 - REQ-QH-008：任务中心顶部必须以固定网格呈现：第一格为合计，其余按 `admin_job_groups.rs` 的消费组声明顺序；每个格子保留当前五段数字与图例；图例数字即分段的下钻入口。
 - REQ-QH-009：界面上必须同时呈现即时分段与历史曲线，并说明两者不同源、最多相差一个采样间隔。
-- REQ-QH-011：同一面板内的所有历史曲线必须共用一条纵向游标；光标位置按各图自身的采样点解析，不得用跨组的扁平索引定位。
+- REQ-QH-011：同一面板内的所有历史曲线必须共用一条纵向游标；光标位置按各图自身的采样点解析，不得用跨组的扁平索引定位。详情浮层只出现在指针所在的那张图——六张同时展开会遮住曲线，且指针离开后必须全部清空。
 - REQ-QH-012：任一消费组不可读时，合计行的工作分段记为未知；一组都不可读时该时间片不写入任何行。
 - REQ-QH-010：切换 24 小时 / 7 天窗口只重新请求历史，不重新请求即时队列深度。
 
@@ -125,7 +125,7 @@
 - VER-QH-TOTAL-UNKNOWN（unit）：任一消费组不可读时，合计行的工作分段记为未知；一组都不可读时该时间片不写入任何行，而不是写入零值合计。
 - VER-QH-ISOLATION（code）：采样与清理失败只记日志并继续（`queue depth sample write failed; continuing` / `prune failed; continuing`），且采样跑在自己的 tokio 任务里，不参与任务领取与 `overview` 响应路径。
 - VER-QH-DUAL-SOURCE（e2e）：面板同时呈现即时分段与历史曲线，并明写“分段是打开页面时的即时值；曲线是队列采样历史……两者不同源，最多相差一个采样间隔”。
-- VER-QH-CURSOR（unit + e2e）：光标位置按各图自身的采样点解析（某组缺一分钟不会让他组的曲线错位）；悬停任一张图时全部图表共用一条纵向游标。
+- VER-QH-CURSOR（unit + e2e）：光标位置按各图自身的采样点解析（某组缺一分钟不会让他组的曲线错位）；悬停任一张图时全部图表画出同一条纵向游标，但只有指针所在的那张显示详情浮层；指针移出后浮层与游标全部消失。
 - VER-QH-GRID（e2e）：顶部渲染合计 + 全部消费组，顺序与声明一致；每格含当前分段与历史曲线。
 - VER-QH-SOURCES（e2e）：切换窗口后只发出历史请求，不发出 `overview` 请求。
 

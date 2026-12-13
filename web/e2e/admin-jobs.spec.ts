@@ -2413,23 +2413,28 @@ test("hovering any queue history chart drives one cursor across every chart", as
 
 	const label = page.locator("[data-queue-cursor-label]");
 	await expect(label).toBeVisible();
-	// Every chart paints the same instant, and carries the same tooltip label.
-	// Asserting the labels is what separates one shared cursor from six
-	// independent ones that each react to the pointer.
-	const tooltipLabels = page.locator(
-		".recharts-tooltip-wrapper[style*='visibility: visible'] .recharts-tooltip-label",
+	// Every chart paints the same instant, so the cards can be compared column by
+	// column. The cursor is the shared state; the detail overlay belongs to the
+	// one chart under the pointer, because six open overlays cover the curves.
+	const cursorLines = page.locator(
+		"[data-queue-history-chart] .recharts-reference-line-line",
 	);
 	await expect
-		.poll(() => tooltipLabels.count(), { timeout: 5_000 })
+		.poll(() => cursorLines.count(), { timeout: 5_000 })
 		.toBe(chartCount);
-	const distinct = new Set(await tooltipLabels.allInnerTexts());
-	expect(distinct.size).toBe(1);
+	const visibleTooltips = page.locator(
+		".recharts-tooltip-wrapper[style*='visibility: visible']",
+	);
+	await expect.poll(() => visibleTooltips.count(), { timeout: 5_000 }).toBe(1);
+	await expect(label).toHaveCount(1);
 
+	// Leaving clears every chart, including the ones the pointer never entered.
+	// A chart that keeps its overlay after the pointer leaves is the bug this
+	// asserts against.
 	await page.mouse.move(2, 2);
 	await expect(label).toHaveCount(0);
-	await expect(
-		page.locator(".recharts-tooltip-wrapper[style*='visibility: visible']"),
-	).toHaveCount(0);
+	await expect(visibleTooltips).toHaveCount(0);
+	await expect(cursorLines).toHaveCount(0);
 });
 
 test("switching a job tab does not reload the queue depth above it", async ({

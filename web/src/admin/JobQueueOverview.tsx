@@ -110,9 +110,6 @@ type HistoryCursor = { at: number; label: string } | null;
  */
 const CURSOR_TOOLTIP_OFFSET = 16;
 
-/** Every card shares one hovered instant, so the charts are compared column by column. */
-const QUEUE_HISTORY_SYNC_ID = "queue-history";
-
 export function HistoryChart({
 	samples,
 	emptyLabel,
@@ -166,8 +163,6 @@ export function HistoryChart({
 				<AreaChart
 					data={points}
 					margin={{ top: 4, right: 4, bottom: 0, left: 0 }}
-					syncId={QUEUE_HISTORY_SYNC_ID}
-					syncMethod="index"
 					onMouseMove={readCursor}
 					onMouseLeave={() => onCursorChange(null)}
 				>

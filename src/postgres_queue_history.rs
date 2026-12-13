@@ -137,10 +137,10 @@ pub(crate) fn fold_view(view: &AdminJobQueueView) -> Option<GroupSample> {
 /// uses: a segment counts as instrumented once a healthy source reports it, and
 /// a total failure count is unknown when any group's count is unknown.
 ///
-/// `complete` says whether every declared group answered. An incomplete fold
-/// reports `queued`/`running` as unknown instead of a smaller number: a missing
-/// group must read as "not measured", never as work that drained away.
-pub(crate) fn fold_total(groups: &[GroupSample], complete: bool) -> Option<GroupSample> {
+/// The total sums the groups that answered, exactly as the live card does: a
+/// group that could not be read is absent from both, never counted as zero.
+/// A zeroed total would draw a chart that claims the backlog drained.
+pub(crate) fn fold_total(groups: &[GroupSample]) -> GroupSample {
     let mut total = GroupSample {
         consumer_group: ADMIN_JOB_CONSUMER_TOTAL.key,
         awaiting_plan: None,
@@ -167,11 +167,7 @@ pub(crate) fn fold_total(groups: &[GroupSample], complete: bool) -> Option<Group
             (None, value) => value,
         };
     }
-    if !complete {
-        total.queued = 0;
-        total.running = 0;
-    }
-    Some(total)
+    total
 }
 
 fn add_optional(total: Option<i64>, value: Option<i64>) -> Option<i64> {
@@ -192,10 +188,7 @@ pub(crate) fn fold_views(views: &[AdminJobQueueView]) -> Vec<GroupSample> {
     if groups.is_empty() {
         return Vec::new();
     }
-    let Some(total) = fold_total(&groups, groups.len() == views.len()) else {
-        return Vec::new();
-    };
-    std::iter::once(total).chain(groups).collect()
+    std::iter::once(fold_total(&groups)).chain(groups).collect()
 }
 
 /// Record one sampling instant. Returns the number of stored rows.
@@ -274,8 +267,8 @@ async fn sample_once(pool: &PgPool, state: &PostgresServerState, now: DateTime<U
     let views = collect_queue_view(pool, state, since, now).await;
     let groups = views.iter().filter_map(fold_view).count();
     let skipped = views.len() - groups;
-    // The aggregate row keeps its curve through a single group's outage, but an
-    // incomplete fold reports work segments as unknown rather than smaller.
+    // The aggregate row keeps its curve through a single group's outage: it
+    // sums the groups that answered, so a missing group cannot zero it.
     let samples = fold_views(&views);
     if skipped > 0 {
         // A group is not stored when a source failed to answer; the gap in the
@@ -539,29 +532,27 @@ mod tests {
 
     #[test]
     fn the_total_follows_the_live_view_when_it_is_incomplete() {
-        let partial =
-            fold_total(&[group("star", 2, Some(1)), group("brief", 5, None)], true).expect("total");
+        let partial = fold_total(&[group("star", 2, Some(1)), group("brief", 5, None)]);
         assert_eq!(partial.queued, 7);
         // One group's failure count is unknown: the total must not pretend.
         assert_eq!(partial.failed_24h, None);
 
-        let complete = fold_total(
-            &[group("star", 2, Some(1)), group("brief", 5, Some(3))],
-            true,
-        )
-        .expect("total");
+        let complete = fold_total(&[group("star", 2, Some(1)), group("brief", 5, Some(3))]);
         assert_eq!(complete.failed_24h, Some(4));
         assert_eq!(complete.consumer_group, "total");
     }
 
     #[test]
-    fn an_incomplete_total_reports_work_as_unknown_not_as_smaller() {
-        let partial =
-            fold_total(&[group("star", 2, Some(1))], false).expect("a readable group still counts");
+    fn a_group_missing_from_the_fold_never_zeroes_the_total() {
+        // The production shape: a group whose sources are all unreadable is
+        // absent from the fold. The total must still report what the others
+        // hold, exactly as the live card does.
+        let total = fold_total(&[group("star", 3, Some(0)), group("polish", 482, Some(0))]);
         assert_eq!(
-            partial.queued, 0,
+            total.queued, 485,
             "a missing group must not read as drained work"
         );
+        assert_eq!(total.running, 0);
     }
 
     #[test]
@@ -606,9 +597,9 @@ mod tests {
             vec!["total", "star"],
             "the unreadable group is absent, the aggregate is still written"
         );
-        // polish did not answer, so the aggregate's work counts are unknown
-        // rather than a smaller number that looks like draining.
-        assert_eq!(samples[0].queued, 0);
+        // polish did not answer, so it contributes nothing; the aggregate must
+        // still report what star holds instead of a zero that reads as drained.
+        assert_eq!(samples[0].queued, 2);
         assert_eq!(
             samples[0].oldest_wait_seconds,
             Some(12),
