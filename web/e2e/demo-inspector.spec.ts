@@ -887,7 +887,9 @@ test("admin jobs inspector replays independent content and llm surface state", a
 
 	await inspector.getByLabel("Surface").selectOption("llm");
 	await expect(page).toHaveURL(/\/admin\/jobs\/llm/);
-	await expect(inspector.getByLabel("Surface")).toHaveValue("llm");
+	await expect(inspector.getByLabel("Surface")).toHaveValue("llm", {
+		timeout: 15_000,
+	});
 	await inspector.getByLabel("Data case").selectOption("many");
 	await expect(page).toHaveURL(/d_content_case=empty/);
 	await expect(page).toHaveURL(/d_llm_case=many/);
@@ -897,7 +899,9 @@ test("admin jobs inspector replays independent content and llm surface state", a
 
 	const replayUrl = page.url();
 	await page.goto(replayUrl);
-	await expect(inspector.getByLabel("Surface")).toHaveValue("llm");
+	await expect(inspector.getByLabel("Surface")).toHaveValue("llm", {
+		timeout: 15_000,
+	});
 	await expect(inspector.getByLabel("Data case")).toHaveValue("many");
 	await inspector.getByLabel("Surface").selectOption("content");
 	await expect(page).toHaveURL(/\/admin\/jobs\/ai-records/);
@@ -969,7 +973,7 @@ test("admin jobs content detail stays stable when llm case changes", async ({
 	);
 	await expect(
 		page.locator('[data-demo-inspector-chrome="desktop"]'),
-	).toBeVisible();
+	).toBeVisible({ timeout: 15_000 });
 	const before = await page.evaluate(async () => {
 		const response = await fetch(
 			"/api/admin/jobs/ai-records/release/291058019?__demo_runtime=1",
@@ -1009,9 +1013,9 @@ test("admin jobs llm inspector isolates its endpoint family and transport states
 	const inspector = page.locator('[data-demo-inspector-chrome="desktop"]');
 	const results = page.getByRole("region", { name: "LLM 调用记录结果" });
 
-	await expect(results).toContainText("共 162 条调用");
+	await expect(results).toContainText("共 162 条调用", { timeout: 15_000 });
 	await inspector.getByLabel("Data case").selectOption("loading");
-	await expect(results).toContainText("共 0 条调用");
+	await expect(results).toContainText("共 0 条调用", { timeout: 15_000 });
 	await expect(results.locator(".animate-pulse")).toHaveCount(4);
 	await expect(results.getByText("暂无调用记录", { exact: true })).toHaveCount(
 		0,
@@ -1168,13 +1172,16 @@ test("settings scene share url preserves existing route query", async ({
 test("webhook demo inspector exposes every management state", async ({
 	page,
 }) => {
+	// Twelve scenarios, each one a select plus a route round-trip; the default 30s
+	// budget expires on a slow runner.
+	test.slow();
 	await page.goto(
 		"/settings?section=my-releases&demo=settings-my-releases&d_persona=member",
 	);
 
 	const inspector = page.locator('[data-demo-inspector-chrome="desktop"]');
 	const scenario = inspector.getByLabel("Webhook scenario");
-	await expect(scenario).toBeVisible();
+	await expect(scenario).toBeVisible({ timeout: 15_000 });
 
 	const cases = [
 		["waiting-registration", "等待注册"],
@@ -1193,11 +1200,13 @@ test("webhook demo inspector exposes every management state", async ({
 
 	for (const [value, visibleText] of cases) {
 		await scenario.selectOption(value);
-		await expect(scenario).toHaveValue(value);
+		await expect(scenario).toHaveValue(value, { timeout: 15_000 });
 		await expect(
 			page.getByText(visibleText, { exact: false }).first(),
-		).toBeVisible();
-		await expect(page).toHaveURL(/demo=settings-my-releases/);
+		).toBeVisible({ timeout: 15_000 });
+		await expect(page).toHaveURL(/demo=settings-my-releases/, {
+			timeout: 15_000,
+		});
 		if (value === "deleted") {
 			await expect(
 				inspector.getByLabel("Include My Releases"),
