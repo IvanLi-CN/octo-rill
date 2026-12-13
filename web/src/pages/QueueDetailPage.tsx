@@ -5,7 +5,6 @@ import {
 	type AdminJobsQueueHistorySample,
 	type AdminJobsQueueView,
 	type AdminRealtimeTaskItem,
-	type MeResponse,
 	apiGetAdminJobsOverview,
 	apiGetAdminJobsQueueHistory,
 	apiGetAdminRealtimeTasks,
@@ -16,8 +15,6 @@ import {
 	type QueueSegmentState,
 	formatWait,
 } from "@/admin/queueDepthModel";
-import { AppMetaFooter } from "@/layout/AppMetaFooter";
-import { VersionUpdateNotice } from "@/layout/VersionUpdateNotice";
 import { Button } from "@/components/ui/button";
 import {
 	Card,
@@ -26,8 +23,6 @@ import {
 	CardHeader,
 	CardTitle,
 } from "@/components/ui/card";
-import { AppShell } from "@/layout/AppShell";
-import { AdminHeader } from "@/layout/AdminHeader";
 import { cn } from "@/lib/utils";
 
 const SEGMENT_LABELS: { state: QueueSegmentState; label: string }[] = [
@@ -256,11 +251,10 @@ function TaskRecords({
 }
 
 export function QueueDetailPage(props: {
-	me: MeResponse;
 	groupKey: string;
 	onBack: () => void;
 }) {
-	const { me, groupKey, onBack } = props;
+	const { groupKey, onBack } = props;
 	const [queue, setQueue] = useState<AdminJobsQueueView | null>(null);
 	const [loading, setLoading] = useState(true);
 	const [error, setError] = useState<string | null>(null);
@@ -363,140 +357,133 @@ export function QueueDetailPage(props: {
 	}, [loadTasks, tasksPage, tasksTotal]);
 
 	return (
-		<AppShell
-			header={<AdminHeader user={me.user} activeNav="jobs" />}
-			notice={<VersionUpdateNotice />}
-			footer={<AppMetaFooter />}
-			mobileChrome
-		>
-			<div className="space-y-4" data-testid="queue-detail-page">
-				<button
-					type="button"
-					onClick={onBack}
-					className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1 text-sm"
-				>
-					<ArrowLeft className="size-4" />
-					返回任务中心
-				</button>
+		<div className="space-y-4" data-testid="queue-detail-page">
+			<button
+				type="button"
+				onClick={onBack}
+				className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1 text-sm"
+			>
+				<ArrowLeft className="size-4" />
+				返回任务中心
+			</button>
 
-				<Card>
-					<CardHeader className="px-4 pb-3 sm:px-6">
-						<div className="flex flex-wrap items-baseline justify-between gap-2">
-							<div className="space-y-1">
-								<CardTitle>{queue?.label ?? groupKey}</CardTitle>
-								<CardDescription>
-									该消费组的队列来源与计数；分段是打开页面时的即时值。
-								</CardDescription>
-							</div>
-							<div className="flex items-center gap-3">
-								<span className="text-muted-foreground text-[11px]">
-									近 24h 失败 {queue?.failed_24h ?? "—"} · 最老等待{" "}
-									{formatWait(queue?.oldest_wait_seconds ?? null)}
-								</span>
-								<Button
-									type="button"
-									variant="ghost"
-									size="sm"
-									className="h-7 px-2"
-									onClick={() => {
-										void load();
-										void loadHistory();
-										void loadTasks();
-									}}
-									aria-label="重新读取该队列"
-								>
-									<RefreshCw
-										className={cn(
-											"size-3.5",
-											(loading || tasksLoading) && "animate-spin",
-										)}
-									/>
-								</Button>
-							</div>
-						</div>
-					</CardHeader>
-					<CardContent className="space-y-4 px-4 pb-4 pt-0 sm:px-6">
-						{error ? (
-							<p className="text-muted-foreground text-sm">{error}</p>
-						) : null}
-						<SourceTable
-							queue={queue}
-							loading={loading}
-							readFailed={error !== null}
-							aggregate={groupKey === "total"}
-						/>
-					</CardContent>
-				</Card>
-
-				<Card>
-					<CardHeader className="px-4 pb-3 sm:px-6">
-						<div className="flex flex-wrap items-baseline justify-between gap-2">
-							<CardTitle className="text-base">历史</CardTitle>
-							<div className="bg-muted inline-flex rounded-md p-0.5">
-								{(
-									[
-										["24h", "24 小时"],
-										["7d", "7 天"],
-									] as const
-								).map(([value, label]) => (
-									<button
-										key={value}
-										type="button"
-										aria-pressed={historyWindow === value}
-										onClick={() => setHistoryWindow(value)}
-										className={cn(
-											"rounded px-2 py-0.5 text-[11px] transition-colors",
-											historyWindow === value
-												? "bg-background text-foreground shadow-sm"
-												: "text-muted-foreground hover:text-foreground",
-										)}
-									>
-										{label}
-									</button>
-								))}
-							</div>
-						</div>
-					</CardHeader>
-					<CardContent className="space-y-2 px-4 pb-4 pt-0 sm:px-6">
-						<div data-queue-detail-chart="true">
-							<HistoryChart
-								samples={history ?? []}
-								emptyLabel={
-									historyError
-										? "历史不可用"
-										: history === null
-											? "加载历史…"
-											: "暂无采样"
-								}
-								cursor={null}
-								onCursorChange={() => {}}
-							/>
-						</div>
-					</CardContent>
-				</Card>
-
-				<Card>
-					<CardHeader className="px-4 pb-3 sm:px-6">
+			<Card>
+				<CardHeader className="px-4 pb-3 sm:px-6">
+					<div className="flex flex-wrap items-baseline justify-between gap-2">
 						<div className="space-y-1">
-							<CardTitle className="text-base">任务记录</CardTitle>
+							<CardTitle>{queue?.label ?? groupKey}</CardTitle>
 							<CardDescription>
-								该消费组最近 24
-								小时的任务，最新在前；失败与跳过保持原样，不做合并。
+								该消费组的队列来源与计数；分段是打开页面时的即时值。
 							</CardDescription>
 						</div>
-					</CardHeader>
-					<CardContent className="px-4 pb-4 pt-0 sm:px-6">
-						<TaskRecords
-							tasks={tasks}
-							error={tasksError}
-							total={tasksTotal}
-							page={tasksPage}
-							pageCount={Math.max(1, Math.ceil(tasksTotal / TASK_PAGE_SIZE))}
-							onPageChange={setTasksPage}
+						<div className="flex items-center gap-3">
+							<span className="text-muted-foreground text-[11px]">
+								近 24h 失败 {queue?.failed_24h ?? "—"} · 最老等待{" "}
+								{formatWait(queue?.oldest_wait_seconds ?? null)}
+							</span>
+							<Button
+								type="button"
+								variant="ghost"
+								size="sm"
+								className="h-7 px-2"
+								onClick={() => {
+									void load();
+									void loadHistory();
+									void loadTasks();
+								}}
+								aria-label="重新读取该队列"
+							>
+								<RefreshCw
+									className={cn(
+										"size-3.5",
+										(loading || tasksLoading) && "animate-spin",
+									)}
+								/>
+							</Button>
+						</div>
+					</div>
+				</CardHeader>
+				<CardContent className="space-y-4 px-4 pb-4 pt-0 sm:px-6">
+					{error ? (
+						<p className="text-muted-foreground text-sm">{error}</p>
+					) : null}
+					<SourceTable
+						queue={queue}
+						loading={loading}
+						readFailed={error !== null}
+						aggregate={groupKey === "total"}
+					/>
+				</CardContent>
+			</Card>
+
+			<Card>
+				<CardHeader className="px-4 pb-3 sm:px-6">
+					<div className="flex flex-wrap items-baseline justify-between gap-2">
+						<CardTitle className="text-base">历史</CardTitle>
+						<div className="bg-muted inline-flex rounded-md p-0.5">
+							{(
+								[
+									["24h", "24 小时"],
+									["7d", "7 天"],
+								] as const
+							).map(([value, label]) => (
+								<button
+									key={value}
+									type="button"
+									aria-pressed={historyWindow === value}
+									onClick={() => setHistoryWindow(value)}
+									className={cn(
+										"rounded px-2 py-0.5 text-[11px] transition-colors",
+										historyWindow === value
+											? "bg-background text-foreground shadow-sm"
+											: "text-muted-foreground hover:text-foreground",
+									)}
+								>
+									{label}
+								</button>
+							))}
+						</div>
+					</div>
+				</CardHeader>
+				<CardContent className="space-y-2 px-4 pb-4 pt-0 sm:px-6">
+					<div data-queue-detail-chart="true">
+						<HistoryChart
+							samples={history ?? []}
+							emptyLabel={
+								historyError
+									? "历史不可用"
+									: history === null
+										? "加载历史…"
+										: "暂无采样"
+							}
+							cursor={null}
+							onCursorChange={() => {}}
 						/>
-					</CardContent>
-				</Card>
-			</div>
-		</AppShell>
+					</div>
+				</CardContent>
+			</Card>
+
+			<Card>
+				<CardHeader className="px-4 pb-3 sm:px-6">
+					<div className="space-y-1">
+						<CardTitle className="text-base">任务记录</CardTitle>
+						<CardDescription>
+							该消费组最近 24
+							小时的任务，最新在前；失败与跳过保持原样，不做合并。
+						</CardDescription>
+					</div>
+				</CardHeader>
+				<CardContent className="px-4 pb-4 pt-0 sm:px-6">
+					<TaskRecords
+						tasks={tasks}
+						error={tasksError}
+						total={tasksTotal}
+						page={tasksPage}
+						pageCount={Math.max(1, Math.ceil(tasksTotal / TASK_PAGE_SIZE))}
+						onPageChange={setTasksPage}
+					/>
+				</CardContent>
+			</Card>
+		</div>
 	);
 }

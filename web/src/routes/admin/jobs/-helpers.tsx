@@ -1,7 +1,6 @@
 import { useEffect, useMemo } from "react";
 import { useRouter } from "@tanstack/react-router";
 
-import { useAuthBootstrap } from "@/auth/AuthBootstrap";
 import {
 	type AdminJobsPrimaryTab,
 	type AdminJobsSearchInput,
@@ -18,7 +17,6 @@ import {
 	ADMIN_JOBS_USER_SYNC_PATH,
 } from "@/admin/jobsRouteState";
 import { AdminJobs } from "@/pages/AdminJobs";
-import { AdminJobsStartupSkeleton, AppBoot } from "@/pages/AppBoot";
 
 import { useRequiredAdmin } from "../../-adminGuard";
 
@@ -101,7 +99,6 @@ export function AdminJobsRoutePage(props: {
 		aiRecordAttemptId,
 		aiRecordLlmCallId,
 	} = props;
-	const auth = useAuthBootstrap();
 	const me = useRequiredAdmin();
 	const router = useRouter();
 	const routeState = useMemo(
@@ -154,16 +151,8 @@ export function AdminJobsRoutePage(props: {
 		});
 	}, [canonicalSearch, routeState, router, search]);
 
-	if (auth.isBootstrapping && auth.bootPresentation !== "live" && !me) {
-		return <AppBoot />;
-	}
-
 	if (!me) {
 		return null;
-	}
-
-	if (auth.isBootstrapping && auth.bootPresentation !== "live") {
-		return <AdminJobsStartupSkeleton me={me} />;
 	}
 
 	return (
