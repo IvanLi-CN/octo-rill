@@ -347,14 +347,14 @@ None
 - source_type: `ui_demo`
   story_id_or_title: `ui_demo: ./demo/focus/repo/octo-demo/release-lab?demo=dashboard-repo-publish SmartLoading`
   state: `smart-loading`
-  evidence_note: 验证润色 lane 缺数据时正文继续显示原文，同时仅通过 selector option 的呼吸态表达加载状态，不再把正文区替换成空白加载面板。
+  evidence_note: 验证润色 lane 缺数据时正文继续显示原文，同时仅通过 selector option 的呼吸态表达加载状态，不再把正文区替换成空白加载面板；求值进行中的 `润色` lane 现改为润色占位，该截图仅记录占位引入前的形态。
 
   ![润色加载时保留原文](./assets/release-smart-loading-original-fallback.png)
 
 - source_type: `ui_demo`
   story_id_or_title: `ui_demo: ./demo/focus/repo/octo-demo/release-lab?demo=dashboard-repo-publish SmartRetryActionLoading`
   state: `smart-retry-action-loading`
-  evidence_note: 验证错误态卡片点击“重试润色”后，按钮立即进入旋转 loading，并在 smart 请求进行期间保持禁用，避免重复点击。
+  evidence_note: 验证错误态卡片点击“重试润色”后按钮的旋转 loading 与请求期间禁用；本页现已在同一时刻换成润色占位，不再保留按钮旋转态，该截图仅记录历史形态。
 
   ![重试润色按钮加载中](./assets/release-smart-retry-action-loading-focused.png)
 
