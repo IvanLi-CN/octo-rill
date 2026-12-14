@@ -22,8 +22,8 @@ Release 正文价值、变更依据、来源链接与机器材料边界由 [Rele
 - 润色工作流遵循：`正文有价值 -> 直接生成`，`正文无价值 -> 分析适合的 compare diff`，`仍无有效变更信息 -> 保留最简发布记录`。
 - 新增独立的 `release_smart` 调度/缓存语义，与现有 release 翻译缓存隔离。
 - 卡片内 lane selector 改为 icon-only，但保留 tooltip 与可访问标签。
-- 当 `翻译` / `润色` 正在生成且尚未进入错误态时，卡片正文继续显示原文；加载反馈仅通过对应 option 的呼吸态表达，不再把正文区替换成空白加载面板。
-- 错误态表面的出现与消失按表面各自规定：详情与公告详情在重试或自动补救发起时必须换成**润色占位**；feed 卡片手动 `重试润色` 保留错误块与 spinning 按钮，自动补救期间换成**润色占位**。
+- 当 `润色` 正在生成或已排队但尚无内容时，卡片 `润色` lane 内容区显示**润色占位**，不回退原文；`原文` lane 不受影响，始终可立即阅读。加载反馈仍通过对应 option 的呼吸态表达。
+- 错误态表面的出现与消失按表面各自规定：任何**润色**求值一旦发起（手动 `重试润色` 或自动补救），详情、公告详情与 feed 卡片都必须换成**润色占位**；求值结束后再按终态结算。
 - Release detail 弹窗补齐 `原文 / 润色` 二态阅读模式，打开时默认选中 `润色`，并复用 `release_smart/feed_card` 缓存与请求链路。
 - 为 UI 改动保留稳定的 Storybook 场景、视觉证据和回归测试。
 
@@ -146,13 +146,14 @@ Release 正文价值、变更依据、来源链接与机器材料边界由 [Rele
 - queued batch recovery 只能接手**已经陈旧的遗留 batch**；刚创建、尚未进入执行阶段的 fresh batch 不能被第二个 scheduler tick 抢占重放。
 - 本地 SQLite 运行时必须允许 feed 首屏查询、心跳与可见区润色预加载并存；不能因为连接池过小而让润色预加载长时间饥饿，看起来像“没有自动生成”。
 - 翻译 / 润色 tab 缺数据：用户首次切入该 tab 时，`missing` lane 仍允许按需补算；但若 lane 已明确是 `error + auto_translate=false`，tab 切换只能展示当前终态，不能偷偷再发一次无效重试请求。
-- feed 卡片处于 `error` 且用户点击 `重试润色` 时，错误态 action 按钮必须立刻进入 spinning/loading，并在请求完成前保持 disabled，避免重复点击；详情与公告详情在该时刻已改为**润色占位**，不再保留该按钮。
+- feed 卡片的 `润色` lane 内容区按以下顺序结算，命中即止：有可读润色内容（`ready` 的 reading 或 summary，或 `queued` / `running` / `deferred_provider` 下的既有 summary）时显示该内容；本地求值进行中（`isSmartGenerating`）或 read model 处于 `queued` / `running` / `deferred_provider` 且无可读内容时显示**润色占位**；`disabled` 显示润色不可用面板；`error` 且无求值在飞时显示 `润色失败` 错误块与 `重试润色`；其余状态（`missing`、`insufficient`、`not_applicable`、`cancelled`、`superseded` 等）回退原文。占位只替换 lane 内容，卡片标题与 `原文` lane 不受影响。
+- feed 卡片 `重试润色` 双击只能产生一次有效请求；占位期间不渲染错误块与 action 按钮。
 - 原文 tab 永远可立即阅读；若正文为空，仅显示无正文提示，不回退其它 lane 内容。
 - 润色 ready 内容必须说明实际变化及必要条件，不得退化为原文直译；可读段落与列表都不应被消费者误判为缺失。
 - Release detail 弹窗打开时默认选中 `润色`；当 smart ready 时显示润色标题和正文，当 smart missing 或可自动重试错误时触发 `/api/translate/results` 按需补算。
 - 详情与公告详情的 `润色` lane 内容区（标题与正文）按以下顺序结算，命中即止：`smartResolving` 为真时整块替换为**润色占位**（即使 read model 已落 `error` 或 `ready`）；本地请求抛错时按 `润色失败` 错误块呈现，不论 read model 当前为何值；`incompatible` 仅详情弹窗显示格式不兼容错误块；read model 为 `error` 且本地未在求值时显示 `润色失败` 错误块与“查看原文”入口；有可读润色内容时显示润色内容；`queued` / `running` / `deferred_provider` / `blocked_config`（本地已结束等待）与 `missing` 显示原文，前者附带排队 / 处理中状态行、后者不附；其余状态（`ready` 但无可读内容、`not_applicable` / `cancelled` / `superseded`）经 `shouldFallbackToOriginal` 回退到 `原文` lane。`smartResolving` 期间、本地请求失败与错误终态都不在润色 lane 内显示原文。
 - `disabled` 禁用润色入口；`insufficient` 与公告详情的 `incompatible` 沿用既有 `shouldFallbackToOriginal` 回退到 `原文` lane，不在润色 lane 内显示原文。
-- 润色占位文案：feed 卡片自动补救沿用“刚发现这条结果还没准备好，正在自动重试，请稍候”；详情与公告详情（自动补救与手动重试）统一为“正在重新润色，请稍候”。feed 卡片手动 `重试润色` 保留错误块与 spinning 按钮，不显示占位文案。
+- 润色占位文案：feed 卡片自动补救为“刚发现这条结果还没准备好，正在自动重试，请稍候”；feed 卡片手动 `重试润色`、详情与公告详情（自动补救与手动重试）统一为“正在重新润色，请稍候”。
 - Release detail 弹窗仍保留 `原文`、`润色` 两个明确入口；`GitHub` 与 `关闭` 动作保持在弹窗头部右侧，不被阅读模式切换遮挡。
 
 ## 验收标准（Acceptance Criteria）
@@ -258,8 +259,12 @@ Release 正文价值、变更依据、来源链接与机器材料边界由 [Rele
   Then 卡片直接收敛为最简发布记录，不额外冒出全局 boot error。
 
 - Given 用户在 `润色失败` 卡片上点击 `重试润色`
-  When 请求仍在进行中
-  Then 按钮会立即显示 spinning/loading 并保持 disabled，直到本次 smart 请求结束，期间不会出现第二次有效触发。
+  When 请求仍在进行中，或请求已返回 `queued` / `running` 但尚无内容
+  Then `润色` lane 内容区立即换成润色占位，不含原文，也不再显示 `润色失败` 错误块；双击只产生一次有效请求。
+
+- Given feed 卡片处于 `queued` / `running` 且没有可读内容
+  When 用户切回 `原文` tab
+  Then 原文照常可读，占位只作用于 `润色` lane。
 
 - Given 同一 release 同时存在历史 translated 缓存与当前 smart 结果
   When feed 刷新

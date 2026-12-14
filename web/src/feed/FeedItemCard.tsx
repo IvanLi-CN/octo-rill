@@ -34,6 +34,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { FEED_LANE_OPTIONS } from "@/feed/laneOptions";
 import {
 	POLISH_PENDING_AUTO_DESCRIPTION,
+	POLISH_PENDING_MANUAL_DESCRIPTION,
 	PolishPendingPanel,
 } from "@/feed/PolishPendingPanel";
 import {
@@ -351,6 +352,30 @@ function SmartLane(props: {
 		return <Markdown content={item.smart.summary} />;
 	}
 
+	// A polish request in flight, or a queued/running result with nothing to
+	// read yet, must never fall through to the original text: readers mistake it
+	// for the polish result. Every branch above already returned readable
+	// content, so this placeholder cannot cover an existing summary.
+	if (
+		isSmartGenerating ||
+		item.smart?.status === "queued" ||
+		item.smart?.status === "running" ||
+		item.smart?.status === "deferred_provider"
+	) {
+		// "正在自动重试" only tells the truth when a failed polish is being
+		// remediated; a first generation or an explicit retry gets neutral copy.
+		const remediatingFailure = isAutoRetrying && item.smart?.status === "error";
+		return (
+			<PolishPendingPanel
+				description={
+					remediatingFailure
+						? POLISH_PENDING_AUTO_DESCRIPTION
+						: POLISH_PENDING_MANUAL_DESCRIPTION
+				}
+			/>
+		);
+	}
+
 	if (item.smart?.status === "disabled") {
 		return (
 			<EmptyPanel
@@ -361,11 +386,6 @@ function SmartLane(props: {
 	}
 
 	if (item.smart?.status === "error") {
-		if (isAutoRetrying) {
-			return (
-				<PolishPendingPanel description={POLISH_PENDING_AUTO_DESCRIPTION} />
-			);
-		}
 		return (
 			<ErrorStatePanel
 				title="润色失败"

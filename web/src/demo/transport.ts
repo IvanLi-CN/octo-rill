@@ -110,17 +110,20 @@ function currentModel() {
 }
 
 /**
- * Demo-only knob: force the first release onto a retryable polish error whose
- * resolve request never settles, so the pending placeholder stays observable.
+ * Demo-only knob: force the first release onto a terminal polish error and hold
+ * every resolve request open, so the pending placeholder stays observable after
+ * the reader presses 重试润色.
  */
 const DEMO_POLISH_RETRY_SMART = {
 	lang: "zh-CN",
 	status: "error",
 	title: null,
 	summary: null,
-	error_code: "upstream_rejected",
-	error_summary: "上游模型拒绝请求",
-	error_detail: "AI returned 403 Forbidden: Chat upstream returned 403",
+	// A non-retryable failure, so the card settles on the terminal panel and the
+	// reader has to press 重试润色 themselves; the retry is what stays open.
+	error_code: "markdown_structure_mismatch",
+	error_summary: "润色结果未通过结构校验",
+	error_detail: "release smart summary failed to preserve markdown structure",
 	auto_translate: false,
 } as const;
 
