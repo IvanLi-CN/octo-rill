@@ -1184,7 +1184,7 @@ test("feed page default prefetch stays idle outside release tabs", async ({
 	).toBe(false);
 });
 
-test("feed smart loading keeps original body visible while the smart option pulses", async ({
+test("feed smart loading shows the polish placeholder and keeps the original lane readable", async ({
 	page,
 }) => {
 	const releaseId = makeReleaseFeedId(0);
@@ -1211,12 +1211,28 @@ test("feed smart loading keeps original body visible while the smart option puls
 		"aria-selected",
 		"true",
 	);
+	const card = page.locator(`[data-feed-item-key="release:${releaseId}"]`);
+	const pending = card.locator("[data-polish-pending]");
+	await expect(pending).toBeVisible();
 	await expect(
-		page.getByText("lane 1 keeps current-screen work first", { exact: false }),
+		card.getByText("正在重新润色，请稍候。", { exact: true }),
 	).toBeVisible();
+	// The original notes must not stand in for the pending polish result.
 	await expect(
-		page.locator('[data-feed-lane-trigger="smart"]').first(),
+		card.getByText("lane 1 keeps current-screen work first", { exact: false }),
+	).toHaveCount(0);
+	await expect(
+		card.locator('[data-feed-lane-trigger="smart"]'),
 	).toHaveAttribute("data-feed-lane-loading", "true");
+
+	// The original lane stays readable while the polish request is in flight.
+	await card.locator('[data-feed-lane-trigger="original"]').click();
+	await expect(
+		card.getByText("lane 1 keeps current-screen work first", { exact: false }),
+	).toBeVisible();
+	await expect(pending).toHaveCount(0);
+
+	await card.locator('[data-feed-lane-trigger="smart"]').click();
 	releaseSmartResults?.();
 	await expect(
 		page.getByRole("heading", { name: `润色 ${releaseId}` }),
@@ -1312,20 +1328,29 @@ test("feed smart localized retryable error shows neutral auto-retry waiting stat
 	page,
 }) => {
 	const releaseId = makeReleaseFeedId(0);
+	const smartResolveGate = createPendingGate();
 	const tracker = await installApiMocks(page, {
 		withReleaseFeed: true,
 		releaseFeedCount: 1,
+		smartInitialErrorIds: [releaseId],
+		smartInitialErrorPayloads: {
+			[releaseId]: {
+				error_code: "runtime_lease_expired",
+				error_summary: "运行时租约失效",
+				error_detail: "runtime_lease_expired",
+			},
+		},
 		smartResolveStatuses: {
 			[releaseId]: "error",
 		},
 		smartResolveErrors: {
 			[releaseId]: {
-				error: "运行时租约失效",
+				error_code: "runtime_lease_expired",
 				error_summary: "运行时租约失效",
 				error_detail: "runtime_lease_expired",
 			},
 		},
-		smartResolveDelayMs: 750,
+		smartResolveGate: smartResolveGate.wait,
 	});
 
 	await page.goto("/?tab=releases");
@@ -1334,6 +1359,8 @@ test("feed smart localized retryable error shows neutral auto-retry waiting stat
 		"true",
 		{ timeout: 15_000 },
 	);
+	const card = page.locator(`[data-feed-item-key="release:${releaseId}"]`);
+	await expect(card).toBeVisible({ timeout: 15_000 });
 	await expect
 		.poll(() =>
 			tracker.resolveRequests.some(
@@ -1343,21 +1370,24 @@ test("feed smart localized retryable error shows neutral auto-retry waiting stat
 			),
 		)
 		.toBe(true);
+
+	// The auto remediation is held open, so the neutral waiting surface is stable.
+	await expect(card.getByText("润色结果准备中", { exact: true })).toBeVisible();
 	await expect(
-		page.getByRole("heading", { name: `Release ${releaseId}` }),
-	).toBeVisible();
-	await expect(page.getByText("润色结果准备中", { exact: true })).toBeVisible();
-	await expect(
-		page.getByText("刚发现这条结果还没准备好，正在自动重试，请稍候。", {
+		card.getByText("刚发现这条结果还没准备好，正在自动重试，请稍候。", {
 			exact: true,
 		}),
 	).toBeVisible();
 	await expect(page.getByText("润色失败", { exact: true })).toHaveCount(0);
-	await expect(
-		page
-			.locator(`[data-feed-item-key="release:${releaseId}"]`)
-			.getByRole("button", { name: "重试润色" }),
-	).toHaveCount(0);
+	await expect(card.getByRole("button", { name: "重试润色" })).toHaveCount(0);
+
+	// Once the rescue fails, the localized terminal error comes back.
+	smartResolveGate.release();
+	await expect(card.getByText("润色失败", { exact: true })).toBeVisible({
+		timeout: 15_000,
+	});
+	await expect(card.getByText("运行时租约失效", { exact: true })).toBeVisible();
+	await expect(card.locator("[data-polish-pending]")).toHaveCount(0);
 });
 
 test("feed smart upstream rejected error auto retries on page load", async ({
@@ -1648,10 +1678,11 @@ test("feed smart retry treats insufficient result as a successful collapse", asy
 	await expect(page.getByRole("tab", { name: "润色" })).toHaveCount(0);
 });
 
-test("feed smart retry button spins and disables while request is in flight", async ({
+test("feed smart retry shows the polish placeholder instead of the original", async ({
 	page,
 }) => {
 	const releaseId = makeReleaseFeedId(0);
+	const smartResolveGate = createPendingGate();
 	const tracker = await installApiMocks(page, {
 		withReleaseFeed: true,
 		releaseFeedCount: 1,
@@ -1667,15 +1698,14 @@ test("feed smart retry button spins and disables while request is in flight", as
 		smartResolveStatuses: {
 			[releaseId]: "ready",
 		},
-		smartResolveDelayMs: 750,
+		smartResolveGate: smartResolveGate.wait,
 	});
 
 	await page.goto("/?tab=releases");
-	const retryButton = page.getByRole("button", { name: "重试润色" });
-	await expect(retryButton).toBeVisible();
-	await expect(retryButton).toBeEnabled();
+	const card = page.locator(`[data-feed-item-key="release:${releaseId}"]`);
+	await expect(card.getByRole("button", { name: "重试润色" })).toBeVisible();
 
-	await retryButton.dblclick();
+	await card.getByRole("button", { name: "重试润色" }).dblclick();
 
 	await expect
 		.poll(
@@ -1687,15 +1717,25 @@ test("feed smart retry button spins and disables while request is in flight", as
 				).length,
 		)
 		.toBe(1);
-	await expect(retryButton).toBeDisabled();
-	await expect(retryButton).toHaveAttribute("aria-busy", "true");
-	await expect(retryButton.locator("svg").first()).toHaveClass(/animate-spin/);
-	await expect(retryButton).toHaveText("重试润色");
 
-	await expect(page.getByText("润色失败", { exact: true })).toHaveCount(0);
+	// The retry must not stand the original notes in for the pending result.
+	const pending = card.locator("[data-polish-pending]");
+	await expect(pending).toBeVisible();
 	await expect(
-		page.getByText(`润色 release ${releaseId} 的主要版本变化。`),
+		card.getByText("正在重新润色，请稍候。", { exact: true }),
 	).toBeVisible();
+	await expect(card.getByText("润色失败", { exact: true })).toHaveCount(0);
+	await expect(
+		card.getByText("- lane 1 keeps current-screen work first", {
+			exact: true,
+		}),
+	).toHaveCount(0);
+
+	smartResolveGate.release();
+	await expect(
+		card.getByText(`润色 release ${releaseId} 的主要版本变化。`),
+	).toBeVisible();
+	await expect(pending).toHaveCount(0);
 });
 
 test.describe("localized timestamps", () => {
