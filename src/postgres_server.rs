@@ -2590,6 +2590,11 @@ async fn personal_repos(
     )
 }
 
+/// The projection behind `PgFollowingRepoRow`, in list order. `repo_id` is
+/// nullable in `public.user_repo_associations`, so the row type keeps it as
+/// `Option<i64>`; the regression test below reads through this same statement.
+const FOLLOWING_REPOS_SELECT: &str = "SELECT repo_id, repo_full_name AS full_name, owner_login, repo_name AS name, COALESCE(html_url, 'https://github.com/' || repo_full_name) AS html_url, description, is_private, first_source, first_associated_at, last_seen_at, is_following, follow_state_source, owner_avatar_url, open_graph_image_url, uses_custom_open_graph_image, has_personal_owned_source, has_github_star_source, has_manual_feed_source FROM public.user_repo_associations WHERE user_id = $1 ORDER BY is_following DESC, lower(repo_full_name) ASC";
+
 #[derive(Debug, FromRow)]
 struct PgFollowingRepoRow {
     repo_id: Option<i64>,
@@ -2627,17 +2632,18 @@ async fn list_following_repos(
             axum::Json(json!({"code": "unauthorized", "message": "login required"})),
         );
     };
-    let rows = match sqlx::query_as::<_, PgFollowingRepoRow>(
-        "SELECT repo_id, repo_full_name AS full_name, owner_login, repo_name AS name, COALESCE(html_url, 'https://github.com/' || repo_full_name) AS html_url, description, is_private, first_source, first_associated_at, last_seen_at, is_following, follow_state_source, owner_avatar_url, open_graph_image_url, uses_custom_open_graph_image, has_personal_owned_source, has_github_star_source, has_manual_feed_source FROM public.user_repo_associations WHERE user_id = $1 ORDER BY is_following DESC, lower(repo_full_name) ASC",
-    )
-    .bind(&user_id)
-    .fetch_all(&state.runtime.pool)
-    .await
+    let rows = match sqlx::query_as::<_, PgFollowingRepoRow>(FOLLOWING_REPOS_SELECT)
+        .bind(&user_id)
+        .fetch_all(&state.runtime.pool)
+        .await
     {
         Ok(rows) => rows,
         Err(error) => {
             warn!(%error, "PostgreSQL following repositories query failed");
-            return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"code": "database_error"})));
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({"code": "database_error"})),
+            );
         }
     };
     let associated_items = rows
@@ -5902,5 +5908,114 @@ mod content_request_tests {
         assert_eq!(request_view_status("queued"), "queued");
         assert_eq!(request_view_status("blocked_config"), "queued");
         assert_eq!(request_view_status("deferred_provider"), "queued");
+    }
+}
+
+#[cfg(test)]
+mod following_repo_tests {
+    use super::{FOLLOWING_REPOS_SELECT, PgFollowingRepoRow};
+
+    async fn isolated_pool(name: &str) -> (sqlx::PgPool, sqlx::PgPool, String) {
+        let admin_url =
+            std::env::var("TEST_PG_TRANSLATE_URL").expect("TEST_PG_TRANSLATE_URL must be set");
+        let admin = sqlx::PgPool::connect(&admin_url)
+            .await
+            .expect("connect the admin database");
+        let database = format!("{name}_{}", crate::local_id::generate_local_id());
+        sqlx::query(&format!("CREATE DATABASE {database}"))
+            .execute(&admin)
+            .await
+            .expect("create an isolated database");
+        let mut url = url::Url::parse(&admin_url).expect("parse the test url");
+        url.set_path(&database);
+        let pool = sqlx::PgPool::connect(url.as_str())
+            .await
+            .expect("connect the isolated database");
+        crate::postgres_database_migrations::run(&pool)
+            .await
+            .expect("apply runtime migrations");
+        (admin, pool, database)
+    }
+
+    async fn drop_isolated(admin: sqlx::PgPool, pool: sqlx::PgPool, database: String) {
+        pool.close().await;
+        sqlx::query(&format!("DROP DATABASE {database} WITH (FORCE)"))
+            .execute(&admin)
+            .await
+            .expect("drop the isolated database");
+        admin.close().await;
+    }
+
+    async fn seed_viewer(pool: &sqlx::PgPool) {
+        sqlx::query(
+            "INSERT INTO public.users(id, login, created_at, updated_at) \
+             VALUES ('user-following', 'following', '2026-12-06T13:00:36Z', '2026-12-06T13:00:36Z')",
+        )
+        .execute(pool)
+        .await
+        .expect("seed the viewer");
+    }
+
+    /// `public.user_repo_associations.repo_id` is nullable and the manual-feed
+    /// writer binds `Option<i64>`, so an association whose GitHub metadata never
+    /// resolved is an ordinary row. Reading it back as `i64` failed the whole
+    /// following list with `ColumnDecode: unexpected null` instead of listing
+    /// the other rows.
+    #[tokio::test]
+    #[ignore = "requires TEST_PG_TRANSLATE_URL pointing at an isolated PostgreSQL 18 cluster"]
+    async fn following_repo_rows_decode_an_unresolved_repo_id() {
+        let (admin, pool, database) = isolated_pool("following_repo_null").await;
+        seed_viewer(&pool).await;
+        sqlx::query(
+            "INSERT INTO public.user_repo_associations \
+             (id, user_id, repo_id, repo_full_name, repo_full_name_lower, owner_login, repo_name, \
+              html_url, first_source, first_associated_at, last_seen_at, is_following, \
+              has_manual_feed_source, created_at, updated_at) \
+             VALUES ('assoc-unresolved', 'user-following', NULL, 'Sxuan-Coder/open-apex-drama', \
+                     'sxuan-coder/open-apex-drama', 'Sxuan-Coder', 'open-apex-drama', NULL, \
+                     'manual_feed', '2026-12-06T13:00:36Z', '2026-12-06T13:00:36Z', 0, 1, \
+                     '2026-12-06T13:00:36Z', '2026-12-06T13:00:36Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed the unresolved association");
+        sqlx::query(
+            "INSERT INTO public.user_repo_associations \
+             (id, user_id, repo_id, repo_full_name, repo_full_name_lower, owner_login, repo_name, \
+              html_url, first_source, first_associated_at, last_seen_at, is_following, \
+              created_at, updated_at) \
+             VALUES ('assoc-resolved', 'user-following', 42, 'acme/resolved', 'acme/resolved', \
+                     'acme', 'resolved', 'https://github.com/acme/resolved', 'github_star', \
+                     '2026-12-06T13:00:36Z', '2026-12-06T13:00:36Z', 1, \
+                     '2026-12-06T13:00:36Z', '2026-12-06T13:00:36Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed the resolved association");
+
+        let rows = sqlx::query_as::<_, PgFollowingRepoRow>(FOLLOWING_REPOS_SELECT)
+            .bind("user-following")
+            .fetch_all(&pool)
+            .await
+            .expect("the following list decodes every association row");
+        assert_eq!(rows.len(), 2, "one unresolved row must not drop the others");
+
+        let unresolved = rows
+            .iter()
+            .find(|row| row.full_name == "Sxuan-Coder/open-apex-drama")
+            .expect("the unresolved association is listed");
+        assert_eq!(unresolved.repo_id, None);
+        assert_eq!(
+            unresolved.html_url, "https://github.com/Sxuan-Coder/open-apex-drama",
+            "a missing html_url falls back to the repository url"
+        );
+
+        let resolved = rows
+            .iter()
+            .find(|row| row.full_name == "acme/resolved")
+            .expect("the resolved association is listed");
+        assert_eq!(resolved.repo_id, Some(42));
+
+        drop_isolated(admin, pool, database).await;
     }
 }
