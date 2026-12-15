@@ -2592,7 +2592,7 @@ async fn personal_repos(
 
 #[derive(Debug, FromRow)]
 struct PgFollowingRepoRow {
-    repo_id: i64,
+    repo_id: Option<i64>,
     full_name: String,
     owner_login: String,
     name: String,
