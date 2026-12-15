@@ -67,7 +67,7 @@ const heroDescription =
 	"登录后可在同一页面查看发布更新、获星与关注动态，并使用日报与通知入口；发布内容支持中文润色与要点整理。";
 const heroTitle = "集中查看与你相关的 GitHub 动态";
 const loginButtonClassName =
-	"h-auto min-h-11 min-w-0 w-full max-w-full rounded-xl px-4 py-2 text-sm font-medium whitespace-normal transition-colors sm:min-h-10 sm:@lg/login:max-w-60 pointer-coarse:min-h-11";
+	"h-auto min-h-11 min-w-0 w-full max-w-full rounded-xl px-4 py-2 text-sm font-medium whitespace-normal transition-colors sm:min-h-10 pointer-coarse:min-h-11";
 const loginCardDescription =
 	"可直接使用 GitHub 或 Passkey 登录；也可以先创建 Passkey，再继续绑定 GitHub。";
 
@@ -360,7 +360,7 @@ export function Landing({
 							</CardHeader>
 							<CardContent className="@container/login min-w-0 flex flex-col gap-2.5 px-4 pt-4 pb-4 sm:gap-3 sm:px-6 sm:pb-6">
 								<div
-									className="grid grid-cols-1 gap-2.5 sm:@lg/login:grid-cols-3 sm:@lg/login:justify-items-center sm:gap-3"
+									className="grid grid-cols-1 gap-2.5 sm:@lg/login:grid-cols-3 sm:gap-3"
 									data-landing-login-actions
 								>
 									<Button

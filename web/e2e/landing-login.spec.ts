@@ -252,10 +252,10 @@ for (const touch of [false, true]) {
 			await page.goto("/");
 			await expect(page.locator("[data-landing-login-cta]")).toBeVisible();
 			const widths = touch
-				? [320, 390, 768, 1024]
+				? [320, 390, 768, 911, 1024]
 				: [
-						320, 375, 390, 414, 639, 640, 757, 767, 768, 853, 1023, 1024, 1279,
-						1280, 1440, 1535, 1536, 1600,
+						320, 375, 390, 414, 639, 640, 757, 767, 768, 853, 911, 1023, 1024,
+						1279, 1280, 1440, 1535, 1536, 1600,
 					];
 			for (const width of widths) {
 				await page.setViewportSize({ width, height: width < 640 ? 844 : 900 });
@@ -311,20 +311,14 @@ for (const touch of [false, true]) {
 					? (geometry.contentWidth - 24) / 3
 					: geometry.contentWidth;
 				for (const [index, button] of geometry.buttons.entries()) {
-					expect(button.width).toBeCloseTo(
-						horizontal ? Math.min(240, columnWidth) : columnWidth,
-						0,
-					);
+					expect(button.width).toBeCloseTo(columnWidth, 0);
 					expect(button.height).toBe(touch || width < 640 ? 44 : 40);
 					expect(button.fontSize).toBe(14);
 					expect(
 						Math.abs(
 							button.left -
 								geometry.contentLeft -
-								(horizontal
-									? index * (columnWidth + 12) +
-										(columnWidth - button.width) / 2
-									: 0),
+								(horizontal ? index * (columnWidth + 12) : 0),
 						),
 					).toBeLessThanOrEqual(1);
 					if (horizontal)
