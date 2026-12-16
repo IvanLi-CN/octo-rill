@@ -574,6 +574,18 @@ test("dashboard advances to the next readable section without a continuation sto
 	).toHaveCount(0);
 });
 
+test("dashboard brief surfaces use the ordinary card radius", async ({
+	page,
+}) => {
+	await page.addInitScript(() => window.localStorage.clear());
+	await installDashboardBriefMocks(page);
+	await page.setViewportSize({ width: 390, height: 844 });
+	await page.goto("/");
+	const brief = page.locator("[data-readable-brief]").first();
+	await expect(brief).toBeVisible();
+	await expect(brief).toHaveCSS("border-top-left-radius", "18px");
+});
+
 test("dashboard fetches covered raw releases only after switching a brief to list", async ({
 	page,
 }) => {

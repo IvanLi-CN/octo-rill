@@ -690,9 +690,9 @@ export function AdminDashboard() {
 				</CardContent>
 			</Card>
 
-			<div className="grid gap-4 xl:grid-cols-2 xl:items-start">
-				<div className="space-y-4">
-					<Card>
+			<div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-4 xl:grid-cols-2 xl:items-start">
+				<div className="min-w-0 space-y-4">
+					<Card className="min-w-0">
 						<CardHeader className="gap-3">
 							<div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
 								<div>
@@ -716,9 +716,9 @@ export function AdminDashboard() {
 								</div>
 							</div>
 						</CardHeader>
-						<CardContent>
+						<CardContent className="min-w-0">
 							<div
-								className={cn(SUBPANEL_CLASS, "h-[16rem] sm:h-[17rem]")}
+								className={cn(SUBPANEL_CLASS, "h-[16rem] sm:h-[17rem")}
 								data-admin-dashboard-chart-today="true"
 							>
 								<ResponsiveContainer width="100%" height="100%">
@@ -791,14 +791,14 @@ export function AdminDashboard() {
 						</CardContent>
 					</Card>
 
-					<Card>
+					<Card className="min-w-0">
 						<CardHeader>
 							<CardTitle>今日任务占比</CardTitle>
 							<CardDescription>
 								快速判断今天的压力主要落在哪条链路上。
 							</CardDescription>
 						</CardHeader>
-						<CardContent className="grid gap-4 lg:grid-cols-[220px_minmax(0,1fr)]">
+						<CardContent className="grid min-w-0 gap-4 lg:grid-cols-[220px_minmax(0,1fr)]">
 							<div className="space-y-3">
 								<div
 									className={cn(SUBPANEL_CLASS, "relative h-[14rem] p-0")}

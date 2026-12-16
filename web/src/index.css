@@ -208,6 +208,13 @@
 	}
 }
 
+@media (max-width: 639px) {
+	[data-settings-layout] [data-slot="button"],
+	[data-settings-layout] [role="switch"] {
+		min-height: 44px;
+	}
+}
+
 @layer components {
 	.feed-pagination-loading-pill {
 		border: 1px solid color-mix(in oklch, var(--primary) 14%, var(--border));

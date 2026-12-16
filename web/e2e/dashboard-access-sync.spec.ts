@@ -649,15 +649,60 @@ test.describe("mobile dashboard shell", () => {
 			"[data-dashboard-mobile-top-shell='expanded'][data-dashboard-mobile-top-shell-section='workband']",
 		);
 		await expect(expandedWorkband).toBeVisible();
+		const mobileTablist = expandedWorkband.getByRole("tablist", {
+			name: "Dashboard 主导航",
+		});
+		await expect(mobileTablist).toBeVisible();
 		await expect(
-			expandedWorkband.getByRole("tab", { name: "发布" }),
+			mobileTablist.getByRole("tab", { name: "发布" }),
 		).toBeVisible();
+		const tabStripGeometry = await mobileTablist.evaluate((tablist) => {
+			const tablistRect = tablist.getBoundingClientRect();
+			const parentRect = tablist.parentElement?.getBoundingClientRect();
+			return {
+				width: tablistRect.width,
+				parentWidth: parentRect?.width ?? 0,
+				contentWidth:
+					Array.from(tablist.children).reduce(
+						(width, tab) => width + tab.getBoundingClientRect().width,
+						0,
+					) +
+					parseFloat(getComputedStyle(tablist).columnGap) *
+						Math.max(tablist.children.length - 1, 0) +
+					parseFloat(getComputedStyle(tablist).paddingLeft) +
+					parseFloat(getComputedStyle(tablist).paddingRight),
+				buttons: Array.from(
+					tablist.children,
+					(tab) => tab.getBoundingClientRect().width,
+				),
+				columns: getComputedStyle(tablist).gridTemplateColumns,
+			};
+		});
+		expect(tabStripGeometry.width).toBeLessThanOrEqual(
+			tabStripGeometry.parentWidth,
+		);
+		expect(
+			Math.abs(tabStripGeometry.width - tabStripGeometry.contentWidth),
+		).toBeLessThanOrEqual(5);
+		expect(tabStripGeometry.columns).toBe("none");
+		expect(tabStripGeometry.buttons[0]).toBeGreaterThan(44);
+		expect(tabStripGeometry.buttons[1]).toBeGreaterThan(44);
 		const mobileHeader = page.locator("[data-dashboard-header-progress]");
 		const appShellHeader = page.locator("[data-app-shell-header-interacting]");
 		const laneMenuTrigger = expandedWorkband.locator(
 			"[data-dashboard-mobile-lane-menu-trigger]",
 		);
 		await expect(laneMenuTrigger).toBeVisible();
+		const laneMenuAlignment = await expandedWorkband
+			.locator("[data-dashboard-mobile-lane-menu]")
+			.evaluate((menu) => {
+				const row = menu.parentElement;
+				if (!row) throw new Error("Expected mobile control row");
+				return (
+					row.getBoundingClientRect().right - menu.getBoundingClientRect().right
+				);
+			});
+		expect(laneMenuAlignment).toBeLessThanOrEqual(1);
 		await expect(appShellHeader).toHaveAttribute(
 			"data-app-shell-header-interacting",
 			"false",

@@ -84,7 +84,7 @@ const FEED_DAY_LABEL_GROUP_WITH_ACTION_CLASS =
 const FEED_DAY_ACTION_BUTTON_CLASS =
 	"h-auto min-h-0 w-auto justify-end gap-1 rounded-none px-0 py-0 font-mono text-[14px] font-normal leading-[1.35] tracking-[0.02em] text-foreground/82 shadow-none hover:bg-transparent hover:text-foreground/82 focus-visible:border-transparent focus-visible:ring-0 disabled:text-foreground/82 disabled:opacity-100 sm:justify-end sm:text-[15px] sm:leading-none sm:tracking-wide";
 const FEED_BRIEF_PANEL_CLASS =
-	"bg-card/58 overflow-hidden rounded-[22px] shadow-sm ring-1 ring-inset ring-border/60 sm:rounded-[24px]";
+	"bg-card/58 overflow-hidden rounded-[18px] shadow-sm ring-1 ring-inset ring-border/60";
 
 type NewContentBoundary = {
 	id: string;

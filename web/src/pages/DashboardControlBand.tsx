@@ -84,7 +84,7 @@ function DashboardMobileTabStrip(props: {
 			aria-label="Dashboard 主导航"
 			className={cn(
 				distributed
-					? "grid min-w-0 flex-1 grid-cols-6 gap-1 rounded-full border border-border/45 bg-muted/60 p-1 shadow-sm"
+					? "inline-flex items-center gap-0.5 rounded-full border border-border/45 bg-muted/60 p-1 shadow-sm"
 					: "inline-flex shrink-0 items-center gap-0.5 rounded-full border border-border/45 bg-muted/60 p-1 shadow-sm",
 				className,
 			)}
@@ -101,7 +101,7 @@ function DashboardMobileTabStrip(props: {
 						data-state={active ? "active" : "inactive"}
 						className={cn(
 							distributed
-								? "inline-flex h-8 min-w-0 items-center justify-center rounded-full px-0 font-mono text-[11px] whitespace-nowrap transition-all"
+								? "inline-flex h-8 shrink-0 items-center justify-center rounded-full px-3 font-mono text-[11px] whitespace-nowrap transition-all"
 								: "inline-flex h-7 items-center justify-center rounded-full px-3 font-mono text-xs whitespace-nowrap transition-all",
 							active
 								? "bg-background text-foreground shadow-sm"
@@ -270,13 +270,16 @@ export function DashboardMobileControlBand(props: {
 					data-dashboard-mobile-control-band-row="tabs"
 					className="w-full px-1"
 				>
-					<div className="flex w-full items-center gap-2">
-						<DashboardMobileTabStrip
-							tab={tab}
-							onSelectTab={onSelectTab}
-							options={tabOptions}
-							distributed
-						/>
+					<div className="flex w-full min-w-0 items-center gap-2">
+						<div className="min-w-0 flex-1">
+							<DashboardMobileTabStrip
+								tab={tab}
+								onSelectTab={onSelectTab}
+								options={tabOptions}
+								distributed
+								className="w-full max-w-full overflow-x-auto no-scrollbar"
+							/>
+						</div>
 						<DashboardMobileLaneMenu
 							value={pageLane}
 							onValueChange={onSelectPageLane}

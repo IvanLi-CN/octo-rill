@@ -331,6 +331,23 @@ test("demo dashboard renders readable sections with the list action in its heade
 	).toBeVisible();
 });
 
+test("demo opens the authenticated global Dashboard scene", async ({
+	page,
+}) => {
+	await page.goto("/?demo=dashboard-overview&d_persona=member", {
+		waitUntil: "domcontentloaded",
+	});
+	await expect(
+		page.locator('[data-dashboard-brand-heading="true"]'),
+	).toBeVisible();
+	await expect(
+		page.getByRole("heading", { name: "octo-demo/release-lab" }),
+	).toHaveCount(0);
+	await expect(page.getByRole("tab", { name: "全部" })).toBeVisible();
+	await expect(page.getByRole("tab", { name: "加星" })).toBeVisible();
+	await expect(page.getByRole("heading", { name: "Inbox" })).toBeVisible();
+});
+
 test("demo dashboard keeps its layout visible while the All list is loading", async ({
 	page,
 }) => {

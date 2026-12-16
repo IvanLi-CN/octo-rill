@@ -49,7 +49,7 @@ function svgAvatarDataUrl(
 	foreground = "#ffffff",
 ) {
 	return `data:image/svg+xml;utf8,${encodeURIComponent(
-		`<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240" viewBox="0 0 240 240"><rect width="240" height="240" rx="120" fill="${background}"/><text x="120" y="132" font-family="ui-sans-serif, system-ui, sans-serif" font-size="52" font-weight="700" text-anchor="middle" fill="${foreground}">${label}</text></svg>`,
+		`<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240" viewBox="0 0 240 240"><rect width="240" height="240" rx="120" fill="${background}"/><text x="120" y="137" font-family="ui-sans-serif, system-ui, sans-serif" font-size="76" font-weight="700" letter-spacing="-2" text-anchor="middle" fill="${foreground}">${label}</text></svg>`,
 	)}`;
 }
 

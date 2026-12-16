@@ -292,7 +292,7 @@ function DetailItem(props: {
 }) {
 	const { label, value, hint, mono = false } = props;
 	return (
-		<div className="space-y-1.5 rounded-xl border border-border/70 bg-background/80 p-3">
+		<div className="space-y-1.5 border-b border-border/60 py-3 first:border-t md:rounded-xl md:border md:bg-background/80 md:p-3 md:first:border-t-0">
 			<p className="text-muted-foreground text-[11px] font-medium tracking-[0.16em] uppercase">
 				{label}
 			</p>
@@ -1084,14 +1084,16 @@ export function SettingsPage(props: {
 								search={buildSettingsSearch(item.id)}
 								onClick={() => onSectionChange(item.id)}
 								className={cn(
-									"flex h-11 w-full items-center gap-2 rounded-xl border px-3 text-sm font-medium transition-colors",
+									"flex h-11 min-w-0 w-full items-center gap-2 rounded-xl border px-2 text-sm font-medium transition-colors sm:px-3",
 									active
-										? "border-foreground/90 bg-foreground text-background shadow-sm"
+										? "border-foreground/90 bg-foreground text-background"
 										: "border-border/70 bg-background/85 text-foreground",
 								)}
 							>
 								{item.icon}
-								<span className="truncate">{SECTION_META[item.id].label}</span>
+								<span className="min-w-0 truncate">
+									{SECTION_META[item.id].label}
+								</span>
 							</InternalLink>
 						);
 					})}
@@ -1379,8 +1381,8 @@ export function SettingsPage(props: {
 															</div>
 														</div>
 
-														<div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_18rem]">
-															<div className="space-y-2 rounded-xl border border-border/70 bg-muted/20 px-4 py-3">
+														<div className="grid min-w-0 gap-3 lg:grid-cols-[minmax(0,1fr)_18rem]">
+															<div className="min-w-0 space-y-2 rounded-xl border border-border/70 bg-muted/20 px-4 py-3">
 																<p className="text-muted-foreground text-[11px] font-medium tracking-[0.16em] uppercase">
 																	Scope
 																</p>
@@ -1391,7 +1393,7 @@ export function SettingsPage(props: {
 																	OAuth scope 快照，供排查当前连接能力。
 																</p>
 															</div>
-															<div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-1">
+															<div className="grid min-w-0 gap-3 sm:grid-cols-2 lg:grid-cols-1">
 																<div className="space-y-1.5 rounded-xl border border-border/70 bg-background/80 px-4 py-3">
 																	<p className="text-muted-foreground text-[11px] font-medium tracking-[0.16em] uppercase">
 																		绑定时间

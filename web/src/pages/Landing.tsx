@@ -301,12 +301,18 @@ export function Landing({
 					<ThemeToggle />
 				</div>
 
-				<div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1fr)_360px] lg:items-center xl:grid-cols-[minmax(0,1fr)_392px] xl:gap-8">
+				<div
+					className="-mx-6 grid min-w-0 gap-4 bg-card px-6 sm:mx-0 sm:bg-transparent sm:px-0 lg:grid-cols-[minmax(0,1fr)_360px] lg:items-center xl:grid-cols-[minmax(0,1fr)_392px] xl:gap-8"
+					data-landing-content
+				>
 					<section className="order-2 min-w-0 lg:order-1">
-						<div className="rounded-[32px] border border-border/70 bg-[linear-gradient(180deg,color-mix(in_oklab,var(--color-card)_92%,transparent),color-mix(in_oklab,var(--color-card)_72%,transparent))] p-6 shadow-[0_20px_50px_rgba(15,23,42,0.07)] dark:shadow-[0_28px_60px_rgba(2,6,23,0.42)] sm:p-8 lg:p-10">
+						<div
+							className="rounded-none border-0 bg-transparent px-0 py-6 [box-shadow:none] sm:rounded-[32px] sm:border sm:border-border/70 sm:bg-[linear-gradient(180deg,color-mix(in_oklab,var(--color-card)_92%,transparent),color-mix(in_oklab,var(--color-card)_72%,transparent))] sm:p-8 sm:shadow-[0_20px_50px_rgba(15,23,42,0.07)] sm:dark:shadow-[0_28px_60px_rgba(2,6,23,0.42)] lg:p-10"
+							data-landing-introduction
+						>
 							<div className="@container min-w-0 max-w-3xl space-y-6">
 								<div className="space-y-4">
-									<h1 className="max-w-none text-balance text-[clamp(1.625rem,0.75rem+3cqw,2.5rem)] leading-tight font-semibold tracking-tight">
+									<h1 className="max-w-none text-balance text-[clamp(1.625rem,0.75rem_+_3cqw,2.5rem)] leading-tight font-semibold tracking-tight">
 										{heroTitle}
 									</h1>
 									<p className="text-muted-foreground max-w-2xl text-pretty text-base leading-7 sm:text-lg">
@@ -345,12 +351,12 @@ export function Landing({
 
 					<aside className="order-1 min-w-0 lg:order-2">
 						<Card
-							className="min-w-0 rounded-[22px] border-border/70 bg-card/96 shadow-[0_18px_45px_rgba(15,23,42,0.08)] sm:rounded-[28px] dark:shadow-[0_24px_55px_rgba(2,6,23,0.4)]"
+							className="min-w-0 rounded-none border-0 bg-transparent [box-shadow:none] sm:rounded-[28px] sm:border sm:border-border/70 sm:bg-card/96 sm:shadow-[0_18px_45px_rgba(15,23,42,0.08)] sm:dark:shadow-[0_24px_55px_rgba(2,6,23,0.4)]"
 							aria-busy={loginBusy}
 							data-landing-auth-state={displayedLoginAction ?? "idle"}
 							data-landing-login-card
 						>
-							<CardHeader className="min-w-0 gap-2.5 px-4 pt-4 pb-0 sm:gap-3 sm:px-6 sm:pt-6">
+							<CardHeader className="min-w-0 gap-2.5 px-0 pt-4 pb-0 sm:gap-3 sm:px-6 sm:pt-6">
 								<div className="min-w-0 space-y-2">
 									<CardTitle className="text-2xl">登录</CardTitle>
 									<CardDescription className="text-sm leading-6 sm:text-base">
@@ -358,7 +364,7 @@ export function Landing({
 									</CardDescription>
 								</div>
 							</CardHeader>
-							<CardContent className="@container/login min-w-0 flex flex-col gap-2.5 px-4 pt-4 pb-4 sm:gap-3 sm:px-6 sm:pb-6">
+							<CardContent className="@container/login min-w-0 flex flex-col gap-2.5 px-0 pt-4 pb-4 sm:gap-3 sm:px-6 sm:pb-6">
 								<div
 									className="grid grid-cols-1 gap-2.5 sm:@lg/login:grid-cols-3 sm:gap-3"
 									data-landing-login-actions

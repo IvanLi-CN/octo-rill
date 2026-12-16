@@ -481,7 +481,7 @@ export function FeedReadableSectionList(props: {
 							<span className="h-3 w-36 animate-pulse rounded-sm bg-muted/70" />
 							<span className="h-px min-w-4 flex-1 bg-border/70 sm:min-w-8" />
 						</div>
-						<div className="overflow-hidden rounded-[22px] bg-card/58 shadow-sm ring-1 ring-inset ring-border/60">
+						<div className="overflow-hidden rounded-[18px] bg-card/58 shadow-sm ring-1 ring-inset ring-border/60">
 							<div className="flex items-center justify-between gap-3 border-b border-dashed border-border/55 px-4 py-3 sm:px-6">
 								<span className="h-4 w-16 animate-pulse rounded-sm bg-muted/70" />
 								<span className="size-5 animate-pulse rounded-full bg-muted/60" />
@@ -604,7 +604,7 @@ export function FeedReadableSectionList(props: {
 						</div>
 						{brief && !inList ? (
 							<div
-								className="overflow-hidden rounded-[22px] bg-card/58 shadow-sm ring-1 ring-inset ring-border/60"
+								className="overflow-hidden rounded-[18px] bg-card/58 shadow-sm ring-1 ring-inset ring-border/60"
 								data-readable-brief="true"
 							>
 								<div className="flex items-center justify-between gap-3 border-b border-dashed border-border/55 px-4 py-3 sm:px-6">
