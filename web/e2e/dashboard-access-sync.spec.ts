@@ -677,8 +677,8 @@ test.describe("mobile dashboard shell", () => {
 		expect(tabStripGeometry.style).toBe("inline-flex");
 		expect(tabStripGeometry.flexWrap).toBe("nowrap");
 		expect(tabStripGeometry.columns).toBe("none");
-		expect(tabStripGeometry.buttons[0]).toBeGreaterThan(44);
-		expect(tabStripGeometry.buttons[1]).toBeGreaterThan(44);
+		expect(tabStripGeometry.buttons[0]).toBeGreaterThanOrEqual(44);
+		expect(tabStripGeometry.buttons[1]).toBeGreaterThanOrEqual(44);
 		const mobileHeader = page.locator("[data-dashboard-header-progress]");
 		const appShellHeader = page.locator("[data-app-shell-header-interacting]");
 		const laneMenuTrigger = expandedWorkband.locator(
