@@ -936,7 +936,7 @@ function SocialActivityCard(props: {
 				data-social-card-row="true"
 				data-social-card-balance-mode={mobileBalanceMode}
 				className={cn(
-					"w-full min-w-0 items-center gap-2 rounded-[20px] border border-border/65 bg-background/84 px-2.5 py-1.5 shadow-sm backdrop-blur-[2px] sm:hidden",
+					"w-full min-w-0 items-center gap-2 overflow-hidden rounded-[20px] border border-border/65 bg-background/84 px-2.5 py-1.5 shadow-sm backdrop-blur-[2px] sm:hidden",
 					mobileBalanceMode === "adaptive" ? "flex justify-between" : "grid",
 				)}
 				style={
@@ -1023,7 +1023,7 @@ function SocialActivityCard(props: {
 										}
 										data-social-card-primary-mobile={targetMobileLabel}
 										title={item.title ?? item.repo_full_name ?? "仓库"}
-										className="min-w-0 truncate font-mono text-[10px] leading-none font-medium tracking-tight text-foreground"
+										className="min-w-0 max-w-full truncate font-mono text-[10px] leading-none font-medium tracking-tight text-foreground"
 									>
 										<span data-social-card-primary-mobile-label="true">
 											{targetMobileLabel}

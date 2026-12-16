@@ -203,8 +203,16 @@ test("landing page keeps the GitHub CTA above the fold on mobile", async ({
 	const viewport = await page.evaluate(() => ({
 		scrollY: window.scrollY,
 		height: window.innerHeight,
+		width: window.innerWidth,
+		pageOverflow: document.documentElement.scrollWidth - window.innerWidth,
 	}));
 	expect(viewport.scrollY).toBe(0);
+	expect(viewport.pageOverflow).toBeLessThanOrEqual(1);
+
+	const loginCard = page.locator("[data-landing-login-card]");
+	const loginCardRect = await loginCard.boundingBox();
+	expect(loginCardRect).not.toBeNull();
+	expect(loginCardRect?.width ?? 0).toBeLessThanOrEqual(viewport.width);
 
 	const githubRect = await loginButton.evaluate((element) => {
 		const rect = element.getBoundingClientRect();
@@ -230,6 +238,185 @@ test("landing page keeps the GitHub CTA above the fold on mobile", async ({
 	expect(linuxDoRect.height).toBeGreaterThan(0);
 	expect(linuxDoRect.bottom).toBeLessThanOrEqual(viewport.height);
 });
+
+for (const touch of [false, true]) {
+	test(`landing controls keep compact proportions with ${touch ? "touch" : "mouse"} input`, async ({
+		browser,
+		baseURL,
+	}) => {
+		const context = await browser.newContext({ hasTouch: touch, baseURL });
+		const page = await context.newPage();
+		try {
+			await installPasskeyBrowserMock(page);
+			await installLandingApiMocks(page, 401, "unauthorized");
+			await page.goto("/");
+			await expect(page.locator("[data-landing-login-cta]")).toBeVisible();
+			const widths = touch
+				? [320, 390, 768, 911, 1024]
+				: [
+						320, 375, 390, 414, 639, 640, 757, 767, 768, 853, 911, 1023, 1024,
+						1279, 1280, 1440, 1535, 1536, 1600,
+					];
+			for (const width of widths) {
+				await page.setViewportSize({ width, height: width < 640 ? 844 : 900 });
+				const geometry = await page.evaluate(() => {
+					const card = document.querySelector<HTMLElement>(
+						"[data-landing-login-card]",
+					)!;
+					const content = card.querySelector<HTMLElement>(
+						"[data-slot=card-content]",
+					)!;
+					const title = document.querySelector<HTMLElement>("h1")!;
+					const buttons = [
+						"[data-landing-login-cta]",
+						"[data-landing-linuxdo-cta]",
+						"[data-landing-passkey-login-cta]",
+					].map((selector) => card.querySelector<HTMLElement>(selector)!);
+					const contentRect = content.getBoundingClientRect();
+					const contentStyle = getComputedStyle(content);
+					const cardStyle = getComputedStyle(card);
+					const introduction = document.querySelector<HTMLElement>(
+						"[data-landing-introduction]",
+					)!;
+					const introductionStyle = getComputedStyle(introduction);
+					const surface = document.querySelector<HTMLElement>(
+						"[data-landing-content]",
+					)!;
+					return {
+						surfaceLeft: surface.getBoundingClientRect().left,
+						surfaceRight: surface.getBoundingClientRect().right,
+						surfaceBackground: getComputedStyle(surface).backgroundColor,
+						introductionBorder: parseFloat(introductionStyle.borderLeftWidth),
+						introductionRadius: parseFloat(
+							introductionStyle.borderTopLeftRadius,
+						),
+						introductionShadow: introductionStyle.boxShadow,
+						introductionBackground: introductionStyle.backgroundImage,
+						highlightBackgrounds: Array.from(
+							introduction.querySelectorAll("li"),
+							(item) => getComputedStyle(item).backgroundColor,
+						),
+						cardBorder: parseFloat(cardStyle.borderLeftWidth),
+						cardRadius: parseFloat(cardStyle.borderTopLeftRadius),
+						cardShadow: cardStyle.boxShadow,
+						cardBackground: cardStyle.backgroundColor,
+						contentPadding: parseFloat(contentStyle.paddingLeft),
+						pageWidth: document.documentElement.clientWidth,
+						scrollWidth: document.documentElement.scrollWidth,
+						cardWidth: card.getBoundingClientRect().width,
+						gridWidth:
+							surface.getBoundingClientRect().width -
+							parseFloat(getComputedStyle(surface).paddingLeft) -
+							parseFloat(getComputedStyle(surface).paddingRight),
+						contentWidth:
+							contentRect.width -
+							parseFloat(contentStyle.paddingLeft) -
+							parseFloat(contentStyle.paddingRight),
+						contentLeft:
+							contentRect.left + parseFloat(contentStyle.paddingLeft),
+						titleSize: parseFloat(getComputedStyle(title).fontSize),
+						buttons: buttons.map((button) => ({
+							width: button.getBoundingClientRect().width,
+							height: button.getBoundingClientRect().height,
+							left: button.getBoundingClientRect().left,
+							top: button.getBoundingClientRect().top,
+							fontSize: parseFloat(getComputedStyle(button).fontSize),
+							overflow: button.scrollWidth - button.clientWidth,
+						})),
+					};
+				});
+				expect(geometry.scrollWidth).toBeLessThanOrEqual(
+					geometry.pageWidth + 1,
+				);
+				if (width < 1024)
+					expect(
+						Math.abs(geometry.cardWidth - geometry.gridWidth),
+					).toBeLessThanOrEqual(1);
+				expect(geometry.titleSize).toBeGreaterThanOrEqual(26);
+				expect(geometry.titleSize).toBeLessThanOrEqual(40);
+				for (const background of geometry.highlightBackgrounds) {
+					expect(background).not.toBe("rgba(0, 0, 0, 0)");
+				}
+				if (width < 640) {
+					expect(geometry.surfaceLeft).toBeCloseTo(0, 0);
+					expect(geometry.surfaceRight).toBeCloseTo(geometry.pageWidth, 0);
+					expect(geometry.surfaceBackground).not.toBe("rgba(0, 0, 0, 0)");
+					expect(geometry.cardBackground).toBe("rgba(0, 0, 0, 0)");
+					expect(geometry.introductionBackground).toBe("none");
+					expect(geometry.introductionBorder).toBe(0);
+					expect(geometry.introductionRadius).toBe(0);
+					expect(geometry.introductionShadow).toBe("none");
+					expect(geometry.cardBorder).toBe(0);
+					expect(geometry.cardRadius).toBe(0);
+					expect(geometry.cardShadow).toBe("none");
+					expect(geometry.contentPadding).toBe(0);
+				} else {
+					expect(geometry.surfaceBackground).toBe("rgba(0, 0, 0, 0)");
+					expect(geometry.introductionBackground).not.toBe("none");
+					expect(geometry.introductionBorder).toBe(1);
+					expect(geometry.introductionRadius).toBe(32);
+					expect(geometry.introductionShadow).not.toBe("none");
+					expect(geometry.cardBorder).toBe(1);
+					expect(geometry.cardRadius).toBe(28);
+					expect(geometry.cardShadow).not.toBe("none");
+					expect(geometry.cardBackground).not.toBe("rgba(0, 0, 0, 0)");
+					expect(geometry.contentPadding).toBe(24);
+				}
+				const horizontal = width >= 640 && width < 1024;
+				if (horizontal)
+					expect(geometry.contentWidth).toBeGreaterThanOrEqual(512);
+				const columnWidth = horizontal
+					? (geometry.contentWidth - 24) / 3
+					: geometry.contentWidth;
+				for (const [index, button] of geometry.buttons.entries()) {
+					expect(button.width).toBeCloseTo(columnWidth, 0);
+					expect(button.height).toBe(touch || width < 640 ? 44 : 40);
+					expect(button.fontSize).toBe(14);
+					expect(
+						Math.abs(
+							button.left -
+								geometry.contentLeft -
+								(horizontal ? index * (columnWidth + 12) : 0),
+						),
+					).toBeLessThanOrEqual(1);
+					if (horizontal)
+						expect(button.top).toBeCloseTo(geometry.buttons[0].top, 0);
+					else if (index > 0)
+						expect(button.top).toBeGreaterThanOrEqual(
+							geometry.buttons[index - 1].top +
+								geometry.buttons[index - 1].height +
+								9,
+						);
+					expect(button.overflow).toBeLessThanOrEqual(1);
+				}
+			}
+			await page.setViewportSize({ width: 768, height: 1024 });
+			await page.evaluate(() => {
+				document.documentElement.style.fontSize = "200%";
+			});
+			const scaled = await page
+				.locator("[data-landing-login-actions] > *")
+				.evaluateAll((buttons) => ({
+					buttons: buttons.map((button) => ({
+						height: button.getBoundingClientRect().height,
+						fontSize: parseFloat(getComputedStyle(button).fontSize),
+						overflow: button.scrollWidth - button.clientWidth,
+					})),
+					pageOverflow:
+						document.documentElement.scrollWidth -
+						document.documentElement.clientWidth,
+				}));
+			for (const button of scaled.buttons) {
+				expect(button.fontSize).toBe(28);
+				expect(button.height).toBeGreaterThanOrEqual(touch ? 88 : 80);
+				expect(button.overflow).toBeLessThanOrEqual(1);
+			}
+			expect(scaled.pageOverflow).toBeLessThanOrEqual(1);
+		} finally {
+			await context.close();
+		}
+	});
+}
 
 test("landing page disables passkey actions when browser support is unavailable", async ({
 	page,

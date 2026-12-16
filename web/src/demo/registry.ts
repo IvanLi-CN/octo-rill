@@ -189,9 +189,17 @@ export const DEMO_SCENES: DemoScene[] = [
 		personas: ["member", "admin", "guest"],
 	},
 	{
-		id: "dashboard-repo-publish",
+		id: "dashboard-overview",
 		title: "Dashboard",
-		description: "repo scope 原始信息流、发布控制与 simulated sync。",
+		description: "已登录用户的全局 Dashboard，汇总个人、关注与集合动态。",
+		path: "/focus/",
+		defaultPersona: "member",
+		personas: ["member", "admin", "guest"],
+	},
+	{
+		id: "dashboard-repo-publish",
+		title: "Dashboard · Repository",
+		description: "单仓库 scope 原始信息流、发布控制与 simulated sync。",
 		path: buildDashboardScopeHref(repoScope),
 		defaultPersona: "member",
 		personas: ["member", "admin", "guest"],
@@ -380,7 +388,9 @@ export function resolveDefaultSceneId(
 		return "paused-account-resume";
 	if (normalizedPath.startsWith("/settings")) return "settings-my-releases";
 	if (normalizedPath.startsWith("/public/")) return "public-release-ready";
-	if (normalizedPath.startsWith("/focus/")) return "dashboard-repo-publish";
+	if (normalizedPath.startsWith("/focus/repo/"))
+		return "dashboard-repo-publish";
+	if (normalizedPath.startsWith("/focus/")) return "dashboard-overview";
 	return "landing-welcome";
 }
 

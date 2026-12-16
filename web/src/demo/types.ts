@@ -37,6 +37,7 @@ export type DemoSceneId =
 	| "landing-welcome"
 	| "app-boot"
 	| "app-shell"
+	| "dashboard-overview"
 	| "dashboard-repo-publish"
 	| "dashboard-polish-retry"
 	| "dashboard-command-search"

@@ -63,9 +63,11 @@ type LandingProps = {
 	) => void;
 };
 
-const heroTitle = "集中查看与你相关的 GitHub 动态";
 const heroDescription =
 	"登录后可在同一页面查看发布更新、获星与关注动态，并使用日报与通知入口；发布内容支持中文润色与要点整理。";
+const heroTitle = "集中查看与你相关的 GitHub 动态";
+const loginButtonClassName =
+	"h-auto min-h-11 min-w-0 w-full max-w-full rounded-xl px-4 py-2 text-sm font-medium whitespace-normal transition-colors sm:min-h-10 pointer-coarse:min-h-11";
 const loginCardDescription =
 	"可直接使用 GitHub 或 Passkey 登录；也可以先创建 Passkey，再继续绑定 GitHub。";
 
@@ -293,18 +295,24 @@ export function Landing({
 
 	return (
 		<AppShell notice={<VersionUpdateNotice />} footer={<AppMetaFooter />}>
-			<div className="mx-auto max-w-6xl py-2 sm:py-4">
+			<div className="mx-auto w-full max-w-6xl min-w-0 py-2 sm:py-4">
 				<div className="mb-4 flex items-center justify-between gap-4 sm:mb-6">
 					<BrandLogo variant="wordmark" className="h-8 sm:h-10" />
 					<ThemeToggle />
 				</div>
 
-				<div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_360px] lg:items-center xl:grid-cols-[minmax(0,1fr)_392px] xl:gap-8">
-					<section className="order-2 lg:order-1">
-						<div className="rounded-[32px] border border-border/70 bg-[linear-gradient(180deg,color-mix(in_oklab,var(--color-card)_92%,transparent),color-mix(in_oklab,var(--color-card)_72%,transparent))] p-6 shadow-[0_20px_50px_rgba(15,23,42,0.07)] dark:shadow-[0_28px_60px_rgba(2,6,23,0.42)] sm:p-8 lg:p-10">
-							<div className="max-w-3xl space-y-6">
+				<div
+					className="-mx-6 grid min-w-0 gap-4 bg-card px-6 sm:mx-0 sm:bg-transparent sm:px-0 lg:grid-cols-[minmax(0,1fr)_360px] lg:items-center xl:grid-cols-[minmax(0,1fr)_392px] xl:gap-8"
+					data-landing-content
+				>
+					<section className="order-2 min-w-0 lg:order-1">
+						<div
+							className="rounded-none border-0 bg-transparent px-0 py-6 [box-shadow:none] sm:rounded-[32px] sm:border sm:border-border/70 sm:bg-[linear-gradient(180deg,color-mix(in_oklab,var(--color-card)_92%,transparent),color-mix(in_oklab,var(--color-card)_72%,transparent))] sm:p-8 sm:shadow-[0_20px_50px_rgba(15,23,42,0.07)] sm:dark:shadow-[0_28px_60px_rgba(2,6,23,0.42)] lg:p-10"
+							data-landing-introduction
+						>
+							<div className="@container min-w-0 max-w-3xl space-y-6">
 								<div className="space-y-4">
-									<h1 className="max-w-3xl text-balance text-4xl font-semibold tracking-tight sm:text-5xl lg:text-6xl">
+									<h1 className="max-w-none text-balance text-[clamp(1.625rem,0.75rem_+_3cqw,2.5rem)] leading-tight font-semibold tracking-tight">
 										{heroTitle}
 									</h1>
 									<p className="text-muted-foreground max-w-2xl text-pretty text-base leading-7 sm:text-lg">
@@ -341,98 +349,101 @@ export function Landing({
 						</div>
 					</section>
 
-					<aside className="order-1 lg:order-2">
+					<aside className="order-1 min-w-0 lg:order-2">
 						<Card
-							className="rounded-[28px] border-border/70 bg-card/96 shadow-[0_18px_45px_rgba(15,23,42,0.08)] dark:shadow-[0_24px_55px_rgba(2,6,23,0.4)]"
+							className="min-w-0 rounded-none border-0 bg-transparent [box-shadow:none] sm:rounded-[28px] sm:border sm:border-border/70 sm:bg-card/96 sm:shadow-[0_18px_45px_rgba(15,23,42,0.08)] sm:dark:shadow-[0_24px_55px_rgba(2,6,23,0.4)]"
 							aria-busy={loginBusy}
 							data-landing-auth-state={displayedLoginAction ?? "idle"}
 							data-landing-login-card
 						>
-							<CardHeader className="gap-3 px-5 pt-5 pb-0 sm:px-6 sm:pt-6">
-								<div className="space-y-2">
-									<CardTitle className="text-2xl sm:text-[2rem]">
-										登录
-									</CardTitle>
+							<CardHeader className="min-w-0 gap-2.5 px-0 pt-4 pb-0 sm:gap-3 sm:px-6 sm:pt-6">
+								<div className="min-w-0 space-y-2">
+									<CardTitle className="text-2xl">登录</CardTitle>
 									<CardDescription className="text-sm leading-6 sm:text-base">
 										{loginCardDescription}
 									</CardDescription>
 								</div>
 							</CardHeader>
-							<CardContent className="flex flex-col gap-3 px-5 pt-5 pb-5 sm:px-6 sm:pb-6">
-								<Button
-									asChild
-									className="h-12 w-full rounded-2xl text-base font-semibold sm:h-14"
-									data-disabled={loginLinkDisabled ? "true" : undefined}
-									data-landing-login-cta
+							<CardContent className="@container/login min-w-0 flex flex-col gap-2.5 px-0 pt-4 pb-4 sm:gap-3 sm:px-6 sm:pb-6">
+								<div
+									className="grid grid-cols-1 gap-2.5 sm:@lg/login:grid-cols-3 sm:gap-3"
+									data-landing-login-actions
 								>
-									<a
-										href={githubLoginHref}
-										aria-disabled={loginLinkDisabled ? "true" : undefined}
-										tabIndex={loginLinkDisabled ? -1 : undefined}
-										onClick={(event) =>
-											onOAuthLogin(event, "github", githubLoginHref)
-										}
+									<Button
+										asChild
+										className={loginButtonClassName}
+										data-disabled={loginLinkDisabled ? "true" : undefined}
+										data-landing-login-cta
 									>
-										{displayedLoginAction === "github" ? (
-											<LoaderCircle
-												className="size-4 animate-spin"
-												aria-hidden="true"
-											/>
-										) : (
-											<AuthProviderIcon provider="github" />
-										)}
-										{displayedLoginAction === "github"
-											? "正在跳转到 GitHub…"
-											: "使用 GitHub 登录"}
-									</a>
-								</Button>
-								<Button
-									asChild
-									variant="outline"
-									className="h-12 w-full rounded-2xl text-base font-semibold sm:h-14"
-									data-disabled={loginLinkDisabled ? "true" : undefined}
-									data-landing-linuxdo-cta
-								>
-									<a
-										href={linuxdoLoginHref}
-										aria-disabled={loginLinkDisabled ? "true" : undefined}
-										tabIndex={loginLinkDisabled ? -1 : undefined}
-										onClick={(event) =>
-											onOAuthLogin(event, "linuxdo", linuxdoLoginHref)
-										}
+										<a
+											href={githubLoginHref}
+											aria-disabled={loginLinkDisabled ? "true" : undefined}
+											tabIndex={loginLinkDisabled ? -1 : undefined}
+											onClick={(event) =>
+												onOAuthLogin(event, "github", githubLoginHref)
+											}
+										>
+											{displayedLoginAction === "github" ? (
+												<LoaderCircle
+													className="size-4 animate-spin"
+													aria-hidden="true"
+												/>
+											) : (
+												<AuthProviderIcon provider="github" />
+											)}
+											{displayedLoginAction === "github"
+												? "正在跳转到 GitHub…"
+												: "使用 GitHub 登录"}
+										</a>
+									</Button>
+									<Button
+										asChild
+										variant="outline"
+										className={loginButtonClassName}
+										data-disabled={loginLinkDisabled ? "true" : undefined}
+										data-landing-linuxdo-cta
 									>
-										{displayedLoginAction === "linuxdo" ? (
-											<LoaderCircle
-												className="size-4 animate-spin"
-												aria-hidden="true"
-											/>
-										) : (
-											<AuthProviderIcon provider="linuxdo" />
-										)}
-										{displayedLoginAction === "linuxdo"
-											? "正在跳转到 LinuxDO…"
-											: "使用 LinuxDO 登录"}
-									</a>
-								</Button>
-								<Button
-									type="button"
-									variant="secondary"
-									className="h-12 w-full rounded-2xl text-base font-semibold sm:h-14"
-									onClick={onAuthenticatePasskey}
-									disabled={
-										!passkeySupported || loginBusy || authNetworkUnavailable
-									}
-									data-landing-passkey-login-cta
-								>
-									<AuthProviderIcon provider="passkey" />
-									{passkeyBusyMode === "authenticate"
-										? "正在验证 Passkey…"
-										: "使用 Passkey 登录"}
-								</Button>
+										<a
+											href={linuxdoLoginHref}
+											aria-disabled={loginLinkDisabled ? "true" : undefined}
+											tabIndex={loginLinkDisabled ? -1 : undefined}
+											onClick={(event) =>
+												onOAuthLogin(event, "linuxdo", linuxdoLoginHref)
+											}
+										>
+											{displayedLoginAction === "linuxdo" ? (
+												<LoaderCircle
+													className="size-4 animate-spin"
+													aria-hidden="true"
+												/>
+											) : (
+												<AuthProviderIcon provider="linuxdo" />
+											)}
+											{displayedLoginAction === "linuxdo"
+												? "正在跳转到 LinuxDO…"
+												: "使用 LinuxDO 登录"}
+										</a>
+									</Button>
+									<Button
+										type="button"
+										variant="secondary"
+										className={loginButtonClassName}
+										onClick={onAuthenticatePasskey}
+										disabled={
+											!passkeySupported || loginBusy || authNetworkUnavailable
+										}
+										data-landing-passkey-login-cta
+									>
+										<AuthProviderIcon provider="passkey" />
+										{passkeyBusyMode === "authenticate"
+											? "正在验证 Passkey…"
+											: "使用 Passkey 登录"}
+									</Button>
+								</div>
 								<Button
 									type="button"
 									variant="ghost"
-									className="h-11 w-full rounded-2xl text-sm font-medium"
+									className="h-auto min-h-11 min-w-0 max-w-full self-center justify-center rounded-md px-0 py-2 text-center text-sm font-normal text-muted-foreground whitespace-normal underline-offset-4 hover:bg-transparent hover:text-foreground hover:underline focus-visible:text-foreground dark:hover:bg-transparent"
 									onClick={onRegisterPasskey}
 									disabled={
 										!passkeySupported || loginBusy || authNetworkUnavailable

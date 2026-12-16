@@ -541,7 +541,19 @@ test("dashboard account menu exposes settings entry and opens settings page", as
 	page,
 }) => {
 	await installPasskeyBrowserMock(page);
-	await installSettingsMocks(page);
+	await installSettingsMocks(page, {
+		linuxdoConnection: {
+			linuxdo_user_id: 2048,
+			username: "linuxdo-bound",
+			name: "LinuxDO Bound",
+			avatar_url: svgAvatarDataUrl("LD", "#0ea5e9"),
+			trust_level: 4,
+			active: true,
+			silenced: false,
+			linked_at: "2026-04-16T10:00:00+08:00",
+			updated_at: "2026-04-18T09:30:00+08:00",
+		},
+	});
 
 	await page.goto("/");
 	await page.getByRole("button", { name: "查看账号信息" }).click();
@@ -552,6 +564,76 @@ test("dashboard account menu exposes settings entry and opens settings page", as
 	await expect(page.locator('[data-settings-section="linuxdo"]')).toContainText(
 		"LinuxDO 绑定",
 	);
+});
+
+test("settings navigation keeps every mobile label readable at 320px", async ({
+	page,
+}) => {
+	await installPasskeyBrowserMock(page);
+	await installSettingsMocks(page);
+	await page.setViewportSize({ width: 320, height: 640 });
+	await page.goto("/settings?section=linuxdo");
+	const nav = page.locator("[data-settings-nav]").first();
+	await expect(nav).toBeVisible();
+	const linuxdoLink = nav.getByRole("link", { name: "LinuxDO 绑定" });
+	await expect(linuxdoLink).toBeVisible();
+	await expect(linuxdoLink.locator("span")).toHaveCSS(
+		"text-overflow",
+		"ellipsis",
+	);
+	await expect(linuxdoLink.locator("span")).toHaveCSS("min-width", "0px");
+	const dimensions = await page.evaluate(() => ({
+		viewport: document.documentElement.clientWidth,
+		content: document.documentElement.scrollWidth,
+	}));
+	expect(dimensions.content).toBeLessThanOrEqual(dimensions.viewport);
+});
+
+test("selected mobile settings navigation keeps the same geometry as inactive links", async ({
+	page,
+}) => {
+	await installPasskeyBrowserMock(page);
+	await installSettingsMocks(page);
+	await page.setViewportSize({ width: 320, height: 640 });
+	await page.goto("/settings?section=linuxdo");
+	const nav = page.locator("[data-settings-nav]").first();
+	const links = nav.getByRole("link");
+	const active = nav.getByRole("link", { name: "LinuxDO 绑定" });
+	const inactive = nav.getByRole("link", { name: "API Key" });
+	const activeBox = await active.boundingBox();
+	const inactiveBox = await inactive.boundingBox();
+	expect(activeBox).not.toBeNull();
+	await expect(links).toHaveCount(7);
+	expect(activeBox?.width).toBe(inactiveBox?.width);
+	expect(activeBox?.height).toBe(inactiveBox?.height);
+	await expect(active).toHaveCSS("box-shadow", "none");
+});
+
+test("mobile Settings metadata uses separators instead of nested cards", async ({
+	page,
+}) => {
+	await installPasskeyBrowserMock(page);
+	await installSettingsMocks(page, {
+		linuxdoConnection: {
+			linuxdo_user_id: 2048,
+			username: "linuxdo-bound",
+			name: "LinuxDO Bound",
+			avatar_url: svgAvatarDataUrl("LD", "#0ea5e9"),
+			trust_level: 4,
+			active: true,
+			silenced: false,
+			linked_at: "2026-04-16T10:00:00+08:00",
+			updated_at: "2026-04-18T09:30:00+08:00",
+		},
+	});
+	await page.setViewportSize({ width: 390, height: 844 });
+	await page.goto("/settings?section=linuxdo");
+	const section = page.locator('[data-settings-section="linuxdo"]');
+	const trustLevel = section
+		.getByText("Trust level", { exact: true })
+		.locator("..");
+	await expect(trustLevel).toHaveCSS("border-bottom-width", "1px");
+	await expect(trustLevel).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
 });
 
 test("settings deep link focuses github accounts section", async ({ page }) => {
@@ -1080,6 +1162,29 @@ test("settings github pat save clears hidden undo history", async ({
 	);
 	await page.getByRole("button", { name: "显示 GitHub PAT" }).click();
 	await expect(input).toHaveValue("");
+});
+
+test("mobile GitHub account details do not widen the Settings viewport", async ({
+	page,
+}) => {
+	await installPasskeyBrowserMock(page);
+	await installSettingsMocks(page, {
+		githubConnections: defaultGitHubConnections.map((connection) => ({
+			...connection,
+			scopes: Array.from({ length: 8 }, () => connection.scopes).join(","),
+			email: `${connection.login}.long-identifier@subdomain.example.com`,
+		})),
+	});
+	await page.setViewportSize({ width: 320, height: 640 });
+	await page.goto("/settings?section=github-accounts");
+	await expect(
+		page.locator('[data-settings-section="github-accounts"]'),
+	).toBeVisible();
+	const widths = await page.evaluate(() => ({
+		viewport: document.documentElement.clientWidth,
+		content: document.documentElement.scrollWidth,
+	}));
+	expect(widths.content).toBeLessThanOrEqual(widths.viewport);
 });
 
 test("settings shows bound linuxdo snapshot", async ({ page }) => {

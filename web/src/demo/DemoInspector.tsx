@@ -1338,12 +1338,14 @@ export function DemoInspectorPanel(props: DemoInspectorPanelProps) {
 			) : null}
 
 			{snapshot.shareState.sceneId === "dashboard-repo-publish" ||
+			snapshot.shareState.sceneId === "dashboard-overview" ||
 			snapshot.shareState.sceneId === "settings-my-releases" ||
 			snapshot.shareState.sceneId === "public-release-ready" ? (
 				<Card data-demo-scene-controls={snapshot.shareState.sceneId}>
 					<CardHeader className={cn("p-3 pb-2", isCompact && "p-2 pb-1")}>
 						<CardTitle className={cn("text-base", isCompact && "text-sm")}>
-							{snapshot.shareState.sceneId === "dashboard-repo-publish"
+							{snapshot.shareState.sceneId === "dashboard-repo-publish" ||
+							snapshot.shareState.sceneId === "dashboard-overview"
 								? "Dashboard Controls"
 								: snapshot.shareState.sceneId === "settings-my-releases"
 									? "Settings Controls"
