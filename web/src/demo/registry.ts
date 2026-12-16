@@ -192,7 +192,7 @@ export const DEMO_SCENES: DemoScene[] = [
 		id: "dashboard-overview",
 		title: "Dashboard",
 		description: "已登录用户的全局 Dashboard，汇总个人、关注与集合动态。",
-		path: "/",
+		path: "/focus/",
 		defaultPersona: "member",
 		personas: ["member", "admin", "guest"],
 	},

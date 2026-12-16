@@ -345,6 +345,12 @@ test("demo opens the authenticated global Dashboard scene", async ({
 	).toHaveCount(0);
 	await expect(page.getByRole("tab", { name: "全部" })).toBeVisible();
 	await expect(page.getByRole("tab", { name: "加星" })).toBeVisible();
+	await expect(
+		page.getByRole("tab", { name: "全部", exact: true }),
+	).toBeVisible();
+	await expect(
+		page.getByRole("tab", { name: "加星", exact: true }),
+	).toBeVisible();
 	await expect(page.getByRole("heading", { name: "Inbox" })).toBeVisible();
 });
 

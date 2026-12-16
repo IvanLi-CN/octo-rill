@@ -702,7 +702,7 @@ test.describe("mobile dashboard shell", () => {
 					row.getBoundingClientRect().right - menu.getBoundingClientRect().right
 				);
 			});
-		expect(laneMenuAlignment).toBeLessThanOrEqual(1);
+		expect(Math.abs(laneMenuAlignment)).toBeLessThanOrEqual(1);
 		await expect(appShellHeader).toHaveAttribute(
 			"data-app-shell-header-interacting",
 			"false",

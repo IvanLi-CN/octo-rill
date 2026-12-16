@@ -718,7 +718,7 @@ export function AdminDashboard() {
 						</CardHeader>
 						<CardContent className="min-w-0">
 							<div
-								className={cn(SUBPANEL_CLASS, "h-[16rem] sm:h-[17rem")}
+								className={cn(SUBPANEL_CLASS, "h-[16rem] sm:h-[17rem]")}
 								data-admin-dashboard-chart-today="true"
 							>
 								<ResponsiveContainer width="100%" height="100%">

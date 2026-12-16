@@ -3,7 +3,7 @@
 ## 当前状态
 
 - Lifecycle: active
-- Implementation: Landing、Dashboard/Focus、Settings、公开 Release/Discussion、共享状态与 Admin 已完成本轮标杆与回归验收；本轮新增视觉快照未全部落盘，故不宣称全站视觉确认完成
+- Implementation: Landing、Dashboard/Focus、Settings、公开 Release/Discussion、共享状态与 Admin 已完成本轮行为/几何回归；视觉快照未全部落盘，故不宣称全站视觉确认完成
 - Spec: [SPEC.md](./SPEC.md)
 - History: [HISTORY.md](./HISTORY.md)
 
@@ -13,7 +13,7 @@
 - Settings：7个分区检查320、390、768、1440px；手机导航、选中项几何、LinuxDO元数据层级、长GitHub scope不溢出、手机控件44px目标通过；Settings全套31 passed，PAT原生撤销回归随后单独通过。
 - 阅读与公开页面：Release、Discussion、日报阅读列检查移动/平板/桌面、长正文、局部滚动、加载骨架、pending、错误和404恢复；Public Release与Discussion相关回归通过。
 - 共享状态与浮层：App Boot、Not Found、Paused Account、网络错误、Dialog、命令面板、Popover、Toast覆盖已由现有场景与定向回归检查。
-- Admin：概览指标、告警层级、用户/仓库表格与行操作、Jobs队列/详情/日志/诊断检查通过；发现并修复768px Admin概览的内在网格宽度溢出，修复后根级scrollWidth不超过clientWidth。
+- Admin：概览指标、告警层级、用户/仓库表格与行操作、Jobs队列/详情/日志/诊断已有定向回归；修复768px Admin概览的内在网格宽度溢出后需由CI复验。
 
 ## Landing覆盖
 

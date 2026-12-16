@@ -583,7 +583,7 @@ test("dashboard brief surfaces use the ordinary card radius", async ({
 	await page.goto("/");
 	const brief = page.locator("[data-readable-brief]").first();
 	await expect(brief).toBeVisible();
-	await expect(brief).toHaveCSS("border-top-left-radius", "18px");
+	await expect(brief).toHaveCSS("border-radius", "18px");
 });
 
 test("dashboard fetches covered raw releases only after switching a brief to list", async ({

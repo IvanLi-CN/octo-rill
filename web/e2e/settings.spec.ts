@@ -582,6 +582,11 @@ test("settings navigation keeps every mobile label readable at 320px", async ({
 		"ellipsis",
 	);
 	await expect(linuxdoLink.locator("span")).toHaveCSS("min-width", "0px");
+	const dimensions = await page.evaluate(() => ({
+		viewport: document.documentElement.clientWidth,
+		content: document.documentElement.scrollWidth,
+	}));
+	expect(dimensions.content).toBeLessThanOrEqual(dimensions.viewport);
 });
 
 test("selected mobile settings navigation keeps the same geometry as inactive links", async ({
