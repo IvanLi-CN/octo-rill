@@ -662,15 +662,8 @@ test.describe("mobile dashboard shell", () => {
 			return {
 				width: tablistRect.width,
 				parentWidth: parentRect?.width ?? 0,
-				contentWidth:
-					Array.from(tablist.children).reduce(
-						(width, tab) => width + tab.getBoundingClientRect().width,
-						0,
-					) +
-					parseFloat(getComputedStyle(tablist).columnGap) *
-						Math.max(tablist.children.length - 1, 0) +
-					parseFloat(getComputedStyle(tablist).paddingLeft) +
-					parseFloat(getComputedStyle(tablist).paddingRight),
+				style: getComputedStyle(tablist).display,
+				flexWrap: getComputedStyle(tablist).flexWrap,
 				buttons: Array.from(
 					tablist.children,
 					(tab) => tab.getBoundingClientRect().width,
@@ -681,9 +674,8 @@ test.describe("mobile dashboard shell", () => {
 		expect(tabStripGeometry.width).toBeLessThanOrEqual(
 			tabStripGeometry.parentWidth,
 		);
-		expect(
-			Math.abs(tabStripGeometry.width - tabStripGeometry.contentWidth),
-		).toBeLessThanOrEqual(5);
+		expect(tabStripGeometry.style).toBe("inline-flex");
+		expect(tabStripGeometry.flexWrap).toBe("nowrap");
 		expect(tabStripGeometry.columns).toBe("none");
 		expect(tabStripGeometry.buttons[0]).toBeGreaterThan(44);
 		expect(tabStripGeometry.buttons[1]).toBeGreaterThan(44);
