@@ -101,7 +101,7 @@ function DashboardMobileTabStrip(props: {
 						data-state={active ? "active" : "inactive"}
 						className={cn(
 							distributed
-								? "inline-flex h-8 shrink-0 items-center justify-center rounded-full px-3 font-mono text-[11px] whitespace-nowrap transition-all"
+								? "inline-flex h-11 min-w-11 shrink-0 items-center justify-center rounded-full px-3 font-mono text-[11px] whitespace-nowrap transition-all"
 								: "inline-flex h-7 items-center justify-center rounded-full px-3 font-mono text-xs whitespace-nowrap transition-all",
 							active
 								? "bg-background text-foreground shadow-sm"
@@ -271,7 +271,7 @@ export function DashboardMobileControlBand(props: {
 					className="w-full px-1"
 				>
 					<div className="flex w-full min-w-0 items-center gap-2">
-						<div className="min-w-0 flex-1">
+						<div className="min-w-0 flex-1 overflow-hidden">
 							<DashboardMobileTabStrip
 								tab={tab}
 								onSelectTab={onSelectTab}
