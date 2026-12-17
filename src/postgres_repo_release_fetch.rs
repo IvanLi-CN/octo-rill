@@ -842,6 +842,65 @@ fn public_evidence_repo_ids_sql() -> &'static str {
     "#
 }
 
+/// Users that may nominate a repository at all: active accounts with at least
+/// one GitHub connection GitHub has not refused.
+fn candidate_users_sql() -> &'static str {
+    r#"
+    SELECT u.id
+    FROM public.users u
+    WHERE u.is_disabled = 0
+      AND u.paused_at IS NULL
+      AND EXISTS (
+        SELECT 1
+        FROM public.github_connections gc
+        WHERE gc.user_id = u.id
+          AND gc.auth_invalid_at IS NULL
+      )
+    "#
+}
+
+/// SQL `SELECT` of the repositories at least one candidate user may read.
+///
+/// This is the set form of [`candidate_nomination_sql`]: the same four arms,
+/// but expanded per candidate user through the `(user_id, …)` indexes instead
+/// of evaluated as a correlated subquery per visible repository. The
+/// per-row form made the account-sync read scale with pool size times users
+/// rather than with the candidate users' own repository count.
+fn nominated_repo_ids_sql() -> &'static str {
+    r#"
+    SELECT sr.repo_id
+    FROM candidates c
+    JOIN public.user_repo_associations sr ON sr.user_id = c.id
+    WHERE sr.is_following <> 0
+      AND sr.repo_id IS NOT NULL
+    UNION
+    SELECT st.repo_id
+    FROM candidates c
+    JOIN public.starred_repos st ON st.user_id = c.id
+    WHERE st.repo_id IS NOT NULL
+      -- An association row is the user's explicit follow state: a residual
+      -- star must not nominate an unfollowed user.
+      AND NOT EXISTS (
+        SELECT 1
+        FROM public.user_repo_associations ura
+        WHERE ura.user_id = st.user_id
+          AND ura.repo_full_name_lower = lower(st.full_name)
+      )
+    UNION
+    SELECT pu.repo_id
+    FROM candidates c
+    JOIN public.public_repo_release_usage pu ON pu.published_by_user_id = c.id
+    WHERE pu.access_kind = 'private_owner_published'
+      AND pu.last_sync_status <> 'inaccessible'
+      AND pu.repo_id IS NOT NULL
+    UNION
+    SELECT ob.repo_id
+    FROM candidates c
+    JOIN public.owned_repo_star_baselines ob ON ob.user_id = c.id
+    WHERE ob.repo_id IS NOT NULL
+    "#
+}
+
 /// Active users who may be able to read the repository, payload user first.
 ///
 /// A user whose every GitHub connection was refused is not nominated: the only
@@ -904,18 +963,22 @@ pub(crate) async fn load_account_sync_repos(
 ) -> sqlx::Result<Vec<AccountSyncRepo>> {
     let mut repos = sqlx::query_as::<_, AccountSyncRepo>(&format!(
         r#"
-        WITH visible AS (
+        WITH candidates AS (
+          {candidates}
+        ),
+        nominated_repos AS (
+          {nominated}
+        ),
+        readable_repos AS (
+          SELECT repo_id FROM nominated_repos
+          UNION
+          SELECT repo_id FROM ({evidence}) evidence
+        ),
+        visible AS (
           SELECT DISTINCT ON (visible.repo_id) visible.repo_id, visible.full_name
           FROM public.user_release_visible_repos visible
           WHERE visible.user_id = $1
-            AND (
-              EXISTS (
-                SELECT 1
-                FROM public.users candidate
-                WHERE {nomination}
-              )
-              OR visible.repo_id IN ({evidence})
-            )
+            AND visible.repo_id IN (SELECT repo_id FROM readable_repos)
           ORDER BY visible.repo_id,
                    visible.updated_at::timestamptz DESC NULLS LAST,
                    visible.full_name
@@ -927,7 +990,8 @@ pub(crate) async fn load_account_sync_repos(
         LEFT JOIN public.repo_release_sync_state ledger
           ON ledger.repo_id = visible.repo_id
         "#,
-        nomination = candidate_nomination_sql("candidate", "visible.repo_id"),
+        candidates = candidate_users_sql(),
+        nominated = nominated_repo_ids_sql(),
         evidence = public_evidence_repo_ids_sql(),
     ))
     .bind(user_id)
