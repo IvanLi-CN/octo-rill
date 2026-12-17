@@ -1420,8 +1420,13 @@ impl TaskExecutor for ReleasesExecutor {
             .context("decode sync.releases task payload")?;
         let user_id = task_user_id(&payload, task)
             .ok_or_else(|| anyhow!("sync.releases task has no user_id"))?;
+        // A repository can appear more than once: the view is a UNION ALL and
+        // rename history keeps one row per former name. This lane keys work on
+        // repo_id, and a single INSERT ... ON CONFLICT cannot touch the same
+        // (task_id, work_item_id) twice, so collapse to one row per repository
+        // and keep the newest name, which is the one GitHub still resolves.
         let repos = sqlx::query_as::<_, StarredRepoRow>(
-            "SELECT DISTINCT repo_id, full_name FROM public.user_release_visible_repos WHERE user_id = $1 ORDER BY repo_id",
+            "SELECT DISTINCT ON (repo_id) repo_id, full_name FROM public.user_release_visible_repos WHERE user_id = $1 ORDER BY repo_id, updated_at::timestamptz DESC NULLS LAST, full_name",
         )
         .bind(&user_id)
         .fetch_all(&self.pool)
