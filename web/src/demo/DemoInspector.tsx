@@ -47,6 +47,7 @@ import {
 	ADMIN_JOBS_DATA_CASE_OPTIONS,
 	ADMIN_JOBS_NETWORK_PROFILE_OPTIONS,
 	GITHUB_CONNECTION_HEALTH_OPTIONS,
+	demoSceneSupportsGitHubConnectionHealth,
 	resolveDemoNativeHref,
 	WEBHOOK_SCENARIO_OPTIONS,
 } from "@/demo/registry";
@@ -1424,7 +1425,9 @@ export function DemoInspectorPanel(props: DemoInspectorPanelProps) {
 								/>
 							</div>
 						) : null}
-						{snapshot.shareState.sceneId === "settings-my-releases" ? (
+						{demoSceneSupportsGitHubConnectionHealth(
+							snapshot.shareState.sceneId,
+						) ? (
 							<div
 								className={cn("space-y-1.5", isCompact && "space-y-0.5")}
 								data-demo-github-connection-health-control="true"

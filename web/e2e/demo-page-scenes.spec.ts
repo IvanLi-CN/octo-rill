@@ -799,6 +799,24 @@ test.describe("mock-only page demo scenes", () => {
 		).toBeVisible();
 	});
 
+	test("dashboard demo surfaces a refused GitHub connection from share state", async ({
+		page,
+	}) => {
+		await page.goto(
+			"/?demo=dashboard-overview&d_gh_health=auth-invalid&d_controls=hidden",
+		);
+		const notice = page.locator('[data-dashboard-github-auth-notice="true"]');
+		await expect(notice).toBeVisible({ timeout: 15_000 });
+		await expect(notice).toContainText(
+			"GitHub 授权已失效，通知与 Star 同步已暂停；重新授权后恢复。",
+		);
+
+		await page.goto("/?demo=dashboard-overview&d_controls=hidden");
+		await expect(
+			page.locator('[data-dashboard-github-auth-notice="true"]'),
+		).toHaveCount(0);
+	});
+
 	test("app shell version states are addressable without a real service worker", async ({
 		page,
 	}) => {
