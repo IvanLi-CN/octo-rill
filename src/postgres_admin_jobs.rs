@@ -566,16 +566,20 @@ async fn load_brief_backlog(
     let rows = sqlx::query_as::<_, BriefRow>(
         // `brief_snapshot_is_visible` parses RFC3339, and PostgreSQL's
         // timestamptz text (`2026-12-08 06:00:00+00`) is not RFC3339, so the
-        // timestamps are rendered in that shape here.
+        // timestamps are rendered in that shape here. The imported application
+        // schema (0015) stores these columns as text, so each one is cast
+        // explicitly: `timestamptz::timestamptz` is identity on the fresh
+        // 0009 shape, while text is parsed instead of hitting the missing
+        // `timezone(unknown, text)` overload.
         r#"SELECT DISTINCT ON (user_id, date)
                   user_id, date,
-                  to_char(window_start_utc AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '+00:00',
-                  to_char(window_end_utc AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '+00:00',
+                  to_char(window_start_utc::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '+00:00',
+                  to_char(window_end_utc::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '+00:00',
                   effective_time_zone, effective_local_boundary, generation_source,
-                  to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '+00:00'
+                  to_char(updated_at::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '+00:00'
            FROM public.briefs
            WHERE user_id = ANY($1) AND date = ANY($2)
-           ORDER BY user_id, date, updated_at DESC, id DESC"#,
+           ORDER BY user_id, date, updated_at::timestamptz DESC, id DESC"#,
     )
     .bind(&user_ids)
     .bind(&dates)
@@ -2627,7 +2631,7 @@ mod tests {
                 r#"
                 CREATE TABLE public.admin_runtime_settings(id integer PRIMARY KEY CHECK (id = 1), daily_brief_schedule_local_time text NOT NULL);
                 CREATE TABLE public.users(id text PRIMARY KEY, is_disabled bigint NOT NULL, paused_at text, daily_brief_time_zone text);
-                CREATE TABLE public.briefs(id text PRIMARY KEY, user_id text NOT NULL, date text NOT NULL, window_start_utc timestamptz, window_end_utc timestamptz, effective_time_zone text, effective_local_boundary text, generation_source text NOT NULL, content_markdown text NOT NULL, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL);
+                CREATE TABLE public.briefs(id text PRIMARY KEY, user_id text NOT NULL, date text NOT NULL, window_start_utc text, window_end_utc text, effective_time_zone text, effective_local_boundary text, generation_source text NOT NULL, content_markdown text NOT NULL, created_at text NOT NULL, updated_at text NOT NULL);
                 INSERT INTO public.admin_runtime_settings(id, daily_brief_schedule_local_time) VALUES (1, '00:00');
                 INSERT INTO public.users(id, is_disabled, paused_at, daily_brief_time_zone) VALUES ('u1', 0, NULL, 'UTC');
                 "#,
@@ -2636,6 +2640,8 @@ mod tests {
             .await?;
             let now = chrono::DateTime::parse_from_rfc3339("2026-12-07T12:00:00Z")?
                 .with_timezone(&Utc);
+            // The imported schema stores these timestamps as RFC3339 text.
+            let now_text = now.to_rfc3339();
             let local_time = chrono::NaiveTime::from_hms_opt(0, 0, 0).expect("midnight");
             assert_eq!(
                 load_brief_backlog(&pool, "UTC", local_time, now).await?,
@@ -2645,7 +2651,7 @@ mod tests {
             sqlx::query(
                 "INSERT INTO public.briefs(id, user_id, date, window_start_utc, window_end_utc, effective_time_zone, effective_local_boundary, generation_source, content_markdown, created_at, updated_at) VALUES ('b1', 'u1', '2026-12-06', '2026-12-05T00:00:00Z', '2026-12-06T00:00:00Z', 'UTC', '2026-12-06', 'scheduled', 'x', $1, $1)",
             )
-            .bind(now)
+            .bind(now_text)
             .execute(&pool)
             .await?;
             assert_eq!(
