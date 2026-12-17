@@ -1342,6 +1342,14 @@ export function SettingsPage(props: {
 																		>
 																			ID {connection.github_user_id}
 																		</Badge>
+																		{connection.auth_invalid_at ? (
+																			<Badge
+																				variant="outline"
+																				className="rounded-full border-amber-400/40 bg-amber-400/10 px-2.5 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+																			>
+																				需要重新授权
+																			</Badge>
+																		) : null}
 																	</div>
 																	<div className="text-muted-foreground flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
 																		<span className="truncate">
@@ -1358,6 +1366,12 @@ export function SettingsPage(props: {
 																			</>
 																		) : null}
 																	</div>
+																	{connection.auth_invalid_at ? (
+																		<p className="text-muted-foreground text-xs leading-5">
+																			{connection.auth_error ??
+																				"GitHub 拒绝了这个连接的凭据，重新绑定同一账号即可恢复。"}
+																		</p>
+																	) : null}
 																</div>
 															</div>
 															<div className="flex flex-wrap gap-2">

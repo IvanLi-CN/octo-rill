@@ -26,12 +26,14 @@ use std::{
 };
 
 use async_trait::async_trait;
+use chrono::Utc;
 use reqwest::{Client, StatusCode, header};
 use serde_json::Value;
 use sqlx::{FromRow, PgPool, Postgres};
 use tracing::{debug, warn};
 
 use crate::crypto::EncryptionKey;
+use crate::postgres_auth_ext::mark_github_connection_auth_invalid;
 
 /// Releases requested per page. GitHub allows 100, but the production
 /// accelerator times out on the resulting large bodies for huge repositories
@@ -932,6 +934,30 @@ async fn fetch_for_user(
                     http_status = failure.status,
                     "GitHub connection could not read repository releases"
                 );
+                // A 401 is the token, not this repository. Rotation keeps its
+                // candidates exactly as before; the marker only lets the
+                // scheduler stop minting the viewer-scoped syncs that cannot
+                // rotate at all. A 403 here names one repository's permission
+                // (`credentials_forbidden` or `scope_insufficient`), which says
+                // nothing about the credential staying usable elsewhere, so it
+                // is not recorded.
+                if failure.reason_code == "credentials_invalid"
+                    && let Err(mark_error) = mark_github_connection_auth_invalid(
+                        pool,
+                        connection.id.as_str(),
+                        failure.message.as_str(),
+                        Utc::now().to_rfc3339().as_str(),
+                    )
+                    .await
+                {
+                    warn!(
+                        event = "upstream.call",
+                        operation = "repo_release_fetch",
+                        connection_id = connection.id,
+                        error = %mark_error,
+                        "GitHub connection auth marker could not be written"
+                    );
+                }
                 last_failure = Some(failure.into());
             }
             Err(error) => return Err(error),

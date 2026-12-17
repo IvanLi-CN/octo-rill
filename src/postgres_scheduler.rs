@@ -29,7 +29,7 @@ use chrono::{
 };
 use chrono_tz::Tz;
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{FromRow, PgPool};
 use std::str::FromStr;
 use tokio::sync::watch;
 use tokio::time::Duration;
@@ -643,14 +643,27 @@ pub(crate) async fn enqueue_subscription_runs_if_due(
     let users = eligible_user_ids(&mut tx).await?;
     let mut task_ids = Vec::new();
     let mut first_error = None;
-    for user_id in users {
+    for user in users {
         let payload = json!({
-            "user_id": user_id.as_str(),
+            "user_id": user.id.as_str(),
             "trigger": "schedule",
             "schedule_key": schedule_key.as_str(),
             "interval_minutes": interval_minutes,
         });
         for task_type in SUBSCRIPTION_TASK_TYPES {
+            // This lane reads the viewer's own notifications, so a refused
+            // credential has no fallback the way `sync.releases` does through
+            // another account's token. A user whose every connection GitHub
+            // refused would only ever produce a failing task, so the lane waits
+            // for a re-authorize to clear the marker. A user with no connection
+            // at all keeps the task: "no GitHub connection" is a state they can
+            // fix, and the history should still say so.
+            if task_type == crate::postgres_tasks::TASK_SYNC_NOTIFICATIONS
+                && user.has_connection
+                && !user.has_usable_connection
+            {
+                continue;
+            }
             match insert_single_flight(
                 &mut tx,
                 ScheduledTask {
@@ -658,7 +671,7 @@ pub(crate) async fn enqueue_subscription_runs_if_due(
                     source: "scheduler",
                     requested_by: None,
                     payload: payload.clone(),
-                    scope: Some(("user_id", user_id.as_str())),
+                    scope: Some(("user_id", user.id.as_str())),
                 },
                 now,
             )
@@ -716,6 +729,7 @@ pub(crate) async fn enqueue_star_sync_runs_if_due(
          JOIN public.users u ON u.id = gc.user_id
          WHERE u.is_disabled = 0
            AND u.paused_at IS NULL
+           AND gc.auth_invalid_at IS NULL
          ORDER BY gc.user_id",
     )
     .fetch_all(pool)
@@ -1765,9 +1779,36 @@ async fn insert_single_flight_pool(
     Ok(inserted)
 }
 
-async fn eligible_user_ids(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<Vec<String>> {
-    sqlx::query_scalar::<_, String>(
-        "SELECT id FROM public.users WHERE is_disabled = 0 AND paused_at IS NULL ORDER BY id",
+/// An active user plus what the subscription lane needs to know about their
+/// GitHub connections.
+///
+/// `sync.releases` reads public repositories through whichever candidate token
+/// can, so a refused connection does not stop it and it is enqueued for every
+/// active user. `sync.notifications` reads the viewer's own data, so it is only
+/// worth enqueueing while a connection GitHub has not refused exists.
+#[derive(Debug, FromRow)]
+struct SubscriptionUser {
+    id: String,
+    has_connection: bool,
+    has_usable_connection: bool,
+}
+
+async fn eligible_user_ids(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<Vec<SubscriptionUser>> {
+    sqlx::query_as::<_, SubscriptionUser>(
+        "SELECT u.id,
+                EXISTS (
+                  SELECT 1 FROM public.github_connections gc
+                  WHERE gc.user_id = u.id
+                ) AS has_connection,
+                EXISTS (
+                  SELECT 1 FROM public.github_connections gc
+                  WHERE gc.user_id = u.id AND gc.auth_invalid_at IS NULL
+                ) AS has_usable_connection
+         FROM public.users u
+         WHERE u.is_disabled = 0 AND u.paused_at IS NULL
+         ORDER BY u.id",
     )
     .fetch_all(&mut **tx)
     .await
@@ -1925,5 +1966,188 @@ mod tests {
             POLISH_BACKFILL_INTERVAL <= Duration::from_secs(6 * 60 * 60),
             "an hourly-to-six-hourly cadence should drain the backlog in days, not months"
         );
+    }
+
+    /// Scheduler tables as production declares them. `github_connections` keeps
+    /// its 0015 text timestamps: declaring them `timestamptz` here would hide a
+    /// production-only failure.
+    const SCHEDULER_SCHEMA: &str = r#"
+        CREATE TABLE public.users (
+            id text PRIMARY KEY,
+            is_disabled bigint NOT NULL,
+            paused_at text
+        );
+        CREATE TABLE public.github_connections (
+            id text PRIMARY KEY,
+            user_id text NOT NULL,
+            github_user_id bigint NOT NULL UNIQUE,
+            login text NOT NULL,
+            name text,
+            avatar_url text,
+            email text,
+            access_token_ciphertext bytea NOT NULL,
+            access_token_nonce bytea NOT NULL,
+            scopes text NOT NULL,
+            linked_at text NOT NULL,
+            updated_at text NOT NULL,
+            auth_invalid_at text,
+            auth_error text
+        );
+        CREATE TABLE public.admin_runtime_settings (
+            id bigint PRIMARY KEY,
+            sync_auto_fetch_interval_minutes bigint NOT NULL,
+            sync_auto_fetch_effective_at text,
+            star_sync_delta_interval_minutes bigint NOT NULL,
+            retry_recent_failures_interval_minutes bigint NOT NULL,
+            daily_brief_schedule_local_time text NOT NULL,
+            webhook_push_audit_interval_days bigint NOT NULL
+        );
+        CREATE TABLE public.job_tasks (
+            id text PRIMARY KEY,
+            task_type text NOT NULL,
+            status text NOT NULL,
+            source text NOT NULL,
+            requested_by text,
+            payload_json text NOT NULL,
+            created_at timestamptz NOT NULL,
+            updated_at timestamptz NOT NULL
+        );
+        CREATE TABLE public.job_task_events (
+            id text PRIMARY KEY,
+            task_id text NOT NULL,
+            event_type text NOT NULL,
+            payload_json text NOT NULL,
+            created_at timestamptz NOT NULL
+        );
+        CREATE TABLE public.scheduled_task_dispatch_state (
+            schedule_name text PRIMARY KEY,
+            last_dispatch_key text,
+            last_task_id text,
+            updated_at text NOT NULL
+        );
+        INSERT INTO public.admin_runtime_settings (
+            id, sync_auto_fetch_interval_minutes, star_sync_delta_interval_minutes,
+            retry_recent_failures_interval_minutes, daily_brief_schedule_local_time,
+            webhook_push_audit_interval_days
+        ) VALUES (1, 60, 30, 10, '06:00', 7);
+    "#;
+
+    /// Three active users: one whose only connection GitHub refused, one with no
+    /// connection at all, and one healthy connection.
+    async fn seed_scheduler_users(pool: &PgPool) -> anyhow::Result<()> {
+        sqlx::raw_sql(
+            r#"
+            INSERT INTO public.users (id, is_disabled, paused_at) VALUES
+              ('u-dead', 0, NULL),
+              ('u-none', 0, NULL),
+              ('u-ok', 0, NULL);
+            INSERT INTO public.github_connections (
+              id, user_id, github_user_id, login, scopes,
+              access_token_ciphertext, access_token_nonce, linked_at, updated_at,
+              auth_invalid_at, auth_error
+            ) VALUES
+              ('conn-dead', 'u-dead', 501, 'suren', 'notifications', '\x00'::bytea,
+               '\x00'::bytea, '2026-12-13T00:00:00Z', '2026-12-13T00:00:00Z',
+               '2026-12-17T10:00:00+00:00', 'GitHub notifications returned HTTP 401 Unauthorized'),
+              ('conn-ok', 'u-ok', 502, 'healthy', 'notifications', '\x00'::bytea,
+               '\x00'::bytea, '2026-12-13T00:00:00Z', '2026-12-13T00:00:00Z', NULL, NULL);
+            "#,
+        )
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    /// A refused connection stops the viewer-scoped notifications task and
+    /// nothing else: releases still rotates through another account's token, and
+    /// a user with no connection keeps the task that tells them so.
+    #[tokio::test]
+    #[ignore = "requires TEST_PG_TASKS_URL pointing at an isolated PostgreSQL 18 cluster"]
+    async fn postgres_subscription_lane_skips_notifications_for_a_refused_connection()
+    -> anyhow::Result<()> {
+        let admin_url = std::env::var("TEST_PG_TASKS_URL")?;
+        let admin = PgPool::connect(&admin_url).await?;
+        let database = format!("subscription_gate_{}", local_id::generate_local_id());
+        sqlx::query(&format!("CREATE DATABASE {database}"))
+            .execute(&admin)
+            .await?;
+        let mut url = url::Url::parse(&admin_url)?;
+        url.set_path(&database);
+        let pool = PgPool::connect(url.as_str()).await?;
+        let result = async {
+            sqlx::raw_sql(SCHEDULER_SCHEMA).execute(&pool).await?;
+            seed_scheduler_users(&pool).await?;
+            let now =
+                chrono::DateTime::parse_from_rfc3339("2026-12-17T10:00:00Z")?.with_timezone(&Utc);
+            enqueue_subscription_runs_if_due(&pool, now).await?;
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT task_type, payload_json::jsonb ->> 'user_id'
+                 FROM public.job_tasks
+                 WHERE task_type IN ('sync.releases', 'sync.notifications')
+                 ORDER BY task_type, 2",
+            )
+            .fetch_all(&pool)
+            .await?;
+            assert_eq!(
+                rows,
+                vec![
+                    ("sync.notifications".to_owned(), "u-none".to_owned()),
+                    ("sync.notifications".to_owned(), "u-ok".to_owned()),
+                    ("sync.releases".to_owned(), "u-dead".to_owned()),
+                    ("sync.releases".to_owned(), "u-none".to_owned()),
+                    ("sync.releases".to_owned(), "u-ok".to_owned()),
+                ]
+            );
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        pool.close().await;
+        sqlx::query(&format!("DROP DATABASE {database} WITH (FORCE)"))
+            .execute(&admin)
+            .await?;
+        admin.close().await;
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_PG_TASKS_URL pointing at an isolated PostgreSQL 18 cluster"]
+    async fn postgres_star_lane_skips_a_user_whose_only_connection_is_refused() -> anyhow::Result<()>
+    {
+        let admin_url = std::env::var("TEST_PG_TASKS_URL")?;
+        let admin = PgPool::connect(&admin_url).await?;
+        let database = format!("star_gate_{}", local_id::generate_local_id());
+        sqlx::query(&format!("CREATE DATABASE {database}"))
+            .execute(&admin)
+            .await?;
+        let mut url = url::Url::parse(&admin_url)?;
+        url.set_path(&database);
+        let pool = PgPool::connect(url.as_str()).await?;
+        let result = async {
+            sqlx::raw_sql(SCHEDULER_SCHEMA).execute(&pool).await?;
+            seed_scheduler_users(&pool).await?;
+            let now =
+                chrono::DateTime::parse_from_rfc3339("2026-12-17T10:00:00Z")?.with_timezone(&Utc);
+            let queued = enqueue_star_sync_runs_if_due(&pool, now).await?;
+            assert_eq!(
+                queued.len(),
+                1,
+                "only the healthy connection earns an epoch"
+            );
+            let users: Vec<String> = sqlx::query_scalar(
+                "SELECT payload_json::jsonb ->> 'user_id'
+                 FROM public.job_tasks WHERE task_type = 'sync.starred'",
+            )
+            .fetch_all(&pool)
+            .await?;
+            assert_eq!(users, vec!["u-ok".to_owned()]);
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        pool.close().await;
+        sqlx::query(&format!("DROP DATABASE {database} WITH (FORCE)"))
+            .execute(&admin)
+            .await?;
+        admin.close().await;
+        result
     }
 }

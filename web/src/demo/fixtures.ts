@@ -148,6 +148,8 @@ function buildGitHubConnections(): GitHubConnectionResponse[] {
 			scopes: "read:user,user:email,notifications,public_repo",
 			linked_at: "2026-07-06T09:12:00+08:00",
 			updated_at: "2026-07-08T09:30:00+08:00",
+			auth_invalid_at: null,
+			auth_error: null,
 		},
 		{
 			id: "gh-ops",
@@ -159,6 +161,8 @@ function buildGitHubConnections(): GitHubConnectionResponse[] {
 			scopes: "read:user,user:email,notifications,public_repo",
 			linked_at: "2026-07-05T08:30:00+08:00",
 			updated_at: "2026-07-08T09:31:00+08:00",
+			auth_invalid_at: null,
+			auth_error: null,
 		},
 	];
 }

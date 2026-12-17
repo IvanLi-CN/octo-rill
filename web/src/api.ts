@@ -674,6 +674,8 @@ export type GitHubConnectionResponse = {
 	scopes: string;
 	linked_at: string;
 	updated_at: string;
+	auth_invalid_at: string | null;
+	auth_error: string | null;
 };
 export type MeGitHubConnectionsResponse = {
 	items: GitHubConnectionResponse[];

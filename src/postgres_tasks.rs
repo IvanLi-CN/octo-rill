@@ -43,6 +43,7 @@ use crate::{
     config::AiConfig,
     crypto::EncryptionKey,
     local_id,
+    postgres_auth_ext::mark_github_connection_auth_invalid,
     postgres_brief::{BriefDefaults, BriefTask},
     postgres_jobs::ClaimedTask,
     postgres_repo_release_fetch::{
@@ -1129,7 +1130,17 @@ impl StarredExecutor {
         {
             Ok(page) => page,
             Err(error) => {
-                if error.downcast_ref::<StarredFetchTerminal>().is_some() {
+                if let Some(terminal) = error.downcast_ref::<StarredFetchTerminal>() {
+                    if terminal.credential_refused {
+                        mark_refused_connection(
+                            &self.pool,
+                            connection.id.as_str(),
+                            terminal.message.as_str(),
+                            now,
+                            "sync.starred",
+                        )
+                        .await;
+                    }
                     postgres_star_epochs::fail_epoch(
                         &self.pool,
                         epoch.id.as_str(),
@@ -1341,6 +1352,79 @@ impl TaskExecutor for CompositeSyncExecutor {
     }
 }
 
+/// Whether a failed GitHub answer is about the credential itself.
+///
+/// The notification and star lanes read the viewer's own data, so a refused
+/// token cannot be replaced by another account's: the refusal is the whole
+/// failure and the connection is what is broken. 401 says so outright. 403 says
+/// it only when the answer is not a throttle — GitHub uses 403 both for a token
+/// that may not read this data and for an exhausted allowance, and only the
+/// first one is worth asking the user to re-authorize.
+fn credential_refusal(response: &reqwest::Response) -> bool {
+    let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return true;
+    }
+    if status != reqwest::StatusCode::FORBIDDEN {
+        return false;
+    }
+    let headers = response.headers();
+    let exhausted = headers
+        .get("x-ratelimit-remaining")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim() == "0");
+    !exhausted && !headers.contains_key("retry-after")
+}
+
+/// Remember a refused credential on the connection that answered.
+///
+/// This is bookkeeping around the failure, never a replacement for it: a marker
+/// that cannot be written leaves the readable upstream error in the task
+/// history and the lane behaves exactly as it did before.
+async fn mark_refused_connection(
+    pool: &PgPool,
+    connection_id: &str,
+    message: &str,
+    now: DateTime<Utc>,
+    operation: &'static str,
+) {
+    if let Err(error) =
+        mark_github_connection_auth_invalid(pool, connection_id, message, now.to_rfc3339().as_str())
+            .await
+    {
+        warn!(
+            event = "upstream.call",
+            operation,
+            connection_id,
+            error = %error,
+            "GitHub connection auth marker could not be written"
+        );
+    }
+}
+
+/// Turn a refused notifications page into the task failure the history has
+/// always carried, after recording a refused credential on the connection that
+/// answered it.
+async fn notification_page_failure(
+    pool: &PgPool,
+    connection_id: &str,
+    response: &reqwest::Response,
+    now: DateTime<Utc>,
+) -> anyhow::Error {
+    let message = format!("GitHub notifications returned HTTP {}", response.status());
+    if credential_refusal(response) {
+        mark_refused_connection(
+            pool,
+            connection_id,
+            message.as_str(),
+            now,
+            "sync.notifications",
+        )
+        .await;
+    }
+    anyhow!("{message}")
+}
+
 #[async_trait]
 impl TaskExecutor for NotificationsExecutor {
     async fn execute(&self, task: &ClaimedTask) -> Result<String> {
@@ -1386,7 +1470,13 @@ impl TaskExecutor for NotificationsExecutor {
                     .context("fetch GitHub notifications")?;
                 let status = response.status();
                 if !status.is_success() {
-                    bail!("GitHub notifications returned HTTP {status}");
+                    return Err(notification_page_failure(
+                        &self.pool,
+                        connection.id.as_str(),
+                        &response,
+                        Utc::now(),
+                    )
+                    .await);
                 }
                 let notifications = response
                     .json::<Vec<Value>>()
@@ -2136,6 +2226,10 @@ struct StarredRepoSnapshot {
 #[derive(Debug)]
 struct StarredFetchTerminal {
     message: String,
+    /// Whether the answer also proves the credential was refused, which is what
+    /// the scheduler and the settings page read. A 404 ends the epoch without
+    /// saying anything about the token.
+    credential_refused: bool,
 }
 
 impl std::fmt::Display for StarredFetchTerminal {
@@ -2205,7 +2299,10 @@ async fn fetch_starred_page(
                 | reqwest::StatusCode::FORBIDDEN
                 | reqwest::StatusCode::NOT_FOUND
         ) {
-            return Err(anyhow::Error::new(StarredFetchTerminal { message }));
+            return Err(anyhow::Error::new(StarredFetchTerminal {
+                message,
+                credential_refused: credential_refusal(&response),
+            }));
         }
         bail!("{message}");
     }
@@ -2459,10 +2556,161 @@ fn task_user_id(payload: &Value, task: &ClaimedTask) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClaimedTask, PgPool, ReleaseUpsert, push_inserted_release, summarize_release_run,
-        task_user_id,
+        ClaimedTask, PgPool, ReleaseUpsert, Utc, notification_page_failure, push_inserted_release,
+        summarize_release_run, task_user_id,
     };
     use serde_json::json;
+
+    /// The production `github_connections` shape. The 0015 import stores every
+    /// timestamp as text, so a fixture that declared `timestamptz` would pass
+    /// while the deployed write fails.
+    const GITHUB_CONNECTIONS_SCHEMA: &str = r#"
+        CREATE TABLE public.github_connections (
+            id text PRIMARY KEY,
+            user_id text NOT NULL,
+            github_user_id bigint NOT NULL UNIQUE,
+            login text NOT NULL,
+            name text,
+            avatar_url text,
+            email text,
+            access_token_ciphertext bytea NOT NULL,
+            access_token_nonce bytea NOT NULL,
+            scopes text NOT NULL,
+            linked_at text NOT NULL,
+            updated_at text NOT NULL,
+            auth_invalid_at text,
+            auth_error text
+        );
+    "#;
+
+    /// A `reqwest::Response` built from a status and headers, so the refusal
+    /// classification runs without a network call.
+    fn github_response(status: u16, headers: &[(&str, &str)]) -> reqwest::Response {
+        let mut builder = axum::http::Response::builder().status(status);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        reqwest::Response::from(
+            builder
+                .body(bytes::Bytes::new())
+                .expect("fixture response body"),
+        )
+    }
+
+    async fn connection_auth_state(
+        pool: &PgPool,
+        id: &str,
+    ) -> anyhow::Result<(Option<String>, Option<String>)> {
+        Ok(sqlx::query_as(
+            "SELECT auth_invalid_at, auth_error FROM public.github_connections WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await?)
+    }
+
+    /// A refused credential on the viewer-scoped notification page is recorded on
+    /// the connection that answered it, so the scheduler can stop minting work
+    /// that cannot rotate and the settings page can ask for a re-authorize. The
+    /// task error keeps the text the history has always carried.
+    #[tokio::test]
+    #[ignore = "requires TEST_PG_TASKS_URL pointing at an isolated PostgreSQL 18 cluster"]
+    async fn postgres_notifications_record_a_refused_connection() -> anyhow::Result<()> {
+        let admin_url = std::env::var("TEST_PG_TASKS_URL")?;
+        let admin = PgPool::connect(&admin_url).await?;
+        let database = format!(
+            "connection_refusal_{}",
+            crate::local_id::generate_local_id()
+        );
+        sqlx::query(&format!("CREATE DATABASE {database}"))
+            .execute(&admin)
+            .await?;
+        let mut url = url::Url::parse(&admin_url)?;
+        url.set_path(&database);
+        let pool = PgPool::connect(url.as_str()).await?;
+        let result = async {
+            sqlx::raw_sql(GITHUB_CONNECTIONS_SCHEMA)
+                .execute(&pool)
+                .await?;
+            for (index, id) in ["refused", "denied", "throttled", "broken"]
+                .into_iter()
+                .enumerate()
+            {
+                sqlx::query(
+                    "INSERT INTO public.github_connections (
+                       id, user_id, github_user_id, login, scopes,
+                       access_token_ciphertext, access_token_nonce, linked_at, updated_at
+                     ) VALUES ($1, 'u1', $2, $1, 'notifications', $3, $4, $5, $5)",
+                )
+                .bind(id)
+                .bind(index as i64)
+                .bind(Vec::<u8>::new())
+                .bind(Vec::<u8>::new())
+                .bind("2026-12-13T00:00:00Z")
+                .execute(&pool)
+                .await?;
+            }
+            let now =
+                chrono::DateTime::parse_from_rfc3339("2026-12-17T10:00:00Z")?.with_timezone(&Utc);
+
+            let error =
+                notification_page_failure(&pool, "refused", &github_response(401, &[]), now).await;
+            assert_eq!(
+                format!("{error:#}"),
+                "GitHub notifications returned HTTP 401 Unauthorized"
+            );
+            assert_eq!(
+                connection_auth_state(&pool, "refused").await?,
+                (
+                    Some("2026-12-17T10:00:00+00:00".to_owned()),
+                    Some("GitHub notifications returned HTTP 401 Unauthorized".to_owned())
+                )
+            );
+
+            // A plain 403 says the token may not read this data; a 403 that
+            // reports no remaining allowance is a throttle, and a 5xx says
+            // nothing about the credential at all.
+            notification_page_failure(&pool, "denied", &github_response(403, &[]), now).await;
+            notification_page_failure(
+                &pool,
+                "throttled",
+                &github_response(403, &[("x-ratelimit-remaining", "0")]),
+                now,
+            )
+            .await;
+            notification_page_failure(&pool, "broken", &github_response(502, &[]), now).await;
+            assert_eq!(
+                connection_auth_state(&pool, "denied").await?,
+                (
+                    Some("2026-12-17T10:00:00+00:00".to_owned()),
+                    Some("GitHub notifications returned HTTP 403 Forbidden".to_owned())
+                )
+            );
+            assert_eq!(
+                connection_auth_state(&pool, "throttled").await?,
+                (None, None)
+            );
+            assert_eq!(connection_auth_state(&pool, "broken").await?, (None, None));
+
+            // The first refusal is the observation worth keeping: the account-wide
+            // release sync would otherwise rewrite the row once per repository.
+            let later =
+                chrono::DateTime::parse_from_rfc3339("2026-12-18T10:00:00Z")?.with_timezone(&Utc);
+            notification_page_failure(&pool, "refused", &github_response(401, &[]), later).await;
+            assert_eq!(
+                connection_auth_state(&pool, "refused").await?.0.as_deref(),
+                Some("2026-12-17T10:00:00+00:00")
+            );
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        pool.close().await;
+        sqlx::query(&format!("DROP DATABASE {database} WITH (FORCE)"))
+            .execute(&admin)
+            .await?;
+        admin.close().await;
+        result
+    }
 
     #[test]
     fn release_run_summary_marks_partial_failure_as_degraded() {

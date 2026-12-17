@@ -13,7 +13,7 @@ use axum::{
 };
 use oauth2::{AuthorizationCode, CsrfToken, Scope, TokenResponse};
 use serde::{Deserialize, Serialize};
-use sqlx::{Postgres, Row, Transaction};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use tower_sessions::Session;
 use tracing::{info, warn};
 use url::Url;
@@ -676,6 +676,8 @@ async fn upsert_github_connection(
         .map_err(ApiError::internal)?;
     let connection_id = existing_id.unwrap_or_else(local_id::generate_local_id);
 
+    // A fresh token is the whole point of re-authorizing: the stored refusal
+    // named the credential being replaced, so it must not outlive the bind.
     sqlx::query(
         "INSERT INTO public.github_connections (
            id, user_id, github_user_id, login, name, avatar_url, email,
@@ -691,6 +693,8 @@ async fn upsert_github_connection(
            access_token_ciphertext = EXCLUDED.access_token_ciphertext,
            access_token_nonce = EXCLUDED.access_token_nonce,
            scopes = EXCLUDED.scopes,
+           auth_invalid_at = NULL,
+           auth_error = NULL,
            updated_at = EXCLUDED.updated_at",
     )
     .bind(&connection_id)
@@ -708,6 +712,32 @@ async fn upsert_github_connection(
     .await
     .map_err(ApiError::internal)?;
 
+    Ok(())
+}
+
+/// Record that GitHub refused this connection's credential.
+///
+/// The marker is written once and then left alone: a connection that is dead
+/// stays dead until the user re-authorizes, and every lane that keeps failing
+/// against it would otherwise rewrite the same row (one account-wide release
+/// sync visits every repository of the account). `updated_at` is untouched — it
+/// names the last token refresh, and a refused call refreshed nothing.
+pub(crate) async fn mark_github_connection_auth_invalid(
+    pool: &PgPool,
+    connection_id: &str,
+    message: &str,
+    now: &str,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE public.github_connections
+         SET auth_invalid_at = $2, auth_error = $3
+         WHERE id = $1 AND auth_invalid_at IS NULL",
+    )
+    .bind(connection_id)
+    .bind(now)
+    .bind(message)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -1795,5 +1825,100 @@ mod tests {
             post_github_login_redirect(&base, false, None),
             "http://127.0.0.1:58090/"
         );
+    }
+
+    /// Re-authorizing a connection replaces the credential, so a refusal the old
+    /// one earned must not outlive the bind: the scheduler reads the marker to
+    /// decide whether any viewer-scoped sync is worth creating.
+    #[tokio::test]
+    #[ignore = "requires TEST_PG_TASKS_URL pointing at an isolated PostgreSQL 18 cluster"]
+    async fn postgres_github_reauthorize_clears_the_auth_refusal() -> anyhow::Result<()> {
+        use super::upsert_github_connection;
+        use base64::Engine as _;
+        use sqlx::PgPool;
+
+        let admin_url = std::env::var("TEST_PG_TASKS_URL")?;
+        let admin = PgPool::connect(&admin_url).await?;
+        let database = format!("connection_reauth_{}", crate::local_id::generate_local_id());
+        sqlx::query(&format!("CREATE DATABASE {database}"))
+            .execute(&admin)
+            .await?;
+        let mut url = url::Url::parse(&admin_url)?;
+        url.set_path(&database);
+        let pool = PgPool::connect(url.as_str()).await?;
+        let result = async {
+            // Production shape: `github_connections` came from the 0015 import,
+            // where every timestamp is text.
+            sqlx::raw_sql(
+                "CREATE TABLE public.github_connections (
+                   id text PRIMARY KEY,
+                   user_id text NOT NULL,
+                   github_user_id bigint NOT NULL UNIQUE,
+                   login text NOT NULL,
+                   name text,
+                   avatar_url text,
+                   email text,
+                   access_token_ciphertext bytea NOT NULL,
+                   access_token_nonce bytea NOT NULL,
+                   scopes text NOT NULL,
+                   linked_at text NOT NULL,
+                   updated_at text NOT NULL,
+                   auth_invalid_at text,
+                   auth_error text
+                 );
+                 INSERT INTO public.github_connections (
+                   id, user_id, github_user_id, login, access_token_ciphertext,
+                   access_token_nonce, scopes, linked_at, updated_at,
+                   auth_invalid_at, auth_error
+                 ) VALUES (
+                   'dead', 'u1', 501, 'suren', '\\x00'::bytea, '\\x00'::bytea,
+                   'notifications', '2026-12-13T00:00:00Z', '2026-12-13T00:00:00Z',
+                   '2026-12-17T10:00:00+00:00',
+                   'GitHub notifications returned HTTP 401 Unauthorized'
+                 )",
+            )
+            .execute(&pool)
+            .await?;
+            let key = crate::crypto::EncryptionKey::from_base64(
+                &base64::engine::general_purpose::STANDARD.encode([7_u8; 32]),
+            )?;
+            let user = crate::github::GitHubUser {
+                id: 501,
+                login: "suren".to_owned(),
+                name: Some("Suren".to_owned()),
+                avatar_url: None,
+                email: None,
+            };
+            let mut tx = pool.begin().await?;
+            if let Err(error) = upsert_github_connection(
+                &mut tx,
+                "u1",
+                &user,
+                None,
+                "fresh-token",
+                "notifications,public_repo",
+                "2026-12-17T12:00:00Z",
+                &key,
+            )
+            .await
+            {
+                panic!("re-authorize was rejected: {error:?}");
+            }
+            tx.commit().await?;
+            let cleared: (Option<String>, Option<String>) = sqlx::query_as(
+                "SELECT auth_invalid_at, auth_error FROM public.github_connections WHERE id = 'dead'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(cleared, (None, None), "the fresh token has its own health");
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        pool.close().await;
+        sqlx::query(&format!("DROP DATABASE {database} WITH (FORCE)"))
+            .execute(&admin)
+            .await?;
+        admin.close().await;
+        result
     }
 }
