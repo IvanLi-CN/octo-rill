@@ -35,6 +35,7 @@ import type { RepoVisual } from "@/lib/repoVisual";
 import type { NotificationItem } from "@/sidebar/InboxQuickList";
 import type { BriefItem } from "@/sidebar/ReleaseDailyCard";
 import type {
+	DemoGitHubConnectionHealth,
 	DemoJobsModel,
 	DemoModel,
 	DemoPersonaId,
@@ -136,7 +137,10 @@ function buildProfile(
 	};
 }
 
-function buildGitHubConnections(): GitHubConnectionResponse[] {
+function buildGitHubConnections(
+	health: DemoGitHubConnectionHealth,
+): GitHubConnectionResponse[] {
+	const refused = health === "auth-invalid";
 	return [
 		{
 			id: "gh-primary",
@@ -148,8 +152,10 @@ function buildGitHubConnections(): GitHubConnectionResponse[] {
 			scopes: "read:user,user:email,notifications,public_repo",
 			linked_at: "2026-07-06T09:12:00+08:00",
 			updated_at: "2026-07-08T09:30:00+08:00",
-			auth_invalid_at: null,
-			auth_error: null,
+			auth_invalid_at: refused ? "2026-07-09T10:20:00+08:00" : null,
+			auth_error: refused
+				? "GitHub notifications returned HTTP 401 Unauthorized"
+				: null,
 		},
 		{
 			id: "gh-ops",
@@ -2375,6 +2381,7 @@ export function buildDemoModel(input: {
 	includeOwnReleases: boolean;
 	webhookScenario?: DemoWebhookScenario;
 	publicationState: DemoPublicationState;
+	githubConnectionHealth?: DemoGitHubConnectionHealth;
 }): DemoModel {
 	const me = buildMe(
 		input.personaId,
@@ -2389,7 +2396,9 @@ export function buildDemoModel(input: {
 	return {
 		me,
 		profile,
-		githubConnections: buildGitHubConnections(),
+		githubConnections: buildGitHubConnections(
+			input.githubConnectionHealth ?? "healthy",
+		),
 		linuxdo: buildLinuxDo(),
 		passkeys: buildPasskeys(),
 		apiKeys: buildApiKeys(),

@@ -46,12 +46,14 @@ import {
 	LANDING_PASSKEY_SUPPORT_OPTIONS,
 	ADMIN_JOBS_DATA_CASE_OPTIONS,
 	ADMIN_JOBS_NETWORK_PROFILE_OPTIONS,
+	GITHUB_CONNECTION_HEALTH_OPTIONS,
 	resolveDemoNativeHref,
 	WEBHOOK_SCENARIO_OPTIONS,
 } from "@/demo/registry";
 import type {
 	DemoAdminJobsDataCase,
 	DemoAdminJobsNetworkProfile,
+	DemoGitHubConnectionHealth,
 	DemoLandingAuthAction,
 	DemoLandingBootState,
 	DemoLandingCase,
@@ -634,6 +636,9 @@ export function DemoInspector(props: {
 			),
 		onPublicationStateChange: (publicationState: "published" | "unpublished") =>
 			navigateWithShareState({ publicationState }, { reseed: true }),
+		onGitHubConnectionHealthChange: (
+			githubConnectionHealth: DemoGitHubConnectionHealth,
+		) => navigateWithShareState({ githubConnectionHealth }, { reseed: true }),
 		onReset: resetToSceneDefaults,
 		onCopyShareLink: copyShareLink,
 	} satisfies DemoInspectorPanelProps;
@@ -1097,6 +1102,7 @@ export type DemoInspectorPanelProps = {
 	onIncludeOwnReleasesChange: (checked: boolean) => void;
 	onWebhookScenarioChange: (scenario: DemoWebhookScenario) => void;
 	onPublicationStateChange: (state: "published" | "unpublished") => void;
+	onGitHubConnectionHealthChange: (health: DemoGitHubConnectionHealth) => void;
 	onReset: () => void;
 	onCopyShareLink: () => void;
 };
@@ -1117,6 +1123,7 @@ export function DemoInspectorPanel(props: DemoInspectorPanelProps) {
 	const includeOwnReleasesSwitchId = useId();
 	const webhookScenarioSelectId = useId();
 	const publicationStateSelectId = useId();
+	const githubConnectionHealthSelectId = useId();
 	const shareInputId = useId();
 	const isAdminJobs = snapshot.shareState.sceneId === "admin-jobs-running";
 	const activeSurface = props.activeAdminJobsSurface ?? "content";
@@ -1413,6 +1420,27 @@ export function DemoInspectorPanel(props: DemoInspectorPanelProps) {
 										props.onWebhookScenarioChange(value as DemoWebhookScenario)
 									}
 									options={WEBHOOK_SCENARIO_OPTIONS}
+									compact={isCompact}
+								/>
+							</div>
+						) : null}
+						{snapshot.shareState.sceneId === "settings-my-releases" ? (
+							<div
+								className={cn("space-y-1.5", isCompact && "space-y-0.5")}
+								data-demo-github-connection-health-control="true"
+							>
+								<Label htmlFor={githubConnectionHealthSelectId}>
+									Connection health
+								</Label>
+								<InspectorSelect
+									id={githubConnectionHealthSelectId}
+									value={snapshot.shareState.githubConnectionHealth}
+									onValueChange={(value) =>
+										props.onGitHubConnectionHealthChange(
+											value as DemoGitHubConnectionHealth,
+										)
+									}
+									options={GITHUB_CONNECTION_HEALTH_OPTIONS}
 									compact={isCompact}
 								/>
 							</div>

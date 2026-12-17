@@ -104,6 +104,8 @@ export type DemoLandingPasskeySupport = "supported" | "unsupported";
 
 export type DemoLandingBootState = "ready" | "network-unavailable";
 
+export type DemoGitHubConnectionHealth = "healthy" | "auth-invalid";
+
 export type DemoAppShellState =
 	| "steady"
 	| "update"
@@ -199,6 +201,8 @@ export type DemoShareState = {
 	llmNetworkProfile: DemoAdminJobsNetworkProfile;
 	/** Forces the first release onto a retryable polish error whose resolve stays open. */
 	polishRetryCase: DemoPolishRetryCase;
+	/** Marks the primary demo connection as refused so Settings shows the re-authorize state. */
+	githubConnectionHealth: DemoGitHubConnectionHealth;
 };
 
 export type DemoPolishRetryCase = "off" | "pending-forever";

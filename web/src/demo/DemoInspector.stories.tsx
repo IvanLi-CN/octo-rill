@@ -31,6 +31,7 @@ const baseSnapshot = {
 		llmDataCase: "loaded" as const,
 		llmNetworkProfile: "normal" as const,
 		polishRetryCase: "off" as const,
+		githubConnectionHealth: "healthy" as const,
 	},
 	model: buildDemoModel({
 		sceneId: "dashboard-repo-publish",
@@ -84,6 +85,7 @@ const meta = {
 		onIncludeOwnReleasesChange: fn(),
 		onWebhookScenarioChange: fn(),
 		onPublicationStateChange: fn(),
+		onGitHubConnectionHealthChange: fn(),
 		onReset: fn(),
 		onCopyShareLink: fn(),
 	},
