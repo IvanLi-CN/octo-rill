@@ -512,6 +512,12 @@ export function normalizeGitHubConnectionHealth(
 		: "healthy";
 }
 
+export function demoSceneSupportsGitHubConnectionHealth(
+	sceneId: DemoSceneId,
+): boolean {
+	return sceneId === "settings-my-releases" || sceneId === "dashboard-overview";
+}
+
 export function readDemoShareState(url: URL, basepath: string): DemoShareState {
 	const sceneIdRaw = url.searchParams.get("demo") as DemoSceneId | null;
 	const sceneId = DEMO_SCENE_BY_ID.has(sceneIdRaw ?? "")
@@ -571,10 +577,9 @@ export function readDemoShareState(url: URL, basepath: string): DemoShareState {
 				? normalizeAdminJobsNetworkProfile(url.searchParams.get("d_llm_net"))
 				: "normal",
 		polishRetryCase: normalizePolishRetryCase(url.searchParams.get("d_polish")),
-		githubConnectionHealth:
-			sceneId === "settings-my-releases"
-				? normalizeGitHubConnectionHealth(url.searchParams.get("d_gh_health"))
-				: "healthy",
+		githubConnectionHealth: demoSceneSupportsGitHubConnectionHealth(sceneId)
+			? normalizeGitHubConnectionHealth(url.searchParams.get("d_gh_health"))
+			: "healthy",
 	};
 }
 
@@ -667,7 +672,7 @@ export function applyDemoShareStateToSearchParams(
 		}
 	}
 	if (
-		state.sceneId === "settings-my-releases" &&
+		demoSceneSupportsGitHubConnectionHealth(state.sceneId) &&
 		state.githubConnectionHealth !== "healthy"
 	) {
 		target.set("d_gh_health", state.githubConnectionHealth);

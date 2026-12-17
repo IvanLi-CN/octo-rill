@@ -9,6 +9,7 @@ import {
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import {
+	type MeGitHubConnectionsResponse,
 	type MeResponse,
 	type FollowingRepoItem,
 	type FollowingReposResponse,
@@ -17,6 +18,7 @@ import {
 	ApiError,
 	apiGet,
 	apiGetFollowingRepos,
+	apiGetMeGitHubConnections,
 	apiHead,
 	apiFollowRepo,
 	apiGetRepoPublicReleasePublication,
@@ -95,6 +97,14 @@ import {
 	type DashboardRouteState,
 } from "@/dashboard/routeState";
 import { AnnouncementDetailPage } from "@/dashboard/AnnouncementDetailPage";
+import { GitHubAuthInvalidNotice } from "@/dashboard/GitHubAuthInvalidNotice";
+import {
+	GITHUB_REAUTHORIZE_ACTION_LABEL,
+	GITHUB_REAUTHORIZE_RETRY_MESSAGE,
+	isGitHubCredentialRefusalError,
+	isGitHubCredentialRefusalMessage,
+	startGitHubReauthorization,
+} from "@/dashboard/githubAuth";
 import {
 	DASHBOARD_FOLLOWING_ENTRY_LABEL,
 	buildDashboardScopeSummary,
@@ -1712,6 +1722,10 @@ export function Dashboard(props: {
 		() => dashboardReactionTokenQueryKey(me.user.id),
 		[me.user.id],
 	);
+	const githubConnectionsQueryKey = useMemo(
+		() => ["me", "github-connections", me.user.id] as const,
+		[me.user.id],
+	);
 	const activeReleaseId = routeState.activeReleaseId;
 	const activeReleaseLocator = routeState.activeReleaseLocator;
 	const activeAnnouncementLocator = routeState.activeAnnouncementLocator;
@@ -1827,6 +1841,12 @@ export function Dashboard(props: {
 		queryKey: ["dashboard", "following-repos", me.user.id],
 		queryFn: apiGetFollowingRepos,
 		enabled: scope?.kind === "following" || scope?.kind === "repo",
+	});
+	const githubConnectionsQuery = useQuery<MeGitHubConnectionsResponse>({
+		queryKey: githubConnectionsQueryKey,
+		queryFn: apiGetMeGitHubConnections,
+		staleTime: 0,
+		retry: false,
 	});
 	const refreshFeed = readableSectionsActive
 		? readableSections.refresh
@@ -3532,15 +3552,33 @@ export function Dashboard(props: {
 						detail: "页面内容已刷新",
 					}));
 				} else {
+					const credentialRefusal = isGitHubCredentialRefusalMessage(
+						payload.error,
+					);
 					setAccessSyncStage("failed");
 					setAccessSyncLifecycle("failed");
 					setAccessSyncProgress((current) => ({
 						currentStep: current?.currentStep ?? 0,
 						totalSteps: ACCESS_SYNC_TOTAL_STEPS,
 						stageLabel: "后台同步失败",
-						detail: payload.error ?? "后台同步失败",
+						detail: credentialRefusal
+							? GITHUB_REAUTHORIZE_RETRY_MESSAGE
+							: (payload.error ?? "后台同步失败"),
 					}));
-					if (payload.error) {
+					if (credentialRefusal) {
+						void queryClient.invalidateQueries({
+							queryKey: githubConnectionsQueryKey,
+						});
+						pushErrorToastRef.current(
+							"后台同步失败",
+							GITHUB_REAUTHORIZE_RETRY_MESSAGE,
+							{
+								detail: payload.error,
+								actionLabel: GITHUB_REAUTHORIZE_ACTION_LABEL,
+								onAction: startGitHubReauthorization,
+							},
+						);
+					} else if (payload.error) {
 						pushErrorToastRef.current("后台同步失败", payload.error);
 					}
 				}
@@ -3586,7 +3624,7 @@ export function Dashboard(props: {
 			source.removeEventListener("task.recovered_failed", onCompleted);
 			source.close();
 		};
-	}, [accessTaskStream]);
+	}, [accessTaskStream, githubConnectionsQueryKey, queryClient]);
 
 	useEffect(() => {
 		if (refreshTaskStreams.length === 0) return;
@@ -3731,7 +3769,22 @@ export function Dashboard(props: {
 							return;
 						}
 					} else if (payload.error) {
-						pushErrorToastRef.current("后台同步失败", payload.error);
+						if (isGitHubCredentialRefusalMessage(payload.error)) {
+							void queryClient.invalidateQueries({
+								queryKey: githubConnectionsQueryKey,
+							});
+							pushErrorToastRef.current(
+								"后台同步失败",
+								GITHUB_REAUTHORIZE_RETRY_MESSAGE,
+								{
+									detail: payload.error,
+									actionLabel: GITHUB_REAUTHORIZE_ACTION_LABEL,
+									onAction: startGitHubReauthorization,
+								},
+							);
+						} else {
+							pushErrorToastRef.current("后台同步失败", payload.error);
+						}
 					}
 					if (lifecycle.settled) return;
 					settleTaskWaiterRef.current(completedTaskId, failed);
@@ -3758,7 +3811,7 @@ export function Dashboard(props: {
 				refreshTaskReconnectTimersRef.current.set(task.taskId, reconnectTimer);
 			};
 		}
-	}, [refreshTaskStreams]);
+	}, [githubConnectionsQueryKey, queryClient, refreshTaskStreams]);
 
 	useEffect(() => {
 		return () => {
@@ -4100,7 +4153,14 @@ export function Dashboard(props: {
 				const task = await apiPost<TaskAcceptedResponse>(
 					"/api/sync/all?return_mode=task_id",
 				);
-				await trackTaskStream(task, "access");
+				try {
+					await trackTaskStream(task, "access");
+				} catch (error) {
+					if (isGitHubCredentialRefusalError(error)) {
+						return;
+					}
+					throw error;
+				}
 			},
 			{
 				errorTitle: "全量同步失败",
@@ -4745,7 +4805,14 @@ export function Dashboard(props: {
 					}
 				/>
 			}
-			notice={<VersionUpdateNotice />}
+			notice={
+				<>
+					<VersionUpdateNotice />
+					<GitHubAuthInvalidNotice
+						connections={githubConnectionsQuery.data?.items ?? []}
+					/>
+				</>
+			}
 			footer={<AppMetaFooter />}
 			mobileChrome
 		>
