@@ -47,9 +47,9 @@ use crate::{
     postgres_brief::{BriefDefaults, BriefTask},
     postgres_jobs::ClaimedTask,
     postgres_repo_release_fetch::{
-        AnonymousBudget, BudgetDeferral, RefreshFailure, ReleaseCredentialCache, ReleaseFetchError,
-        ReleaseFetchRequest, fetch_releases, mark_public_usage_failed, mark_public_usage_ready,
-        shared_anonymous_budget,
+        AccountSyncRepo, AnonymousBudget, BudgetDeferral, RefreshFailure, ReleaseCredentialCache,
+        ReleaseFetchError, ReleaseFetchRequest, fetch_releases, load_account_sync_repos,
+        mark_public_usage_failed, mark_public_usage_ready, shared_anonymous_budget,
     },
     postgres_star_epochs::{self, StarEpochProgress, StarEpochRow, StarSlicePage},
     postgres_worker::TaskExecutor,
@@ -534,12 +534,6 @@ struct GithubTokenRow {
     id: String,
     access_token_ciphertext: Vec<u8>,
     access_token_nonce: Vec<u8>,
-}
-
-#[derive(Debug, FromRow)]
-struct StarredRepoRow {
-    repo_id: i64,
-    full_name: String,
 }
 
 #[derive(Debug, FromRow)]
@@ -1510,18 +1504,13 @@ impl TaskExecutor for ReleasesExecutor {
             .context("decode sync.releases task payload")?;
         let user_id = task_user_id(&payload, task)
             .ok_or_else(|| anyhow!("sync.releases task has no user_id"))?;
-        // A repository can appear more than once: the view is a UNION ALL and
-        // rename history keeps one row per former name. This lane keys work on
-        // repo_id, and a single INSERT ... ON CONFLICT cannot touch the same
-        // (task_id, work_item_id) twice, so collapse to one row per repository
-        // and keep the newest name, which is the one GitHub still resolves.
-        let repos = sqlx::query_as::<_, StarredRepoRow>(
-            "SELECT DISTINCT ON (repo_id) repo_id, full_name FROM public.user_release_visible_repos WHERE user_id = $1 ORDER BY repo_id, updated_at::timestamptz DESC NULLS LAST, full_name",
-        )
-        .bind(&user_id)
-        .fetch_all(&self.pool)
-        .await
-        .context("load PostgreSQL starred repositories")?;
+        // The read decision owns the repository list: a repository with
+        // neither a nominated candidate nor public evidence cannot be read by
+        // any lane and is not enqueued here, which is what stops the same
+        // doomed attempt from repeating every cycle.
+        let repos = load_account_sync_repos(&self.pool, &user_id)
+            .await
+            .context("load PostgreSQL starred repositories")?;
         if repos.is_empty() {
             return Ok(json!({
                 "releases": 0,
@@ -1550,7 +1539,7 @@ impl TaskExecutor for ReleasesExecutor {
             .get("dashboard_adaptive_release_freshness")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let mut fetch_repos: Vec<&StarredRepoRow> = Vec::with_capacity(repos.len());
+        let mut fetch_repos: Vec<&AccountSyncRepo> = Vec::with_capacity(repos.len());
         let mut freshness = None;
         let mut watcher_work_items: HashMap<i64, String> = HashMap::new();
         let mut reused_fresh_count = 0usize;
@@ -1869,7 +1858,7 @@ struct AccountRepoOutcome {
 async fn fetch_one_account_repo(
     executor: &ReleasesExecutor,
     user_id: &str,
-    repo: &StarredRepoRow,
+    repo: &AccountSyncRepo,
     now: &str,
     credentials: &ReleaseCredentialCache,
 ) -> AccountRepoOutcome {
@@ -2083,7 +2072,7 @@ pub(crate) async fn load_repo_release_concurrency(pool: &PgPool) -> usize {
 async fn upsert_release(
     pool: &PgPool,
     user_id: &str,
-    repo: &StarredRepoRow,
+    repo: &AccountSyncRepo,
     release: &Value,
     now: &str,
 ) -> Result<ReleaseUpsert> {
@@ -2786,7 +2775,7 @@ mod tests {
             assert!(local_id::is_local_id(&star.0));assert_eq!(star.1,"2026-10-01T00:00:00Z");
             let members:i64=sqlx::query_scalar("SELECT COUNT(*) FROM repo_star_current_members WHERE user_id='user-a'").fetch_one(&pool).await?;
             assert_eq!(members,1);
-            let repo=StarredRepoRow{repo_id:42,full_name:"seed/repo".to_owned()};
+            let repo=AccountSyncRepo{repo_id:42,full_name:"seed/repo".to_owned(),last_success_at:None};
             let release=json!({"id":99,"tag_name":"v1","body":"current","html_url":"https://example.invalid/v1","updated_at":"2026-11-20T00:00:00Z","reactions":{"+1":2}});
             let upsert=upsert_release(&pool,"user-a",&repo,&release,"2026-11-21T00:00:00Z").await?;
             assert!(upsert.inserted,"first write of a release must report an insertion");assert_eq!(upsert.release_id,99);
