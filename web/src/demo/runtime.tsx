@@ -32,6 +32,7 @@ type DemoRuntimeDependencies = {
 		includeOwnReleases: boolean;
 		webhookScenario: DemoShareState["webhookScenario"];
 		publicationState: DemoShareState["publicationState"];
+		githubConnectionHealth: DemoShareState["githubConnectionHealth"];
 	}) => DemoModel;
 	demoHandlers: typeof import("@/demo/transport")["demoHandlers"];
 	handleDemoUnhandledRequest: typeof import("@/demo/transport")["handleDemoUnhandledRequest"];
@@ -107,6 +108,7 @@ const runtimeState: DemoSnapshot = {
 		contentNetworkProfile: "normal",
 		llmDataCase: "loaded",
 		llmNetworkProfile: "normal",
+		githubConnectionHealth: "healthy",
 	},
 	model: null,
 	mutations: [],
@@ -305,6 +307,7 @@ function seedModel(shareState: DemoShareState): DemoModel {
 		includeOwnReleases: shareState.includeOwnReleases,
 		webhookScenario: shareState.webhookScenario,
 		publicationState: shareState.publicationState,
+		githubConnectionHealth: shareState.githubConnectionHealth,
 	});
 }
 

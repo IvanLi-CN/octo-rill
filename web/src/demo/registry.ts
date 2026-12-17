@@ -7,6 +7,7 @@ import type {
 	DemoAppShellState,
 	DemoAdminJobsDataCase,
 	DemoAdminJobsNetworkProfile,
+	DemoGitHubConnectionHealth,
 	DemoPolishRetryCase,
 	DemoLandingAuthAction,
 	DemoLandingBootState,
@@ -115,6 +116,14 @@ export const WEBHOOK_SCENARIO_OPTIONS = [
 	{ value: "non-actionable-mixed", label: "不可操作状态" },
 ] as const satisfies ReadonlyArray<{
 	value: DemoWebhookScenario;
+	label: string;
+}>;
+
+export const GITHUB_CONNECTION_HEALTH_OPTIONS = [
+	{ value: "healthy", label: "健康" },
+	{ value: "auth-invalid", label: "需要重新授权" },
+] as const satisfies ReadonlyArray<{
+	value: DemoGitHubConnectionHealth;
 	label: string;
 }>;
 
@@ -493,6 +502,16 @@ export function normalizeAppShellState(
 		: "steady";
 }
 
+export function normalizeGitHubConnectionHealth(
+	value: string | null | undefined,
+): DemoGitHubConnectionHealth {
+	return GITHUB_CONNECTION_HEALTH_OPTIONS.some(
+		(option) => option.value === value,
+	)
+		? (value as DemoGitHubConnectionHealth)
+		: "healthy";
+}
+
 export function readDemoShareState(url: URL, basepath: string): DemoShareState {
 	const sceneIdRaw = url.searchParams.get("demo") as DemoSceneId | null;
 	const sceneId = DEMO_SCENE_BY_ID.has(sceneIdRaw ?? "")
@@ -552,6 +571,10 @@ export function readDemoShareState(url: URL, basepath: string): DemoShareState {
 				? normalizeAdminJobsNetworkProfile(url.searchParams.get("d_llm_net"))
 				: "normal",
 		polishRetryCase: normalizePolishRetryCase(url.searchParams.get("d_polish")),
+		githubConnectionHealth:
+			sceneId === "settings-my-releases"
+				? normalizeGitHubConnectionHealth(url.searchParams.get("d_gh_health"))
+				: "healthy",
 	};
 }
 
@@ -576,6 +599,7 @@ export function buildDefaultDemoShareState(
 		llmDataCase: "loaded",
 		llmNetworkProfile: "normal",
 		polishRetryCase: "off",
+		githubConnectionHealth: "healthy",
 	};
 }
 
@@ -641,6 +665,12 @@ export function applyDemoShareStateToSearchParams(
 		if (state.llmNetworkProfile !== "normal") {
 			target.set("d_llm_net", state.llmNetworkProfile);
 		}
+	}
+	if (
+		state.sceneId === "settings-my-releases" &&
+		state.githubConnectionHealth !== "healthy"
+	) {
+		target.set("d_gh_health", state.githubConnectionHealth);
 	}
 	return target;
 }

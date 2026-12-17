@@ -944,6 +944,8 @@ struct GithubConnectionRow {
     scopes: String,
     linked_at: String,
     updated_at: String,
+    auth_invalid_at: Option<String>,
+    auth_error: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -1502,7 +1504,8 @@ async fn me_github_connections(
         }
     }
     let rows = sqlx::query_as::<_, GithubConnectionRow>(
-        "SELECT id, github_user_id, login, name, avatar_url, email, scopes, linked_at, updated_at \
+        "SELECT id, github_user_id, login, name, avatar_url, email, scopes, linked_at, updated_at, \
+                auth_invalid_at, auth_error \
          FROM public.github_connections WHERE user_id = $1 ORDER BY linked_at ASC, id ASC",
     )
     .bind(&user_id)
@@ -1521,6 +1524,8 @@ async fn me_github_connections(
                 "scopes": row.scopes,
                 "linked_at": row.linked_at,
                 "updated_at": row.updated_at,
+                "auth_invalid_at": row.auth_invalid_at,
+                "auth_error": row.auth_error,
             })).collect::<Vec<_>>() })),
         ),
         Err(error) => {

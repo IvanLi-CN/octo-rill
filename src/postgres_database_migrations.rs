@@ -140,7 +140,7 @@ mod tests {
 
     #[test]
     fn postgres_migrator_has_an_independent_baseline() {
-        assert_eq!(MIGRATOR.iter().count(), 34);
+        assert_eq!(MIGRATOR.iter().count(), 35);
         assert_eq!(MIGRATOR.iter().next().expect("baseline").version, 1);
         let content_claim = MIGRATOR
             .iter()
@@ -176,6 +176,20 @@ mod tests {
             queue_samples
                 .sql
                 .contains("PRIMARY KEY (bucket_start, consumer_group)")
+        );
+        let connection_auth = MIGRATOR
+            .iter()
+            .find(|migration| migration.version == 35)
+            .expect("github connection auth state migration");
+        assert!(
+            connection_auth
+                .sql
+                .contains("ADD COLUMN IF NOT EXISTS auth_invalid_at text")
+        );
+        assert!(
+            connection_auth
+                .sql
+                .contains("ADD COLUMN IF NOT EXISTS auth_error text")
         );
         let admin_sort = MIGRATOR
             .iter()
