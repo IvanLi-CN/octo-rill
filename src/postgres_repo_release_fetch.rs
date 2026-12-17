@@ -7,6 +7,16 @@
 //! Both PostgreSQL executors (`sync.repo_release` and `sync.releases`) need the
 //! same decision, so it lives here once instead of drifting apart per lane.
 //!
+//! A connection GitHub refused (`github_connections.auth_invalid_at`) is not a
+//! credential: the nomination skips a user whose every connection carries the
+//! marker, and the account-wide enqueue skips a repository that has neither a
+//! nominated candidate nor public evidence. Without that rule one refused token
+//! re-read the same private repository every cycle and recorded the same 401
+//! forever. Public evidence is the same rule in both places: a `github_public`
+//! usage row, a star row, or an owned-repository star baseline. A repository
+//! without it is never probed anonymously, because a private repository must
+//! not be discovered by a read GitHub would count.
+//!
 //! The unauthenticated fallback is bounded by one process-wide
 //! [`AnonymousBudget`]: GitHub counts anonymous requests per egress IP (60 per
 //! hour), so a per-token accounting cannot see the exhaustion coming. A read
@@ -26,7 +36,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use reqwest::{Client, StatusCode, header};
 use serde_json::Value;
 use sqlx::{FromRow, PgPool, Postgres};
@@ -56,8 +66,6 @@ const MAX_REQUEST_ATTEMPTS: usize = 2;
 const RETRY_BACKOFFS: [Duration; 2] = [Duration::from_millis(300), Duration::from_secs(1)];
 const USER_AGENT: &str = "OctoRill";
 const API_VERSION: &str = "2022-11-28";
-/// Legacy access kind for repositories registered by unauthenticated readers.
-const PUBLIC_ACCESS_KIND: &str = "github_public";
 /// Failure classes whose outcome can differ for another candidate user: the
 /// credential cannot read *this* repository, or GitHub is throttling that
 /// token. Rate limits are counted per token (and per token plus IP for the
@@ -415,12 +423,15 @@ pub(crate) struct ReleaseFetchOutcome {
     pub(crate) public_usage: PublicReleaseUsageAccess,
 }
 
-/// Whether the repository is registered by API consumers, and whether an
-/// unauthenticated read is still allowed for it.
+/// Whether the repository is registered by API consumers.
+///
+/// `exists` keeps the legacy usage bookkeeping decision: a repository without
+/// any registration row updates nothing. Whether the anonymous path is allowed
+/// is a separate read (see [`load_public_evidence`]), so a healthy repository
+/// never pays for it.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct PublicReleaseUsageAccess {
     pub(crate) exists: bool,
-    pub(crate) needs_public_fallback: bool,
 }
 
 /// The repository scope plus the user the task was queued for.
@@ -459,7 +470,11 @@ impl ReleaseCredentialCache {
             return Ok(cached.clone());
         }
         let rows = sqlx::query_as::<_, CredentialRow>(
-            "SELECT id, access_token_ciphertext, access_token_nonce FROM public.github_connections WHERE user_id = $1 ORDER BY linked_at ASC, id ASC",
+            // A connection GitHub refused is not a credential the rotation can
+            // spend: trying it next to a usable connection only repeats the
+            // same 401 for every repository of the run. Re-authorizing clears
+            // `auth_invalid_at`, so the list picks the connection up again.
+            "SELECT id, access_token_ciphertext, access_token_nonce FROM public.github_connections WHERE user_id = $1 AND auth_invalid_at IS NULL ORDER BY linked_at ASC, id ASC",
         )
         .bind(user_id)
         .fetch_all(pool)
@@ -482,11 +497,10 @@ struct SyncStateRow {
 #[derive(Debug, FromRow)]
 struct UsageCountsRow {
     total_count: i64,
-    public_count: i64,
 }
 
 /// Read one repository's releases, rotating candidate users and falling back
-/// to an unauthenticated read of a registered public repository.
+/// to an unauthenticated read of a repository with public evidence.
 ///
 /// `budget` is the process-wide anonymous allowance; only the fallback draws
 /// from it, so candidate rotation is decided exactly as before.
@@ -509,19 +523,25 @@ pub(crate) async fn fetch_releases(
         let requested = candidates.remove(index);
         candidates.insert(0, requested);
     }
-    if candidates.is_empty() && !public_usage.exists {
-        return Err(RefreshFailure::new(
-            "repo_inaccessible",
-            format!(
-                "no active candidate users remain for {}",
-                request.repo_full_name
-            ),
-            false,
+    let sync_state = load_sync_state(pool, request.repo_id).await?;
+
+    // A refused credential no longer nominates its user, so a repository whose
+    // every watcher was refused has nothing to rotate through. The anonymous
+    // path is then the only access path left; without public evidence the
+    // failure names the credential, never the repository, because the
+    // repository itself was never observed to be unreadable.
+    if candidates.is_empty() {
+        return fetch_anonymously_if_public(
+            pool,
+            http,
+            request,
+            sync_state.as_ref(),
+            budget,
+            public_usage,
             None,
         )
-        .into());
+        .await;
     }
-    let sync_state = load_sync_state(pool, request.repo_id).await?;
 
     let (fetch, via, candidate_user_id) = match rotate_candidates(
         &candidates,
@@ -543,18 +563,23 @@ pub(crate) async fn fetch_releases(
         // credential or the anonymous path would spend money we do not have.
         Err(deferral @ ReleaseFetchError::Deferred(_)) => return Err(deferral),
         Err(ReleaseFetchError::Failed(failure)) => {
-            // Legacy attempted the anonymous read after any candidate failure,
-            // so a throttled token does not hide a public repository.
-            if !public_usage.needs_public_fallback {
+            // Only a credential-shaped failure leaves another access path
+            // open: a transport or decode failure would repeat anonymously.
+            if !failure.rotates_candidate() {
                 return Err(failure.into());
             }
-            let fetch = fetch_public(http, request, sync_state.as_ref(), budget).await?;
-            return Ok(ReleaseFetchOutcome {
-                fetch,
-                via: FetchVia::Public,
-                candidate_user_id: None,
+            // The failure is handed over so a refused anonymous read keeps the
+            // credential classification instead of becoming a 404.
+            return fetch_anonymously_if_public(
+                pool,
+                http,
+                request,
+                sync_state.as_ref(),
+                budget,
                 public_usage,
-            });
+                Some(failure),
+            )
+            .await;
         }
     };
     Ok(ReleaseFetchOutcome {
@@ -563,6 +588,58 @@ pub(crate) async fn fetch_releases(
         candidate_user_id: Some(candidate_user_id),
         public_usage,
     })
+}
+
+/// Unauthenticated read of a repository that has public evidence, or the
+/// failure that must be reported when the read is not allowed or also fails.
+///
+/// `credential_failure` is the classification candidate rotation ended with,
+/// when a candidate was attempted. A refusal of the anonymous read must not
+/// overrule it: the governance page has to keep naming the real cause
+/// (`credentials_invalid: ... 401`) instead of a 404-shaped
+/// `repo_inaccessible`. A spent anonymous budget is not a failure and stays a
+/// deferral, so the next cycle retries the repository.
+///
+/// Public evidence is loaded here, not on every repository fetch: only a read
+/// that has to choose between the anonymous path and a failure pays for it.
+async fn fetch_anonymously_if_public(
+    pool: &PgPool,
+    http: &Client,
+    request: &ReleaseFetchRequest<'_>,
+    sync_state: Option<&SyncStateRow>,
+    budget: &AnonymousBudget,
+    public_usage: PublicReleaseUsageAccess,
+    credential_failure: Option<RefreshFailure>,
+) -> std::result::Result<ReleaseFetchOutcome, ReleaseFetchError> {
+    if !load_public_evidence(pool, request.repo_id).await? {
+        let failure = credential_failure.unwrap_or_else(|| {
+            RefreshFailure::new(
+                "credentials_missing",
+                format!(
+                    "no usable GitHub connection remains for {}",
+                    request.repo_full_name
+                ),
+                false,
+                None,
+            )
+        });
+        return Err(failure.into());
+    }
+    match fetch_public(http, request, sync_state, budget).await {
+        Ok(fetch) => Ok(ReleaseFetchOutcome {
+            fetch,
+            via: FetchVia::Public,
+            candidate_user_id: None,
+            public_usage,
+        }),
+        Err(ReleaseFetchError::Failed(failure)) => Err(match credential_failure {
+            // The anonymous denial says nothing new about the repository: the
+            // credential is still the cause the page must name.
+            Some(credential_failure) => credential_failure.into(),
+            None => failure.into(),
+        }),
+        Err(deferral @ ReleaseFetchError::Deferred(_)) => Err(deferral),
+    }
 }
 
 /// One candidate user's chance at reading the repository.
@@ -671,65 +748,112 @@ async fn rotate_candidates(
     }))
 }
 
+/// SQL predicate naming the users who may be nominated as candidates for one
+/// repository. `user` is a `public.users` expression and `repo` an SQL
+/// expression carrying the repository id.
+///
+/// The rule set mirrors the legacy `load_repo_release_candidate_users`. The
+/// follow arm is spelled out over the three sources of
+/// `public.user_following_repos` (`user_repo_associations`, `starred_repos`,
+/// `owned_repo_star_baselines`) instead of reading that view, so the query
+/// keeps working when a fixture or migration rebuilds the view's inputs.
+/// Disabled and paused users never sync, and a `private_owner_published` usage
+/// row stops nominating its publisher once it is marked inaccessible.
+///
+/// A connection GitHub refused (`auth_invalid_at` set) is not a credential the
+/// rotation can use: re-authorizing clears the marker in
+/// `upsert_github_connection`, so the user returns to the nomination on the
+/// next cycle without a restart. Keep `auth_invalid_at` a `text` comparison;
+/// the production column is text and only a reader that needs to order by the
+/// instant may cast it.
+fn candidate_nomination_sql(user: &str, repo: &str) -> String {
+    format!(
+        r#"
+        {user}.is_disabled = 0
+        AND {user}.paused_at IS NULL
+        AND EXISTS (
+          SELECT 1
+          FROM public.github_connections gc
+          WHERE gc.user_id = {user}.id
+            AND gc.auth_invalid_at IS NULL
+        )
+        AND (
+          EXISTS (
+            SELECT 1
+            FROM public.user_repo_associations sr
+            WHERE sr.user_id = {user}.id
+              AND sr.repo_id = {repo}
+              AND sr.is_following <> 0
+          )
+          OR EXISTS (
+            SELECT 1
+            FROM public.starred_repos st
+            WHERE st.user_id = {user}.id
+              AND st.repo_id = {repo}
+              -- An association row is the user's explicit follow state:
+              -- a residual star must not nominate an unfollowed user.
+              AND NOT EXISTS (
+                SELECT 1
+                FROM public.user_repo_associations ura
+                WHERE ura.user_id = {user}.id
+                  AND ura.repo_full_name_lower = lower(st.full_name)
+              )
+          )
+          OR EXISTS (
+            SELECT 1
+            FROM public.public_repo_release_usage pu
+            WHERE pu.repo_id = {repo}
+              AND pu.access_kind = 'private_owner_published'
+              AND pu.published_by_user_id = {user}.id
+              AND pu.last_sync_status <> 'inaccessible'
+          )
+          OR EXISTS (
+            SELECT 1
+            FROM public.owned_repo_star_baselines ob
+            WHERE ob.user_id = {user}.id
+              AND ob.repo_id = {repo}
+          )
+        )
+        "#
+    )
+}
+
+/// SQL `SELECT` of the repository ids that prove a repository is public
+/// without a token.
+///
+/// An API consumer's `github_public` usage row names a repository already
+/// served through the anonymous read path; a row marked `inaccessible` must not
+/// send another anonymous request to a repository GitHub has already refused.
+/// A star row and an owned-repository star baseline only exist for repositories
+/// GitHub exposes publicly. The set is spliced into the read decision and the
+/// account-sync enqueue so the two cannot disagree: a private repository must
+/// never be probed anonymously.
+fn public_evidence_repo_ids_sql() -> &'static str {
+    r#"
+    SELECT repo_id
+    FROM public.public_repo_release_usage
+    WHERE access_kind = 'github_public'
+      AND last_sync_status <> 'inaccessible'
+      AND repo_id IS NOT NULL
+    UNION
+    SELECT repo_id FROM public.starred_repos
+    UNION
+    SELECT repo_id FROM public.owned_repo_star_baselines
+    "#
+}
+
 /// Active users who may be able to read the repository, payload user first.
 ///
-/// Mirrors the legacy `load_repo_release_candidate_users` rule set. The follow
-/// arm is spelled out over the three sources of `public.user_following_repos`
-/// (`user_repo_associations`, `starred_repos`, `owned_repo_star_baselines`)
-/// instead of reading that view, so the query keeps working when a fixture or
-/// migration rebuilds the view's inputs. Disabled and paused users never sync,
-/// and a `private_owner_published` usage row stops nominating its publisher
-/// once it is marked inaccessible.
+/// A user whose every GitHub connection was refused is not nominated: the only
+/// thing the rotation could do with that user is repeat the same 401.
 async fn load_candidate_user_ids(
     pool: &PgPool,
     repo_id: i64,
 ) -> std::result::Result<Vec<String>, RefreshFailure> {
-    sqlx::query_scalar::<_, String>(
-        r#"
-        SELECT u.id
-        FROM public.users u
-        WHERE u.is_disabled = 0
-          AND u.paused_at IS NULL
-          AND (
-            EXISTS (
-              SELECT 1
-              FROM public.user_repo_associations sr
-              WHERE sr.user_id = u.id
-                AND sr.repo_id = $1
-                AND sr.is_following <> 0
-            )
-            OR EXISTS (
-              SELECT 1
-              FROM public.starred_repos st
-              WHERE st.user_id = u.id
-                AND st.repo_id = $1
-                -- An association row is the user's explicit follow state:
-                -- a residual star must not nominate an unfollowed user.
-                AND NOT EXISTS (
-                  SELECT 1
-                  FROM public.user_repo_associations ura
-                  WHERE ura.user_id = u.id
-                    AND ura.repo_full_name_lower = lower(st.full_name)
-                )
-            )
-            OR EXISTS (
-              SELECT 1
-              FROM public.public_repo_release_usage pu
-              WHERE pu.repo_id = $1
-                AND pu.access_kind = 'private_owner_published'
-                AND pu.published_by_user_id = u.id
-                AND pu.last_sync_status <> 'inaccessible'
-            )
-            OR EXISTS (
-              SELECT 1
-              FROM public.owned_repo_star_baselines ob
-              WHERE ob.user_id = u.id
-                AND ob.repo_id = $1
-            )
-          )
-        ORDER BY u.last_active_at DESC NULLS LAST, u.id ASC
-        "#,
-    )
+    sqlx::query_scalar::<_, String>(&format!(
+        "SELECT u.id FROM public.users u WHERE {} ORDER BY u.last_active_at DESC NULLS LAST, u.id ASC",
+        candidate_nomination_sql("u", "$1"),
+    ))
     .bind(repo_id)
     .fetch_all(pool)
     .await
@@ -743,6 +867,90 @@ async fn load_candidate_user_ids(
     })
 }
 
+/// One repository of an account-wide release sync.
+#[derive(Debug, Clone, FromRow)]
+pub(crate) struct AccountSyncRepo {
+    pub(crate) repo_id: i64,
+    pub(crate) full_name: String,
+    /// Last successful read from `repo_release_sync_state`, or `None` without
+    /// one. Only the account lane reads it, to order the run.
+    pub(crate) last_success_at: Option<String>,
+}
+
+/// Repositories one account-wide `sync.releases` run must refresh.
+///
+/// The account lane is the periodic retry for the whole refresh pool, so it is
+/// also the place where a repository with no usable credential and no public
+/// evidence has to stop: every cycle would attempt the same doomed read. Such a
+/// repository is skipped here instead of being backed off, because the durable
+/// backoff (`repo_release_sync_state.backoff_until`) only gates
+/// `sync.repo_release` claims while this lane re-derives its list every run.
+/// The predicate is evaluated on every call, so re-authorizing a connection
+/// brings the repository back on the next cycle without a restart.
+///
+/// A repository can appear more than once: the view is a UNION ALL and rename
+/// history keeps one row per former name. This lane keys work on `repo_id`, so
+/// collapse to one row per repository and keep the newest name, which is the
+/// one GitHub still resolves.
+///
+/// The returned list is ordered oldest-success first (missing or unparsable
+/// counts as oldest, ties break on `repo_id`). A cycle's anonymous budget only
+/// covers part of a list, so a fixed repository-id order would spend it on the
+/// same head every hour and starve the tail forever; refreshing the stalest
+/// first lets every anonymous repository reach the front on a later cycle.
+pub(crate) async fn load_account_sync_repos(
+    pool: &PgPool,
+    user_id: &str,
+) -> sqlx::Result<Vec<AccountSyncRepo>> {
+    let mut repos = sqlx::query_as::<_, AccountSyncRepo>(&format!(
+        r#"
+        WITH visible AS (
+          SELECT DISTINCT ON (visible.repo_id) visible.repo_id, visible.full_name
+          FROM public.user_release_visible_repos visible
+          WHERE visible.user_id = $1
+            AND (
+              EXISTS (
+                SELECT 1
+                FROM public.users candidate
+                WHERE {nomination}
+              )
+              OR visible.repo_id IN ({evidence})
+            )
+          ORDER BY visible.repo_id,
+                   visible.updated_at::timestamptz DESC NULLS LAST,
+                   visible.full_name
+        )
+        SELECT visible.repo_id,
+               visible.full_name,
+               ledger.last_success_at
+        FROM visible
+        LEFT JOIN public.repo_release_sync_state ledger
+          ON ledger.repo_id = visible.repo_id
+        "#,
+        nomination = candidate_nomination_sql("candidate", "visible.repo_id"),
+        evidence = public_evidence_repo_ids_sql(),
+    ))
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    repos.sort_by(|left, right| {
+        refresh_priority(left.last_success_at.as_deref())
+            .cmp(&refresh_priority(right.last_success_at.as_deref()))
+            .then(left.repo_id.cmp(&right.repo_id))
+    });
+    Ok(repos)
+}
+
+/// The instant a repository was last refreshed, for ordering the account run.
+///
+/// A missing or unparsable timestamp is `None`, which sorts before every real
+/// instant: a repository that never succeeded is the stalest of all.
+fn refresh_priority(last_success_at: Option<&str>) -> Option<DateTime<Utc>> {
+    last_success_at
+        .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+        .map(|parsed| parsed.with_timezone(&Utc))
+}
+
 /// Whether an unauthenticated read is still allowed for the repository.
 async fn load_public_release_usage_access(
     pool: &PgPool,
@@ -750,16 +958,13 @@ async fn load_public_release_usage_access(
 ) -> std::result::Result<PublicReleaseUsageAccess, RefreshFailure> {
     let row = sqlx::query_as::<_, UsageCountsRow>(
         r#"
-        SELECT
-          COUNT(*) AS total_count,
-          COALESCE(SUM(CASE WHEN access_kind = $2 THEN 1 ELSE 0 END), 0) AS public_count
+        SELECT COUNT(*) AS total_count
         FROM public.public_repo_release_usage
         WHERE repo_id = $1
           AND last_sync_status <> 'inaccessible'
         "#,
     )
     .bind(repo_id)
-    .bind(PUBLIC_ACCESS_KIND)
     .fetch_one(pool)
     .await
     .map_err(|error| {
@@ -772,7 +977,32 @@ async fn load_public_release_usage_access(
     })?;
     Ok(PublicReleaseUsageAccess {
         exists: row.total_count > 0,
-        needs_public_fallback: row.public_count > 0,
+    })
+}
+
+/// Whether the repository has evidence that GitHub serves it without a token.
+///
+/// Loaded only when the read decision has to choose the anonymous path, so a
+/// healthy repository fetch does not spend a query on it. The set itself is
+/// shared with the account-sync enqueue (see [`public_evidence_repo_ids_sql`]).
+async fn load_public_evidence(
+    pool: &PgPool,
+    repo_id: i64,
+) -> std::result::Result<bool, RefreshFailure> {
+    sqlx::query_scalar::<_, bool>(&format!(
+        "SELECT EXISTS (SELECT 1 FROM ({evidence}) evidence WHERE evidence.repo_id = $1)",
+        evidence = public_evidence_repo_ids_sql(),
+    ))
+    .bind(repo_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|error| {
+        RefreshFailure::new(
+            "sync_state_error",
+            format!("load public release evidence: {error}"),
+            false,
+            None,
+        )
     })
 }
 
@@ -1899,10 +2129,751 @@ mod tests {
         assert!(source.contains("public.starred_repos"));
         assert!(source.contains("private_owner_published"));
         assert!(source.contains("owned_repo_star_baselines"));
-        assert!(source.contains("u.paused_at IS NULL"));
+        assert!(source.contains("{user}.paused_at IS NULL"));
         assert!(source.contains("last_active_at DESC NULLS LAST"));
         assert!(source.contains("github_public"));
+        assert!(source.contains("gc.auth_invalid_at IS NULL"));
         assert!(source.contains("IF_NONE_MATCH"));
         assert!(source.contains("bearer_auth"));
+    }
+
+    /// Production shapes for the release-read fixture. Every application
+    /// timestamp is `text`, exactly as the 0015 import stores it; a fixture that
+    /// declared `timestamptz` would hide the production-only cast behaviour.
+    /// `user_release_visible_repos` is materialized as a table with the view's
+    /// output columns because the subject here is the read predicate, not the
+    /// view's own derivation.
+    const RELEASE_SCHEMA: &str = r#"
+        CREATE TABLE public.users (
+            id text PRIMARY KEY,
+            created_at text NOT NULL,
+            updated_at text NOT NULL,
+            is_disabled bigint NOT NULL DEFAULT 0,
+            include_own_releases bigint NOT NULL DEFAULT 0,
+            last_active_at text,
+            paused_at text
+        );
+        CREATE TABLE public.github_connections (
+            id text PRIMARY KEY,
+            user_id text NOT NULL,
+            github_user_id bigint NOT NULL UNIQUE,
+            login text NOT NULL,
+            access_token_ciphertext bytea NOT NULL,
+            access_token_nonce bytea NOT NULL,
+            scopes text NOT NULL,
+            linked_at text NOT NULL,
+            updated_at text NOT NULL,
+            auth_invalid_at text,
+            auth_error text
+        );
+        CREATE TABLE public.user_repo_associations (
+            id text PRIMARY KEY,
+            user_id text NOT NULL,
+            repo_id bigint,
+            repo_full_name text NOT NULL,
+            repo_full_name_lower text NOT NULL,
+            is_following bigint NOT NULL DEFAULT 0,
+            updated_at text NOT NULL
+        );
+        CREATE TABLE public.starred_repos (
+            id text PRIMARY KEY,
+            user_id text NOT NULL,
+            repo_id bigint NOT NULL,
+            full_name text NOT NULL,
+            updated_at text NOT NULL
+        );
+        CREATE TABLE public.owned_repo_star_baselines (
+            id text PRIMARY KEY,
+            user_id text NOT NULL,
+            repo_id bigint NOT NULL,
+            repo_full_name text NOT NULL
+        );
+        CREATE TABLE public.public_repo_release_usage (
+            id text PRIMARY KEY,
+            repo_id bigint,
+            full_name_lower text NOT NULL,
+            access_kind text NOT NULL DEFAULT 'github_public',
+            published_by_user_id text,
+            last_sync_status text NOT NULL DEFAULT 'pending',
+            last_sync_error text,
+            updated_at text NOT NULL
+        );
+        CREATE TABLE public.repo_release_sync_state (
+            repo_id bigint PRIMARY KEY,
+            etag text,
+            last_modified text,
+            last_success_at text,
+            last_attempt_at text,
+            last_not_modified_at text,
+            last_error_text text,
+            backoff_until text,
+            updated_at text NOT NULL,
+            last_page_count bigint NOT NULL DEFAULT 0,
+            last_fetched_count bigint NOT NULL DEFAULT 0,
+            last_inserted_count bigint NOT NULL DEFAULT 0,
+            last_updated_count bigint NOT NULL DEFAULT 0,
+            last_unchanged_count bigint NOT NULL DEFAULT 0,
+            last_stopped_reason text
+        );
+        CREATE TABLE public.user_release_visible_repos (
+            user_id text NOT NULL,
+            repo_id bigint,
+            full_name text NOT NULL,
+            updated_at text NOT NULL
+        );
+    "#;
+
+    async fn pg_pool(prefix: &str) -> anyhow::Result<(PgPool, PgPool, String)> {
+        let admin_url = std::env::var("TEST_PG_TASKS_URL")?;
+        let admin = PgPool::connect(&admin_url).await?;
+        let database = format!("{prefix}_{}", crate::local_id::generate_local_id());
+        sqlx::query(&format!("CREATE DATABASE {database}"))
+            .execute(&admin)
+            .await?;
+        let mut url = url::Url::parse(&admin_url)?;
+        url.set_path(&database);
+        let pool = PgPool::connect(url.as_str()).await?;
+        sqlx::raw_sql(RELEASE_SCHEMA).execute(&pool).await?;
+        Ok((admin, pool, database))
+    }
+
+    async fn drop_database(admin: PgPool, database: &str) {
+        let _ = sqlx::query(&format!("DROP DATABASE {database} WITH (FORCE)"))
+            .execute(&admin)
+            .await;
+        admin.close().await;
+    }
+
+    /// The environment variable is process-wide, so the PG tests that point it
+    /// at their own stub serialize on this lock; the sync budget tests already
+    /// prove no other test reads the GitHub base.
+    fn github_base_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+            std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+        &LOCK
+    }
+
+    /// Point `OCTORILL_GITHUB_API_BASE` at one stub and restore it afterwards.
+    struct GithubBaseGuard {
+        previous: Option<String>,
+    }
+
+    impl GithubBaseGuard {
+        fn point_at(base: &str) -> Self {
+            let previous = std::env::var("OCTORILL_GITHUB_API_BASE").ok();
+            // SAFETY: every writer holds `github_base_lock`; no other test reads
+            // the variable while a stub is installed.
+            unsafe { std::env::set_var("OCTORILL_GITHUB_API_BASE", base) };
+            Self { previous }
+        }
+    }
+
+    impl Drop for GithubBaseGuard {
+        fn drop(&mut self) {
+            // SAFETY: the guard is dropped while its test still holds the lock.
+            unsafe {
+                match self.previous.as_deref() {
+                    Some(value) => std::env::set_var("OCTORILL_GITHUB_API_BASE", value),
+                    None => std::env::remove_var("OCTORILL_GITHUB_API_BASE"),
+                }
+            }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct StubRequest {
+        path: String,
+        authorization: Option<String>,
+    }
+
+    /// One scripted GitHub answer per connection, recording what arrived.
+    struct GithubStub {
+        base: String,
+        requests: Arc<StdMutex<Vec<StubRequest>>>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl GithubStub {
+        async fn start(responses: Vec<(u16, &'static str)>) -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind GitHub stub");
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let requests: Arc<StdMutex<Vec<StubRequest>>> = Arc::default();
+            let log = Arc::clone(&requests);
+            let handle = tokio::spawn(async move {
+                let mut served = 0usize;
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buffer = [0u8; 8192];
+                    let read = socket.read(&mut buffer).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buffer[..read]);
+                    let mut lines = head.split("\r\n");
+                    let path = lines
+                        .next()
+                        .and_then(|line| line.split(' ').nth(1))
+                        .unwrap_or_default()
+                        .to_owned();
+                    let authorization = lines.find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("authorization")
+                            .then(|| value.trim().to_owned())
+                    });
+                    log.lock().unwrap().push(StubRequest {
+                        path,
+                        authorization,
+                    });
+                    let (status, body) = responses.get(served).copied().unwrap_or((500, "{}"));
+                    served += 1;
+                    let reason = match status {
+                        200 => "200 OK",
+                        401 => "401 Unauthorized",
+                        404 => "404 Not Found",
+                        _ => "500 Internal Server Error",
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+            Self {
+                base,
+                requests,
+                handle,
+            }
+        }
+
+        fn requests(&self) -> Vec<StubRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for GithubStub {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    /// 32 bytes of deterministic key material; the token ciphertext shape must
+    /// match production or `decrypt_str` fails before the request is sent.
+    fn fixture_key() -> EncryptionKey {
+        EncryptionKey::from_base64("AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=")
+            .expect("fixture encryption key")
+    }
+
+    fn fixture_http() -> Client {
+        Client::builder()
+            .no_proxy()
+            .build()
+            .expect("fixture client")
+    }
+
+    async fn insert_user(pool: &PgPool, id: &str, last_active_at: &str) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO public.users (id, created_at, updated_at, is_disabled, last_active_at)
+             VALUES ($1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 0, $2)",
+        )
+        .bind(id)
+        .bind(last_active_at)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn insert_connection(
+        pool: &PgPool,
+        id: &str,
+        user_id: &str,
+        github_user_id: i64,
+        token: &str,
+        auth_invalid_at: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let encrypted = fixture_key().encrypt_str(token)?;
+        sqlx::query(
+            "INSERT INTO public.github_connections (
+               id, user_id, github_user_id, login, access_token_ciphertext,
+               access_token_nonce, scopes, linked_at, updated_at, auth_invalid_at, auth_error
+             ) VALUES ($1, $2, $3, $1, $4, $5, 'repo', '2026-12-01T00:00:00Z',
+                       '2026-12-01T00:00:00Z', $6, $7)",
+        )
+        .bind(id)
+        .bind(user_id)
+        .bind(github_user_id)
+        .bind(encrypted.ciphertext)
+        .bind(encrypted.nonce)
+        .bind(auth_invalid_at)
+        .bind(auth_invalid_at.map(|_| "sync repo releases: github returned 401"))
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    /// A starred repository: `starred_repos` is also the public evidence.
+    async fn insert_star(
+        pool: &PgPool,
+        user_id: &str,
+        repo_id: i64,
+        full_name: &str,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO public.starred_repos (id, user_id, repo_id, full_name, updated_at)
+             VALUES ($1, $2, $3, $4, '2026-12-01T00:00:00Z')",
+        )
+        .bind(format!("star-{user_id}-{repo_id}"))
+        .bind(user_id)
+        .bind(repo_id)
+        .bind(full_name)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    /// A followed repository without a star row: visible, but no public evidence.
+    async fn insert_follow(
+        pool: &PgPool,
+        user_id: &str,
+        repo_id: i64,
+        full_name: &str,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO public.user_repo_associations (
+               id, user_id, repo_id, repo_full_name, repo_full_name_lower, is_following, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, 1, '2026-12-01T00:00:00Z')",
+        )
+        .bind(format!("follow-{user_id}-{repo_id}"))
+        .bind(user_id)
+        .bind(repo_id)
+        .bind(full_name)
+        .bind(full_name.to_ascii_lowercase())
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn insert_visible(
+        pool: &PgPool,
+        user_id: &str,
+        repo_id: i64,
+        full_name: &str,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO public.user_release_visible_repos (user_id, repo_id, full_name, updated_at)
+             VALUES ($1, $2, $3, '2026-12-01T00:00:00Z')",
+        )
+        .bind(user_id)
+        .bind(repo_id)
+        .bind(full_name)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn fetch_fixture_repo(
+        pool: &PgPool,
+        repo_id: i64,
+        repo_full_name: &str,
+        user_id: &str,
+        budget: &AnonymousBudget,
+    ) -> std::result::Result<ReleaseFetchOutcome, ReleaseFetchError> {
+        fetch_releases(
+            pool,
+            &fixture_http(),
+            &fixture_key(),
+            &ReleaseFetchRequest {
+                repo_id,
+                repo_full_name,
+                requested_by_user_id: user_id,
+            },
+            &ReleaseCredentialCache::default(),
+            budget,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_PG_TASKS_URL pointing at an isolated PostgreSQL 18 cluster"]
+    async fn refused_connection_is_not_nominated_as_a_candidate() -> anyhow::Result<()> {
+        let (admin, pool, database) = pg_pool("release_candidate").await?;
+        let result = async {
+            insert_user(&pool, "dead-user", "2026-12-10T00:00:00Z").await?;
+            insert_user(&pool, "live-user", "2026-12-11T00:00:00Z").await?;
+            insert_connection(
+                &pool,
+                "dead-conn",
+                "dead-user",
+                1,
+                "dead-token",
+                Some("2026-12-14T04:23:00Z"),
+            )
+            .await?;
+            insert_connection(&pool, "live-conn", "live-user", 2, "live-token", None).await?;
+            insert_star(&pool, "dead-user", 98, "seed/starred").await?;
+            insert_star(&pool, "live-user", 98, "seed/starred").await?;
+
+            assert_eq!(
+                load_candidate_user_ids(&pool, 98)
+                    .await
+                    .expect("candidate query"),
+                vec!["live-user".to_owned()]
+            );
+
+            // Re-authorizing clears the marker: the user is nominated again on
+            // the next query, keeping the activity ordering.
+            sqlx::query(
+                "UPDATE public.github_connections
+                 SET auth_invalid_at = NULL, auth_error = NULL
+                 WHERE id = 'dead-conn'",
+            )
+            .execute(&pool)
+            .await?;
+            assert_eq!(
+                load_candidate_user_ids(&pool, 98)
+                    .await
+                    .expect("candidate query"),
+                vec!["live-user".to_owned(), "dead-user".to_owned()]
+            );
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        drop_database(admin, &database).await;
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_PG_TASKS_URL pointing at an isolated PostgreSQL 18 cluster"]
+    async fn a_refused_connection_is_not_tried_next_to_a_usable_one() -> anyhow::Result<()> {
+        let _serial = github_base_lock().lock().await;
+        let (admin, pool, database) = pg_pool("release_mixed_connections").await?;
+        let result = async {
+            insert_user(&pool, "user-a", "2026-12-10T00:00:00Z").await?;
+            insert_connection(
+                &pool,
+                "dead-conn",
+                "user-a",
+                1,
+                "dead-token",
+                Some("2026-12-14T04:23:00Z"),
+            )
+            .await?;
+            insert_connection(&pool, "live-conn", "user-a", 2, "live-token", None).await?;
+            insert_star(&pool, "user-a", 98, "seed/starred").await?;
+
+            let stub = GithubStub::start(vec![(200, "[]")]).await;
+            let _base = GithubBaseGuard::point_at(stub.base.as_str());
+            let budget = AnonymousBudget::with_limit(ANONYMOUS_BUDGET_LIMIT);
+            let outcome = fetch_fixture_repo(&pool, 98, "seed/starred", "user-a", &budget)
+                .await
+                .expect("the usable connection reads the repository");
+
+            assert_eq!(outcome.via, FetchVia::User);
+            assert_eq!(outcome.candidate_user_id.as_deref(), Some("user-a"));
+            let requests = stub.requests();
+            assert_eq!(
+                requests.len(),
+                1,
+                "the refused connection must not be tried"
+            );
+            assert_eq!(
+                requests[0].authorization.as_deref(),
+                Some("Bearer live-token")
+            );
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        drop_database(admin, &database).await;
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_PG_TASKS_URL pointing at an isolated PostgreSQL 18 cluster"]
+    async fn starred_only_repo_is_read_anonymously_and_clears_the_error() -> anyhow::Result<()> {
+        let _serial = github_base_lock().lock().await;
+        let (admin, pool, database) = pg_pool("release_public_fallback").await?;
+        let result = async {
+            insert_user(&pool, "dead-user", "2026-12-10T00:00:00Z").await?;
+            insert_connection(
+                &pool,
+                "dead-conn",
+                "dead-user",
+                1,
+                "dead-token",
+                Some("2026-12-14T04:23:00Z"),
+            )
+            .await?;
+            // Starred only: no association row, so the star is simultaneously
+            // the visibility source and the public evidence.
+            insert_star(&pool, "dead-user", 98, "seed/starred").await?;
+            insert_visible(&pool, "dead-user", 98, "seed/starred").await?;
+            sqlx::query(
+                "INSERT INTO public.repo_release_sync_state (
+                   repo_id, last_success_at, last_attempt_at, last_error_text, updated_at
+                 ) VALUES (98, '2026-12-14T04:23:00Z', '2026-12-14T04:33:00Z',
+                           'credentials_invalid: sync repo releases: github returned 401',
+                           '2026-12-14T04:33:00Z')",
+            )
+            .execute(&pool)
+            .await?;
+
+            let stub = GithubStub::start(vec![(200, "[]")]).await;
+            let _base = GithubBaseGuard::point_at(stub.base.as_str());
+            let budget = AnonymousBudget::with_limit(ANONYMOUS_BUDGET_LIMIT);
+            let outcome = fetch_fixture_repo(&pool, 98, "seed/starred", "dead-user", &budget)
+                .await
+                .expect("a starred repository is read anonymously");
+
+            assert_eq!(outcome.via, FetchVia::Public);
+            assert_eq!(outcome.candidate_user_id, None);
+            let requests = stub.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].authorization, None);
+            assert_eq!(
+                requests[0].path,
+                "/repos/seed/starred/releases?per_page=50&page=1"
+            );
+
+            // The ledger success write is what clears the recorded error; the
+            // fetch decision only reports the successful public read.
+            crate::postgres_repo_sync_ledger::record_success(
+                &pool,
+                &crate::postgres_repo_sync_ledger::SyncLedgerSuccess {
+                    repo_id: 98,
+                    etag: outcome.fetch.etag.as_deref(),
+                    last_modified: outcome.fetch.last_modified.as_deref(),
+                    not_modified: outcome.fetch.not_modified,
+                    pages_fetched: outcome.fetch.pages_fetched,
+                    fetched_count: outcome.fetch.releases.len(),
+                    inserted_count: 0,
+                    updated_count: 0,
+                    unchanged_count: 0,
+                    stopped_reason: outcome.fetch.stopped_reason.as_str(),
+                    now: "2026-12-17T10:00:00Z",
+                },
+            )
+            .await?;
+            let error_text: Option<String> = sqlx::query_scalar(
+                "SELECT last_error_text FROM public.repo_release_sync_state WHERE repo_id = 98",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(error_text, None);
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        drop_database(admin, &database).await;
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_PG_TASKS_URL pointing at an isolated PostgreSQL 18 cluster"]
+    async fn a_repo_without_public_evidence_is_not_probed_anonymously() -> anyhow::Result<()> {
+        let _serial = github_base_lock().lock().await;
+        let (admin, pool, database) = pg_pool("release_no_evidence").await?;
+        let result = async {
+            insert_user(&pool, "user-a", "2026-12-10T00:00:00Z").await?;
+            // Usable at nomination time: the read itself is what GitHub refuses.
+            insert_connection(&pool, "conn-a", "user-a", 1, "token-a", None).await?;
+            // Followed private repository: no star, usage row or baseline.
+            insert_follow(&pool, "user-a", 11, "seed/private").await?;
+
+            let stub = GithubStub::start(vec![(401, "{}")]).await;
+            let _base = GithubBaseGuard::point_at(stub.base.as_str());
+            let budget = AnonymousBudget::with_limit(ANONYMOUS_BUDGET_LIMIT);
+            let failure = failure_of(
+                fetch_fixture_repo(&pool, 11, "seed/private", "user-a", &budget)
+                    .await
+                    .expect_err("the refused credential fails the read"),
+            );
+            assert_eq!(failure.reason_code, "credentials_invalid");
+            assert_eq!(failure.status, Some(401));
+            let requests = stub.requests();
+            assert_eq!(requests.len(), 1, "a private repository must not be probed");
+            assert_eq!(requests[0].authorization.as_deref(), Some("Bearer token-a"));
+
+            // The refusal marked the only connection, so the next cycle has no
+            // candidate at all: it must still refuse to probe anonymously.
+            let failure = failure_of(
+                fetch_fixture_repo(&pool, 11, "seed/private", "user-a", &budget)
+                    .await
+                    .expect_err("no candidate remains"),
+            );
+            assert_eq!(failure.reason_code, "credentials_missing");
+            assert_eq!(stub.requests().len(), 1);
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        drop_database(admin, &database).await;
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_PG_TASKS_URL pointing at an isolated PostgreSQL 18 cluster"]
+    async fn a_refused_anonymous_read_keeps_the_credential_classification() -> anyhow::Result<()> {
+        let _serial = github_base_lock().lock().await;
+        let (admin, pool, database) = pg_pool("release_public_denied").await?;
+        let result = async {
+            insert_user(&pool, "user-a", "2026-12-10T00:00:00Z").await?;
+            insert_connection(&pool, "conn-a", "user-a", 1, "token-a", None).await?;
+            // Public evidence exists, but both the authenticated and the
+            // anonymous reads are refused.
+            insert_star(&pool, "user-a", 98, "seed/starred").await?;
+
+            let stub = GithubStub::start(vec![(401, "{}"), (404, "{}")]).await;
+            let _base = GithubBaseGuard::point_at(stub.base.as_str());
+            let budget = AnonymousBudget::with_limit(ANONYMOUS_BUDGET_LIMIT);
+            let failure = failure_of(
+                fetch_fixture_repo(&pool, 98, "seed/starred", "user-a", &budget)
+                    .await
+                    .expect_err("both reads are refused"),
+            );
+            assert_eq!(failure.reason_code, "credentials_invalid");
+            assert_eq!(failure.status, Some(401));
+            assert!(failure.message.contains("github returned 401"));
+            let requests = stub.requests();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0].authorization.as_deref(), Some("Bearer token-a"));
+            assert_eq!(requests[1].authorization, None);
+
+            // The governance ledger must keep naming the real cause.
+            crate::postgres_repo_sync_ledger::record_failure(
+                &pool,
+                98,
+                failure.summary().as_str(),
+                None,
+                true,
+                "2026-12-17T10:00:00Z",
+            )
+            .await?;
+            let error_text: Option<String> = sqlx::query_scalar(
+                "SELECT last_error_text FROM public.repo_release_sync_state WHERE repo_id = 98",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(error_text.as_deref(), Some(failure.summary().as_str()));
+            assert!(
+                error_text
+                    .as_deref()
+                    .is_some_and(|text| text.starts_with("credentials_invalid:"))
+            );
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        drop_database(admin, &database).await;
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_PG_TASKS_URL pointing at an isolated PostgreSQL 18 cluster"]
+    async fn a_spent_anonymous_budget_defers_the_public_fallback() -> anyhow::Result<()> {
+        let _serial = github_base_lock().lock().await;
+        let (admin, pool, database) = pg_pool("release_budget_deferral").await?;
+        let result = async {
+            insert_user(&pool, "dead-user", "2026-12-10T00:00:00Z").await?;
+            insert_connection(
+                &pool,
+                "dead-conn",
+                "dead-user",
+                1,
+                "dead-token",
+                Some("2026-12-14T04:23:00Z"),
+            )
+            .await?;
+            insert_star(&pool, "dead-user", 98, "seed/starred").await?;
+            let stub = GithubStub::start(vec![(200, "[]")]).await;
+            let _base = GithubBaseGuard::point_at(stub.base.as_str());
+            let budget = AnonymousBudget::with_limit(0);
+            match fetch_fixture_repo(&pool, 98, "seed/starred", "dead-user", &budget).await {
+                Err(ReleaseFetchError::Deferred(deferral)) => {
+                    assert_eq!(deferral.remaining, 0);
+                }
+                Err(ReleaseFetchError::Failed(failure)) => {
+                    panic!("a spent budget must defer, got {}", failure.summary())
+                }
+                Ok(_) => panic!("a spent budget must not send a request"),
+            }
+            assert!(stub.requests().is_empty());
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        drop_database(admin, &database).await;
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_PG_TASKS_URL pointing at an isolated PostgreSQL 18 cluster"]
+    async fn account_sync_skips_unreadable_repos_and_heals_after_reauthorization()
+    -> anyhow::Result<()> {
+        let (admin, pool, database) = pg_pool("release_enqueue_skip").await?;
+        let result = async {
+            insert_user(&pool, "user-a", "2026-12-10T00:00:00Z").await?;
+            insert_connection(
+                &pool,
+                "conn-a",
+                "user-a",
+                1,
+                "token-a",
+                Some("2026-12-14T04:23:00Z"),
+            )
+            .await?;
+            // Followed private repository: the refused credential is the only
+            // candidate and there is no public evidence, so no lane can read it.
+            insert_follow(&pool, "user-a", 11, "seed/private").await?;
+            insert_visible(&pool, "user-a", 11, "seed/private").await?;
+            // Starred repository: public evidence keeps it in the account sync
+            // even though the same credential is refused.
+            insert_star(&pool, "user-a", 12, "seed/starred").await?;
+            insert_visible(&pool, "user-a", 12, "seed/starred").await?;
+            insert_star(&pool, "user-a", 13, "seed/older").await?;
+            insert_visible(&pool, "user-a", 13, "seed/older").await?;
+            // The list refreshes the stalest repository first, so a spent
+            // anonymous budget cannot keep spending itself on the same head.
+            for (repo_id, last_success_at) in [
+                (12, "2026-12-17T09:00:00Z"),
+                (13, "2026-12-01T00:00:00Z"),
+            ] {
+                sqlx::query(
+                    "INSERT INTO public.repo_release_sync_state (
+                       repo_id, last_success_at, updated_at
+                     ) VALUES ($1, $2, $2)",
+                )
+                .bind(repo_id)
+                .bind(last_success_at)
+                .execute(&pool)
+                .await?;
+            }
+
+            let repos = load_account_sync_repos(&pool, "user-a").await?;
+            assert_eq!(
+                repos.iter().map(|repo| repo.repo_id).collect::<Vec<_>>(),
+                vec![13, 12],
+                "a repository no lane can read must not be re-enqueued, and the oldest success goes first"
+            );
+
+            // Re-authorizing clears the marker; the next cycle picks the
+            // repository up again without a restart.
+            sqlx::query(
+                "UPDATE public.github_connections
+                 SET auth_invalid_at = NULL, auth_error = NULL
+                 WHERE id = 'conn-a'",
+            )
+            .execute(&pool)
+            .await?;
+            let repos = load_account_sync_repos(&pool, "user-a").await?;
+            assert_eq!(
+                repos.iter().map(|repo| repo.repo_id).collect::<Vec<_>>(),
+                vec![11, 13, 12],
+                "a repository that never succeeded is the stalest"
+            );
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        drop_database(admin, &database).await;
+        result
     }
 }
